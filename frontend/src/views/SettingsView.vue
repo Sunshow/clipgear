@@ -15,6 +15,8 @@ const props = withDefaults(defineProps<{ api?: BackendAPI }>(), {
   api: () => defaultBackendAPI,
 })
 
+const appVersion = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.1.0'
+
 const activeTab = ref<SettingsTab>('general')
 const cfg = ref<AppConfig | null>(null)
 const stats = ref<StorageStats | null>(null)
@@ -671,7 +673,7 @@ onUnmounted(() => {
       <section v-if="activeTab === 'about'" class="space-y-3.5">
         <div class="flex items-center justify-between p-3 rounded-xl border border-black/10 dark:border-white/10">
           <div>
-            <div class="font-semibold text-sm">ClipGear v0.1.0</div>
+            <div class="font-semibold text-sm">ClipGear v{{ appVersion }}</div>
             <div class="text-neutral-500 mt-0.5">Go + Wails v3 + Vue 3 本地优先剪贴板管理器</div>
           </div>
           <button

@@ -3,6 +3,9 @@ import vue from '@vitejs/plugin-vue'
 import tailwindcss from '@tailwindcss/vite'
 
 export default defineConfig({
+  define: {
+    __APP_VERSION__: JSON.stringify(process.env.VITE_APP_VERSION || '0.1.0'),
+  },
   plugins: [vue(), tailwindcss()],
   test: {
     environment: 'jsdom',
