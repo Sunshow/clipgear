@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import type { ClipItemDetail } from '../types/models'
 
 const props = defineProps<{
@@ -14,8 +14,29 @@ const emit = defineEmits<{
   (e: 'saveEdit', newText: string): void
 }>()
 
+const contentEl = ref<HTMLDivElement | null>(null)
 const textareaEl = ref<HTMLTextAreaElement | null>(null)
 const draftText = ref(props.detail.plainText)
+let previousActiveElement: HTMLElement | null = null
+
+onMounted(() => {
+  previousActiveElement =
+    document.activeElement instanceof HTMLElement && document.activeElement !== document.body
+      ? document.activeElement
+      : null
+  if (props.editing) {
+    textareaEl.value?.focus()
+  } else {
+    contentEl.value?.focus()
+  }
+})
+
+onUnmounted(() => {
+  if (previousActiveElement?.isConnected) {
+    previousActiveElement.focus()
+  }
+  previousActiveElement = null
+})
 
 watch(
   () => props.detail,
@@ -28,11 +49,13 @@ watch(
   () => props.editing,
   (isEditing) => {
     draftText.value = props.detail.plainText
-    if (isEditing) {
-      void nextTick(() => {
+    void nextTick(() => {
+      if (isEditing) {
         textareaEl.value?.focus()
-      })
-    }
+      } else {
+        contentEl.value?.focus()
+      }
+    })
   },
 )
 
@@ -90,7 +113,7 @@ const canEdit = computed(() =>
       </div>
     </div>
 
-    <div class="flex-1 overflow-y-auto my-2.5">
+    <div ref="contentEl" tabindex="-1" class="flex-1 overflow-y-auto my-2.5 focus:outline-none">
       <textarea
         v-if="editing"
         ref="textareaEl"

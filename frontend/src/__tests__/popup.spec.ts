@@ -259,14 +259,40 @@ describe('PopupView keyboard interactions', () => {
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'f', metaKey: true }))
     expect(document.activeElement).toBe(searchInput)
 
-    // 打开预览浮层并修改保存文本，同时验证取消编辑后草稿重置
+    // 搜索框聚焦态打开预览浮层：焦点应离开底层搜索框并移入预览内容容器
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'y', metaKey: true }))
     await flushPromises()
-    await wrapper.findAll('button').find((b) => b.text() === '编辑文本')!.trigger('click')
+    const previewRoot = wrapper.findComponent(QuickPreviewModal).element as HTMLElement
+    expect(document.activeElement).not.toBe(searchInput)
+    expect(previewRoot.contains(document.activeElement)).toBe(true)
+
+    // 聚焦浮层内按钮（如「编辑文本」）按 Enter 不应被全局拦截为 pasteItem
+    const pasteCountBeforeBtnEnter = (api.pasteItem as ReturnType<typeof vi.fn>).mock.calls.length
+    const editBtnInPreview = wrapper.findAll('button').find((b) => b.text() === '编辑文本')!
+    ;(editBtnInPreview.element as HTMLButtonElement).focus()
+    const btnEnterEv = new KeyboardEvent('keydown', {
+      key: 'Enter',
+      bubbles: true,
+      cancelable: true,
+    })
+    editBtnInPreview.element.dispatchEvent(btnEnterEv)
+    await flushPromises()
+    expect(btnEnterEv.defaultPrevented).toBe(false)
+    expect(api.pasteItem).toHaveBeenCalledTimes(pasteCountBeforeBtnEnter)
+
+    // 进入编辑态聚焦 textarea，取消编辑后焦点回到预览内容容器且草稿重置
+    await editBtnInPreview.trigger('click')
+    await flushPromises()
     const textarea = wrapper.find('textarea')
+    expect(document.activeElement).toBe(textarea.element)
     await textarea.setValue('unsaved dirty text')
     await wrapper.findAll('button').find((b) => b.text() === '取消')!.trigger('click')
+    await flushPromises()
+    expect(document.activeElement).not.toBe(searchInput)
+    expect(previewRoot.contains(document.activeElement)).toBe(true)
+
     await wrapper.findAll('button').find((b) => b.text() === '编辑文本')!.trigger('click')
+    await flushPromises()
     expect((wrapper.find('textarea').element as HTMLTextAreaElement).value).toBe(
       'git@github.com:Sunshow/clipgear.git FULL',
     )
@@ -277,6 +303,13 @@ describe('PopupView keyboard interactions', () => {
     expect(api.updateItemText).toHaveBeenCalledWith('item-1', 'https://clipgear.dev')
     expect(wrapper.find('textarea').exists()).toBe(false)
     expect(wrapper.text()).toContain('https://clipgear.dev')
+    expect(previewRoot.contains(document.activeElement)).toBe(true)
+
+    // 关闭预览浮层后，焦点应恢复至原先聚焦的搜索框
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+    await flushPromises()
+    expect(wrapper.findComponent(QuickPreviewModal).exists()).toBe(false)
+    expect(document.activeElement).toBe(searchInput)
 
     wrapper.unmount()
   })

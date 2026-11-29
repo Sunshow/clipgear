@@ -294,14 +294,21 @@ function onGlobalKeyDown(e: KeyboardEvent) {
     return
   }
 
-  if (!e.metaKey && !e.ctrlKey && !e.altKey && e.key === ' ' && state.keyword.value === '') {
+  if (
+    !e.metaKey &&
+    !e.ctrlKey &&
+    !e.altKey &&
+    e.key === ' ' &&
+    state.keyword.value === '' &&
+    !(state.previewDetail.value && e.target instanceof HTMLButtonElement)
+  ) {
     e.preventDefault()
     void state.togglePreview().catch(reportError)
     return
   }
 
   if (state.previewDetail.value) {
-    if (e.key === 'Enter') {
+    if (e.key === 'Enter' && !(e.target instanceof HTMLButtonElement)) {
       e.preventDefault()
       pasteFromPreview(e.shiftKey ? 'plaintext' : 'original')
     }
