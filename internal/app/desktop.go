@@ -1,0 +1,366 @@
+package app
+
+import (
+	"bytes"
+	"fmt"
+	"image"
+	"image/color"
+	"image/png"
+	"io/fs"
+	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/wailsapp/wails/v3/pkg/application"
+	"github.com/wailsapp/wails/v3/pkg/events"
+
+	"clipgear/internal/blob"
+	"clipgear/internal/config"
+	"clipgear/internal/history"
+	"clipgear/internal/platform"
+	"clipgear/pkg/model"
+)
+
+const (
+	PopupWidth     = 420
+	PopupHeight    = 760
+	SettingsWidth  = 640
+	SettingsHeight = 480
+)
+
+type DesktopApp struct {
+	wailsApp *application.App
+	cfgMgr   config.Manager
+	winInt   platform.WindowIntegration
+
+	tray        *application.SystemTray
+	popupWin    *application.WebviewWindow
+	settingsWin *application.WebviewWindow
+	showItem    *application.MenuItem
+	pauseItem   *application.MenuItem
+
+	mu                sync.Mutex
+	shutdownOnce      sync.Once
+	shortcutConflict  string
+	contextMenuOpen   atomic.Bool
+	suppressBlurUntil atomic.Int64
+}
+
+var (
+	_ WindowController     = (*DesktopApp)(nil)
+	_ history.EventEmitter = (*DesktopApp)(nil)
+)
+
+func (d *DesktopApp) Emit(eventName string, payload any) {
+	if d.wailsApp != nil {
+		d.wailsApp.Event.Emit(eventName, payload)
+	}
+}
+
+func normalizeWailsAccelerator(sc string) string {
+	s := strings.TrimSpace(sc)
+	s = strings.ReplaceAll(s, "Super", "CmdOrCtrl")
+	return s
+}
+
+func makeFallbackTrayIconPNG() []byte {
+	img := image.NewNRGBA(image.Rect(0, 0, 36, 36))
+	for y := 6; y < 30; y++ {
+		for x := 8; x < 28; x++ {
+			onBorder := x < 11 || x >= 25 || y < 9 || y >= 27
+			onLines := (y == 15 || y == 21) && x >= 13 && x <= 23
+			if onBorder || onLines {
+				img.SetNRGBA(x, y, color.NRGBA{R: 255, G: 255, B: 255, A: 235})
+			}
+		}
+	}
+	var buf bytes.Buffer
+	_ = png.Encode(&buf, img)
+	return buf.Bytes()
+}
+
+func formatShowMenuLabel(sc string) string {
+	trimmed := strings.TrimSpace(sc)
+	if trimmed == "" {
+		return "显示 ClipGear"
+	}
+	return fmt.Sprintf("显示 ClipGear (%s)", trimmed)
+}
+
+func NewDesktopApp(
+	frontendFS fs.FS,
+	trayIcon []byte,
+	dataDir string,
+	cfgMgr config.Manager,
+	blobs blob.Manager,
+	winInt platform.WindowIntegration,
+	onShutdown func(),
+	buildService func(emitter history.EventEmitter) history.Service,
+) *DesktopApp {
+	d := &DesktopApp{
+		cfgMgr: cfgMgr,
+		winInt: winInt,
+	}
+	svc := buildService(d)
+	binding := NewClipGearBinding(dataDir, cfgMgr, svc, winInt, d, d)
+
+	baseFileServer := application.AssetFileServerFS(frontendFS)
+
+	d.wailsApp = application.New(application.Options{
+		Name:        "ClipGear",
+		Description: "Cross-platform Local-first Clipboard Manager",
+		Services: []application.Service{
+			application.NewService(binding),
+		},
+		Assets: application.AssetOptions{
+			Handler: baseFileServer,
+			Middleware: func(next http.Handler) http.Handler {
+				return NewLocalAssetMiddleware(blobs, next)
+			},
+		},
+		KeyBindings: map[string]func(window application.Window){
+			"CmdOrCtrl+Q": func(_ application.Window) {
+				d.Quit()
+			},
+		},
+		OnShutdown: func() {
+			if onShutdown != nil {
+				d.shutdownOnce.Do(onShutdown)
+			}
+		},
+		Mac: application.MacOptions{
+			ActivationPolicy: application.ActivationPolicyAccessory,
+		},
+	})
+
+	d.setupWindows()
+	d.setupTray(trayIcon)
+	d.setupConfigSync()
+	d.setupInitialShortcut()
+	return d
+}
+
+func (d *DesktopApp) setupWindows() {
+	d.popupWin = d.wailsApp.Window.NewWithOptions(application.WebviewWindowOptions{
+		Name:           "popup",
+		Title:          "ClipGear",
+		Width:          PopupWidth,
+		Height:         PopupHeight,
+		Frameless:      true,
+		AlwaysOnTop:    true,
+		Hidden:         true,
+		DisableResize:  true,
+		URL:            "/?view=popup",
+		BackgroundType: application.BackgroundTypeTranslucent,
+		Mac: application.MacWindow{
+			WindowClass: application.MacWindowClassPanel,
+			PanelPreferences: application.MacPanelPreferences{
+				FloatingPanel: true,
+				NonActivating: true,
+			},
+			WindowLevel: application.MacWindowLevelPopUpMenu,
+			CollectionBehavior: application.MacWindowCollectionBehaviorCanJoinAllSpaces |
+				application.MacWindowCollectionBehaviorFullScreenAuxiliary |
+				application.MacWindowCollectionBehaviorTransient,
+		},
+	})
+
+	d.popupWin.OnWindowEvent(events.Common.WindowLostFocus, func(_ *application.WindowEvent) {
+		if time.Now().UnixMilli() < d.suppressBlurUntil.Load() {
+			return
+		}
+		d.contextMenuOpen.Store(false)
+		d.popupWin.Hide()
+	})
+
+	d.settingsWin = d.wailsApp.Window.NewWithOptions(application.WebviewWindowOptions{
+		Name:   "settings",
+		Title:  "ClipGear 偏好设置",
+		Width:  SettingsWidth,
+		Height: SettingsHeight,
+		Hidden: true,
+		URL:    "/?view=settings",
+	})
+	d.settingsWin.RegisterHook(events.Common.WindowClosing, func(e *application.WindowEvent) {
+		d.settingsWin.Hide()
+		e.Cancel()
+	})
+}
+
+func (d *DesktopApp) setupTray(iconBytes []byte) {
+	if len(iconBytes) == 0 {
+		iconBytes = makeFallbackTrayIconPNG()
+	}
+	tray := d.wailsApp.SystemTray.New()
+	d.tray = tray
+	tray.SetTemplateIcon(iconBytes)
+	tray.SetTooltip("ClipGear")
+
+	cfg := d.cfgMgr.Get()
+	menu := d.wailsApp.NewMenu()
+	d.showItem = menu.Add(formatShowMenuLabel(cfg.GlobalShortcut))
+	d.showItem.OnClick(func(_ *application.Context) {
+		d.ShowPopup()
+	})
+	d.pauseItem = menu.AddCheckbox("暂停剪贴板记录", cfg.PauseCapture)
+	d.pauseItem.OnClick(func(ctx *application.Context) {
+		checked := ctx.ClickedMenuItem().Checked()
+		_, _ = d.cfgMgr.Update(func(c *config.AppConfig) error {
+			c.PauseCapture = checked
+			return nil
+		})
+	})
+	menu.AddSeparator()
+	menu.Add("偏好设置...").OnClick(func(_ *application.Context) {
+		d.OpenSettings()
+	})
+	menu.AddSeparator()
+	menu.Add("退出 ClipGear").OnClick(func(_ *application.Context) {
+		d.Quit()
+	})
+
+	tray.SetMenu(menu)
+	tray.OnClick(func() {
+		if ctrlChecker, ok := d.winInt.(interface{ IsControlPressed() bool }); ok && ctrlChecker.IsControlPressed() {
+			d.HidePopup()
+			tray.OpenMenu()
+			return
+		}
+		d.TogglePopup()
+	})
+	tray.OnRightClick(func() {
+		d.HidePopup()
+		tray.OpenMenu()
+	})
+}
+
+func (d *DesktopApp) setupConfigSync() {
+	d.cfgMgr.Subscribe(func(_, newCfg config.AppConfig) {
+		if d.showItem != nil {
+			d.showItem.SetLabel(formatShowMenuLabel(newCfg.GlobalShortcut))
+		}
+		if d.pauseItem != nil {
+			d.pauseItem.SetChecked(newCfg.PauseCapture)
+		}
+		d.Emit("config:changed", newCfg)
+	})
+}
+
+func (d *DesktopApp) setupInitialShortcut() {
+	d.wailsApp.Event.OnApplicationEvent(events.Common.ApplicationStarted, func(_ *application.ApplicationEvent) {
+		sc := d.cfgMgr.Get().GlobalShortcut
+		if sc == "" {
+			return
+		}
+		if err := d.RebindGlobalShortcut("", sc); err != nil {
+			d.mu.Lock()
+			d.shortcutConflict = err.Error()
+			d.mu.Unlock()
+			d.Emit("shortcut:conflict", map[string]any{
+				"shortcut": sc,
+				"message":  err.Error(),
+			})
+		}
+	})
+}
+
+func (d *DesktopApp) RebindGlobalShortcut(oldSc, newSc string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if oldSc != "" {
+		_ = d.wailsApp.GlobalShortcut.Unregister(normalizeWailsAccelerator(oldSc))
+	}
+	if strings.TrimSpace(newSc) == "" {
+		d.shortcutConflict = ""
+		return nil
+	}
+	acc := normalizeWailsAccelerator(newSc)
+	if err := d.wailsApp.GlobalShortcut.Register(acc, func() {
+		d.TogglePopup()
+	}); err != nil {
+		if oldSc != "" {
+			_ = d.wailsApp.GlobalShortcut.Register(normalizeWailsAccelerator(oldSc), func() {
+				d.TogglePopup()
+			})
+		}
+		return fmt.Errorf("全局快捷键 %s 已被占用或无效: %w", newSc, err)
+	}
+	d.shortcutConflict = ""
+	return nil
+}
+
+func (d *DesktopApp) TogglePopup() {
+	if d.popupWin.IsVisible() {
+		d.HidePopup()
+		return
+	}
+	d.ShowPopup()
+}
+
+func (d *DesktopApp) ShowPopup() {
+	d.contextMenuOpen.Store(false)
+	_ = d.winInt.CapturePreviousApp(model.AppBundleID)
+	cfg := d.cfgMgr.Get()
+	positioned := false
+	if cfg.PopupPosition == "tray" && d.tray != nil {
+		if err := d.tray.PositionWindow(d.popupWin, 8); err == nil {
+			positioned = true
+		}
+	}
+	if !positioned {
+		if x, y, err := d.winInt.ComputePopupOrigin(platform.PopupPosition(cfg.PopupPosition), PopupWidth, PopupHeight); err == nil {
+			d.popupWin.SetPosition(x, y)
+		}
+	}
+	if nw := d.popupWin.NativeWindow(); nw != nil {
+		_ = d.winInt.ConfigureFloatingPanel(uintptr(nw))
+	}
+	d.suppressBlurUntil.Store(time.Now().Add(180 * time.Millisecond).UnixMilli())
+	d.popupWin.Show()
+	d.popupWin.Focus()
+	d.Emit("popup:shown", map[string]any{
+		"accessibilityTrusted": d.winInt.IsAccessibilityTrusted(false),
+	})
+}
+
+func (d *DesktopApp) HidePopup() {
+	d.contextMenuOpen.Store(false)
+	if d.popupWin != nil {
+		d.popupWin.Hide()
+	}
+}
+
+func (d *DesktopApp) OpenSettings() {
+	d.suppressBlurUntil.Store(time.Now().Add(300 * time.Millisecond).UnixMilli())
+	d.HidePopup()
+	d.settingsWin.Center()
+	d.settingsWin.Show()
+	d.settingsWin.Focus()
+
+	d.mu.Lock()
+	conflictMsg := d.shortcutConflict
+	d.mu.Unlock()
+	if conflictMsg != "" {
+		go func() {
+			time.Sleep(150 * time.Millisecond)
+			d.Emit("shortcut:conflict", map[string]any{"message": conflictMsg})
+		}()
+	}
+}
+
+func (d *DesktopApp) SetContextMenuOpen(open bool) {
+	d.contextMenuOpen.Store(open)
+}
+
+func (d *DesktopApp) Quit() {
+	if d.wailsApp != nil {
+		d.wailsApp.Quit()
+	}
+}
+
+func (d *DesktopApp) Run() error {
+	return d.wailsApp.Run()
+}
