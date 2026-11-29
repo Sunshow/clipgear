@@ -1,0 +1,142 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+
+	_ "modernc.org/sqlite"
+
+	"clipgear/pkg/model"
+)
+
+type FormatRecord struct {
+	UTIType    string
+	ByteSize   int64
+	InlineData []byte
+	BlobHash   string
+}
+
+type UpsertRecord struct {
+	ID            string
+	ContentHash   string
+	PrimaryType   model.PrimaryType
+	PlainText     string
+	CharCount     int
+	ByteSize      int64
+	PreviewMeta   string
+	SourceAppID   string
+	SourceAppName string
+	DeviceID      string
+	NowMs         int64
+	Formats       []FormatRecord
+}
+
+type Store interface {
+	UpsertClipItem(ctx context.Context, rec UpsertRecord) (itemID string, isDuplicate bool, err error)
+	UpdateThumbReady(ctx context.Context, itemID string, previewMetaJSON string) error
+	ListItems(ctx context.Context, q model.ListQuery, todayStartMs int64) (*model.ListResult, error)
+	GetItemByID(ctx context.Context, id string) (*model.ClipItemDetail, []FormatRecord, error)
+	UpdateItemText(ctx context.Context, id string, newText string, newHash string, newType model.PrimaryType, newMeta string, newFormat FormatRecord, nowMs int64) (survivingID string, err error)
+	SetPinned(ctx context.Context, id string, pinned bool, nowMs int64) error
+	TouchCopiedAt(ctx context.Context, id string, nowMs int64) error
+	SoftDeleteItem(ctx context.Context, id string, nowMs int64) error
+	ClearUnprotectedHistory(ctx context.Context, nowMs int64) (deletedCount int64, err error)
+
+	ListCollections(ctx context.Context) ([]model.Collection, error)
+	CreateCollection(ctx context.Context, id, name, icon string, nowMs int64) (*model.Collection, error)
+	RenameCollection(ctx context.Context, id, name string, nowMs int64) error
+	DeleteCollection(ctx context.Context, id string, nowMs int64) error
+	SetItemCollections(ctx context.Context, itemID string, collectionIDs []string, nowMs int64) error
+
+	ListRecentSourceApps(ctx context.Context, limit int) ([]model.SourceAppSummary, error)
+	GetStorageStats(ctx context.Context) (*model.StorageStats, error)
+	RunRetentionAndPurge(ctx context.Context, retentionDays int, maxItems int, tombstoneTTLms int64, nowMs int64) (referencedBlobs map[string]struct{}, err error)
+	BulkInsertBenchmarkItems(ctx context.Context, items []UpsertRecord) error
+	DeleteBenchmarkItems(ctx context.Context) (deletedCount int64, err error)
+	Vacuum(ctx context.Context) error
+	Close() error
+}
+
+type SQLiteStore struct {
+	dbPath  string
+	writeDB *sql.DB
+	readDB  *sql.DB
+}
+
+func buildDSN(dbPath string, queryOnly bool) string {
+	q := url.Values{}
+	q.Add("_pragma", "journal_mode(WAL)")
+	q.Add("_pragma", "synchronous(NORMAL)")
+	q.Add("_pragma", "foreign_keys(1)")
+	q.Add("_pragma", "busy_timeout(5000)")
+	q.Add("_pragma", "temp_store(MEMORY)")
+	q.Add("_pragma", "cache_size(-20000)")
+	if queryOnly {
+		q.Add("_pragma", "query_only(1)")
+	}
+	u := url.URL{
+		Scheme:   "file",
+		OmitHost: true,
+		Path:     filepath.ToSlash(dbPath),
+		RawQuery: q.Encode(),
+	}
+	return u.String()
+}
+
+func OpenSQLiteStore(dbPath string) (*SQLiteStore, error) {
+	if dbPath != ":memory:" {
+		if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
+			return nil, fmt.Errorf("create sqlite parent dir: %w", err)
+		}
+	}
+
+	writeDB, err := sql.Open("sqlite", buildDSN(dbPath, false))
+	if err != nil {
+		return nil, fmt.Errorf("open write sqlite: %w", err)
+	}
+	writeDB.SetMaxOpenConns(1)
+	writeDB.SetMaxIdleConns(1)
+
+	if _, err := writeDB.Exec(schemaDDL); err != nil {
+		_ = writeDB.Close()
+		return nil, fmt.Errorf("apply schema DDL: %w", err)
+	}
+
+	readDB, err := sql.Open("sqlite", buildDSN(dbPath, true))
+	if err != nil {
+		_ = writeDB.Close()
+		return nil, fmt.Errorf("open read sqlite: %w", err)
+	}
+	readDB.SetMaxOpenConns(4)
+	readDB.SetMaxIdleConns(4)
+
+	if err := readDB.Ping(); err != nil {
+		_ = readDB.Close()
+		_ = writeDB.Close()
+		return nil, fmt.Errorf("ping read sqlite: %w", err)
+	}
+
+	return &SQLiteStore{
+		dbPath:  dbPath,
+		writeDB: writeDB,
+		readDB:  readDB,
+	}, nil
+}
+
+func (s *SQLiteStore) Vacuum(ctx context.Context) error {
+	_, err := s.writeDB.ExecContext(ctx, `VACUUM`)
+	return err
+}
+
+func (s *SQLiteStore) Close() error {
+	err1 := s.readDB.Close()
+	err2 := s.writeDB.Close()
+	if err1 != nil {
+		return err1
+	}
+	return err2
+}

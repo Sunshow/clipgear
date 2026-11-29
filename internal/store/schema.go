@@ -1,0 +1,101 @@
+package store
+
+const schemaDDL = `
+CREATE TABLE IF NOT EXISTS clip_items (
+    seq             INTEGER PRIMARY KEY AUTOINCREMENT,
+    id              TEXT NOT NULL UNIQUE,
+    content_hash    TEXT NOT NULL,
+    primary_type    TEXT NOT NULL,
+    plain_text      TEXT NOT NULL DEFAULT '',
+    char_count      INTEGER NOT NULL DEFAULT 0,
+    byte_size       INTEGER NOT NULL DEFAULT 0,
+    preview_meta    TEXT NOT NULL DEFAULT '{}',
+    source_app_id   TEXT NOT NULL DEFAULT '',
+    source_app_name TEXT NOT NULL DEFAULT '',
+    is_pinned       INTEGER NOT NULL DEFAULT 0,
+    copy_count      INTEGER NOT NULL DEFAULT 1,
+    last_copied_at  INTEGER NOT NULL,
+    created_at      INTEGER NOT NULL,
+    updated_at      INTEGER NOT NULL,
+    deleted_at      INTEGER DEFAULT NULL,
+    device_id       TEXT NOT NULL DEFAULT ''
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_clip_items_active_hash
+    ON clip_items(content_hash) WHERE deleted_at IS NULL;
+
+CREATE INDEX IF NOT EXISTS idx_clip_items_timeline
+    ON clip_items(last_copied_at DESC, id DESC) WHERE deleted_at IS NULL;
+
+CREATE INDEX IF NOT EXISTS idx_clip_items_type_timeline
+    ON clip_items(primary_type, last_copied_at DESC, id DESC) WHERE deleted_at IS NULL;
+
+CREATE INDEX IF NOT EXISTS idx_clip_items_pinned_timeline
+    ON clip_items(last_copied_at DESC, id DESC) WHERE is_pinned = 1 AND deleted_at IS NULL;
+
+CREATE INDEX IF NOT EXISTS idx_clip_items_source_app
+    ON clip_items(source_app_id) WHERE deleted_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS clip_formats (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    item_id     TEXT NOT NULL REFERENCES clip_items(id) ON DELETE CASCADE,
+    uti_type    TEXT NOT NULL,
+    byte_size   INTEGER NOT NULL,
+    inline_data BLOB DEFAULT NULL,
+    blob_hash   TEXT DEFAULT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_clip_formats_item ON clip_formats(item_id);
+CREATE INDEX IF NOT EXISTS idx_clip_formats_blob ON clip_formats(blob_hash) WHERE blob_hash IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS collections (
+    id          TEXT PRIMARY KEY,
+    name        TEXT NOT NULL,
+    icon        TEXT NOT NULL DEFAULT 'folder',
+    sort_order  INTEGER NOT NULL DEFAULT 0,
+    created_at  INTEGER NOT NULL,
+    updated_at  INTEGER NOT NULL,
+    deleted_at  INTEGER DEFAULT NULL
+);
+
+CREATE TABLE IF NOT EXISTS collection_items (
+    collection_id TEXT NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+    item_id       TEXT NOT NULL REFERENCES clip_items(id) ON DELETE CASCADE,
+    added_at      INTEGER NOT NULL,
+    PRIMARY KEY (collection_id, item_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_collection_items_item
+    ON collection_items(item_id, collection_id);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS clip_fts USING fts5(
+    plain_text,
+    source_app_name,
+    content='clip_items',
+    content_rowid='seq',
+    tokenize='trigram case_sensitive 0'
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_clip_items_ai AFTER INSERT ON clip_items
+WHEN NEW.deleted_at IS NULL BEGIN
+    INSERT INTO clip_fts(rowid, plain_text, source_app_name)
+    VALUES (NEW.seq, NEW.plain_text, NEW.source_app_name);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_clip_items_ad AFTER DELETE ON clip_items
+WHEN OLD.deleted_at IS NULL BEGIN
+    INSERT INTO clip_fts(clip_fts, rowid, plain_text, source_app_name)
+    VALUES ('delete', OLD.seq, OLD.plain_text, OLD.source_app_name);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_clip_items_au
+AFTER UPDATE OF plain_text, source_app_name, deleted_at ON clip_items BEGIN
+    INSERT INTO clip_fts(clip_fts, rowid, plain_text, source_app_name)
+    SELECT 'delete', OLD.seq, OLD.plain_text, OLD.source_app_name
+    WHERE OLD.deleted_at IS NULL;
+
+    INSERT INTO clip_fts(rowid, plain_text, source_app_name)
+    SELECT NEW.seq, NEW.plain_text, NEW.source_app_name
+    WHERE NEW.deleted_at IS NULL;
+END;
+`
