@@ -1,0 +1,115 @@
+package model
+
+const (
+	AppBundleID          = "com.sunshow.clipgear"
+	SelfWriteMarkerUTI   = "com.sunshow.clipgear.internal"
+	BenchmarkAppBundleID = "dev.clipgear.benchmark"
+	MaxSnippetRunes      = 300
+	InlineFormatMaxBytes = 16 * 1024
+)
+
+type PrimaryType string
+
+const (
+	TypeText     PrimaryType = "text"
+	TypeRichText PrimaryType = "richtext"
+	TypeLink     PrimaryType = "link"
+	TypeColor    PrimaryType = "color"
+	TypeImage    PrimaryType = "image"
+	TypeFile     PrimaryType = "file"
+)
+
+type FilterTab string
+
+const (
+	FilterAll    FilterTab = "all"
+	FilterPinned FilterTab = "pinned"
+	FilterToday  FilterTab = "today"
+	FilterText   FilterTab = "text"
+	FilterImage  FilterTab = "image"
+	FilterLink   FilterTab = "link"
+	FilterFile   FilterTab = "file"
+	FilterColor  FilterTab = "color"
+)
+
+type PasteMode string
+
+const (
+	PasteOriginal  PasteMode = "original"
+	PastePlainText PasteMode = "plaintext"
+)
+
+type ListQuery struct {
+	Filter       FilterTab `json:"filter"`
+	CollectionID string    `json:"collectionId,omitempty"`
+	Keyword      string    `json:"keyword,omitempty"`
+	Cursor       string    `json:"cursor,omitempty"`
+	Limit        int       `json:"limit"`
+	IncludeTotal bool      `json:"includeTotal,omitempty"`
+}
+
+type ClipItemSummary struct {
+	ID            string      `json:"id"`
+	PrimaryType   PrimaryType `json:"primaryType"`
+	Snippet       string      `json:"snippet"`
+	Truncated     bool        `json:"truncated"`
+	CharCount     int         `json:"charCount"`
+	ByteSize      int64       `json:"byteSize"`
+	PreviewMeta   string      `json:"previewMeta"`
+	SourceAppID   string      `json:"sourceAppId"`
+	SourceAppName string      `json:"sourceAppName"`
+	IsPinned      bool        `json:"isPinned"`
+	CollectionIDs []string    `json:"collectionIds"`
+	CopyCount     int         `json:"copyCount"`
+	LastCopiedAt  int64       `json:"lastCopiedAt"`
+}
+
+type ListResult struct {
+	Items      []ClipItemSummary `json:"items"`
+	NextCursor string            `json:"nextCursor"`
+	HasMore    bool              `json:"hasMore"`
+	TotalCount int64             `json:"totalCount"`
+}
+
+type FileEntryStatus struct {
+	Path   string `json:"path"`
+	Name   string `json:"name"`
+	IsDir  bool   `json:"isDir"`
+	Exists bool   `json:"exists"`
+}
+
+type ClipItemDetail struct {
+	ClipItemSummary
+	PlainText string            `json:"plainText"`
+	Files     []FileEntryStatus `json:"files,omitempty"`
+	CreatedAt int64             `json:"createdAt"`
+}
+
+type Collection struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Icon      string `json:"icon"`
+	SortOrder int    `json:"sortOrder"`
+	ItemCount int64  `json:"itemCount"`
+}
+
+type StorageStats struct {
+	TotalItems     int64 `json:"totalItems"`
+	PinnedItems    int64 `json:"pinnedItems"`
+	BenchmarkItems int64 `json:"benchmarkItems"`
+	DBBytes        int64 `json:"dbBytes"`
+	BlobsBytes     int64 `json:"blobsBytes"`
+	ThumbsBytes    int64 `json:"thumbsBytes"`
+}
+
+type SourceAppSummary struct {
+	BundleID string `json:"bundleId"`
+	Name     string `json:"name"`
+}
+
+type BenchmarkReport struct {
+	GeneratedCount     int   `json:"generatedCount"`
+	TrigramSearchP95Ms int64 `json:"trigramSearchP95Ms"`
+	ShortSearchP95Ms   int64 `json:"shortSearchP95Ms"`
+	FirstPageP95Ms     int64 `json:"firstPageP95Ms"`
+}
