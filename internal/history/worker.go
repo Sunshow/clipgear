@@ -10,24 +10,45 @@ import (
 const tombstoneRetentionMs = 7 * 24 * 3600 * 1000
 
 func (s *DefaultService) StartBackgroundWorkers(ctx context.Context) {
-	go s.runThumbnailWorker(ctx)
-	go s.runMaintenanceLoop(ctx)
+	s.bgWg.Add(2)
+	go func() {
+		defer s.bgWg.Done()
+		s.runThumbnailWorker(ctx)
+	}()
+	go func() {
+		defer s.bgWg.Done()
+		s.runMaintenanceLoop(ctx)
+	}()
+}
+
+// Wait 阻塞等待所有后台异步协程（缩略图队列、定期维护、图标提取与溢出任务）安全退出。
+func (s *DefaultService) Wait() {
+	s.bgWg.Wait()
 }
 
 func (s *DefaultService) processThumbJob(ctx context.Context, job thumbJob) {
 	if ctx.Err() != nil {
 		return
 	}
-	if _, err := s.blobs.GenerateThumbnail(job.blobHash, 240); err != nil {
-		slog.Warn("generate thumbnail failed", "blob", job.blobHash, "err", err)
-		return
-	}
-	if ctx.Err() != nil {
-		return
-	}
-	job.metaMap["thumbReady"] = true
-	metaBytes, _ := json.Marshal(job.metaMap)
-	if err := s.store.UpdateThumbReady(ctx, job.itemID, string(metaBytes)); err == nil {
+	updated := func() bool {
+		s.blobMu.RLock()
+		defer s.blobMu.RUnlock()
+
+		if ctx.Err() != nil {
+			return false
+		}
+		if _, err := s.blobs.GenerateThumbnail(job.blobHash, 240); err != nil {
+			slog.Warn("generate thumbnail failed", "blob", job.blobHash, "err", err)
+			return false
+		}
+		if ctx.Err() != nil {
+			return false
+		}
+		job.metaMap["thumbReady"] = true
+		metaBytes, _ := json.Marshal(job.metaMap)
+		return s.store.UpdateThumbReady(ctx, job.itemID, string(metaBytes)) == nil
+	}()
+	if updated {
 		s.emitChanged("thumb_ready", job.itemID)
 	}
 }
@@ -38,6 +59,9 @@ func (s *DefaultService) runThumbnailWorker(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case job := <-s.thumbCh:
+			if ctx.Err() != nil {
+				return
+			}
 			s.processThumbJob(ctx, job)
 		}
 	}
@@ -68,6 +92,9 @@ func (s *DefaultService) runMaintenanceLoop(ctx context.Context) {
 
 func (s *DefaultService) RunMaintenanceNow(ctx context.Context) error {
 	cfg := s.cfgMgr.Get()
+	s.blobMu.Lock()
+	defer s.blobMu.Unlock()
+
 	refs, err := s.store.RunRetentionAndPurge(
 		ctx,
 		cfg.RetentionDays,

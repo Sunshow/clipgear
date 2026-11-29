@@ -127,9 +127,13 @@ func (s *DefaultService) ClearBenchmarkData(ctx context.Context) (int64, error) 
 		return 0, err
 	}
 	// 仅统计当前存活引用并回收孤儿 Blob，绝不触发用户的按天数/条数淘汰策略
-	if refs, refErr := s.store.RunRetentionAndPurge(ctx, 0, 0, 0, time.Now().UnixMilli()); refErr == nil {
-		_, _ = s.blobs.DeleteUnreferenced(refs)
-	}
+	func() {
+		s.blobMu.Lock()
+		defer s.blobMu.Unlock()
+		if refs, refErr := s.store.RunRetentionAndPurge(ctx, 0, 0, 0, time.Now().UnixMilli()); refErr == nil {
+			_, _ = s.blobs.DeleteUnreferenced(refs)
+		}
+	}()
 	_ = s.store.Vacuum(ctx)
 	s.emitChanged("deleted", "")
 	return deleted, nil

@@ -62,6 +62,8 @@ type DefaultService struct {
 	appDetect    platform.AppDetector
 	win          platform.WindowIntegration
 	events       EventEmitter
+	blobMu       sync.RWMutex
+	bgWg         sync.WaitGroup
 	thumbCh      chan thumbJob
 	iconInFlight sync.Map
 }
@@ -130,41 +132,16 @@ func (s *DefaultService) Ingest(ctx context.Context, p capture.IngestPayload) er
 	cfg := s.cfgMgr.Get()
 	nowMs := time.Now().UnixMilli()
 
-	var contentHash string
-	var byteSize int64
-	var formats []store.FormatRecord
 	plainText := p.PlainText
 	metaMap := make(map[string]any, len(p.PreviewMeta))
 	for k, v := range p.PreviewMeta {
 		metaMap[k] = v
 	}
 
-	needsThumb := false
-	switch p.PrimaryType {
-	case model.TypeImage:
-		imgMeta, err := s.blobs.SaveNormalizedImage(p.RawImageBytes)
-		if err != nil {
-			return fmt.Errorf("normalize image: %w", err)
-		}
-		_, thumbStatErr := os.Stat(s.blobs.ThumbPath(imgMeta.BlobHash))
-		thumbExists := thumbStatErr == nil
-		needsThumb = !thumbExists
-
-		contentHash = imgMeta.ContentHash
-		byteSize = imgMeta.ByteSize
-		metaMap["blobHash"] = imgMeta.BlobHash
-		metaMap["thumbReady"] = thumbExists
-		metaMap["width"] = imgMeta.Width
-		metaMap["height"] = imgMeta.Height
-		metaMap["format"] = "png"
-		formats = []store.FormatRecord{{
-			UTIType:  "public.png",
-			ByteSize: imgMeta.ByteSize,
-			BlobHash: imgMeta.BlobHash,
-		}}
-
-	case model.TypeFile:
-		normFiles := model.NormalizeFilePaths(p.FileURLs)
+	var normFiles []string
+	var rawFileJSON []byte
+	if p.PrimaryType == model.TypeFile {
+		normFiles = model.NormalizeFilePaths(p.FileURLs)
 		if len(normFiles) > 0 {
 			if plainText == "" {
 				plainText = strings.Join(normFiles, "\n")
@@ -181,61 +158,108 @@ func (s *DefaultService) Ingest(ctx context.Context, p capture.IngestPayload) er
 			_, isDir := statWithTimeout(normFiles[0], 150*time.Millisecond)
 			metaMap["isDir"] = isDir
 		}
-		contentHash = model.HashFiles(normFiles)
-		rawJSON, err := json.Marshal(normFiles)
+		rawFileJSON, err = json.Marshal(normFiles)
 		if err != nil {
 			return err
-		}
-		rec, err := s.makeFormatRecord("public.file-url", rawJSON)
-		if err != nil {
-			return err
-		}
-		byteSize = rec.ByteSize
-		formats = []store.FormatRecord{rec}
-
-	default:
-		contentHash = model.HashText(plainText)
-		plainRec, err := s.makeFormatRecord("public.utf8-plain-text", []byte(plainText))
-		if err != nil {
-			return err
-		}
-		byteSize = plainRec.ByteSize
-		formats = append(formats, plainRec)
-		for _, extra := range p.ExtraFormats {
-			rec, err := s.makeFormatRecord(extra.UTI, extra.Bytes)
-			if err != nil {
-				return err
-			}
-			formats = append(formats, rec)
 		}
 	}
 
-	metaBytes, _ := json.Marshal(metaMap)
-	savedID, _, err := s.store.UpsertClipItem(ctx, store.UpsertRecord{
-		ID:            id,
-		ContentHash:   contentHash,
-		PrimaryType:   p.PrimaryType,
-		PlainText:     plainText,
-		CharCount:     utf8.RuneCountInString(plainText),
-		ByteSize:      byteSize,
-		PreviewMeta:   string(metaBytes),
-		SourceAppID:   p.SourceApp.BundleID,
-		SourceAppName: p.SourceApp.Name,
-		DeviceID:      cfg.DeviceID,
-		NowMs:         nowMs,
-		Formats:       formats,
-	})
+	var savedID string
+	needsThumb := false
+	storeFailed := false
+
+	err = func() error {
+		s.blobMu.RLock()
+		defer s.blobMu.RUnlock()
+
+		var contentHash string
+		var byteSize int64
+		var formats []store.FormatRecord
+
+		switch p.PrimaryType {
+		case model.TypeImage:
+			imgMeta, imgErr := s.blobs.SaveNormalizedImage(p.RawImageBytes)
+			if imgErr != nil {
+				return fmt.Errorf("normalize image: %w", imgErr)
+			}
+			_, thumbStatErr := os.Stat(s.blobs.ThumbPath(imgMeta.BlobHash))
+			thumbExists := thumbStatErr == nil
+			needsThumb = !thumbExists
+
+			contentHash = imgMeta.ContentHash
+			byteSize = imgMeta.ByteSize
+			metaMap["blobHash"] = imgMeta.BlobHash
+			metaMap["thumbReady"] = thumbExists
+			metaMap["width"] = imgMeta.Width
+			metaMap["height"] = imgMeta.Height
+			metaMap["format"] = "png"
+			formats = []store.FormatRecord{{
+				UTIType:  "public.png",
+				ByteSize: imgMeta.ByteSize,
+				BlobHash: imgMeta.BlobHash,
+			}}
+
+		case model.TypeFile:
+			contentHash = model.HashFiles(normFiles)
+			rec, fmtErr := s.makeFormatRecord("public.file-url", rawFileJSON)
+			if fmtErr != nil {
+				return fmtErr
+			}
+			byteSize = rec.ByteSize
+			formats = []store.FormatRecord{rec}
+
+		default:
+			contentHash = model.HashText(plainText)
+			plainRec, fmtErr := s.makeFormatRecord("public.utf8-plain-text", []byte(plainText))
+			if fmtErr != nil {
+				return fmtErr
+			}
+			byteSize = plainRec.ByteSize
+			formats = append(formats, plainRec)
+			for _, extra := range p.ExtraFormats {
+				rec, extraErr := s.makeFormatRecord(extra.UTI, extra.Bytes)
+				if extraErr != nil {
+					return extraErr
+				}
+				formats = append(formats, rec)
+			}
+		}
+
+		metaBytes, _ := json.Marshal(metaMap)
+		var upsertErr error
+		savedID, _, upsertErr = s.store.UpsertClipItem(ctx, store.UpsertRecord{
+			ID:            id,
+			ContentHash:   contentHash,
+			PrimaryType:   p.PrimaryType,
+			PlainText:     plainText,
+			CharCount:     utf8.RuneCountInString(plainText),
+			ByteSize:      byteSize,
+			PreviewMeta:   string(metaBytes),
+			SourceAppID:   p.SourceApp.BundleID,
+			SourceAppName: p.SourceApp.Name,
+			DeviceID:      cfg.DeviceID,
+			NowMs:         nowMs,
+			Formats:       formats,
+		})
+		if upsertErr != nil {
+			storeFailed = true
+			return upsertErr
+		}
+		return nil
+	}()
 	if err != nil {
-		if s.events != nil {
+		if storeFailed && s.events != nil {
 			s.events.Emit("app:toast", map[string]any{"level": "error", "message": "写入剪贴板历史失败: " + err.Error()})
 		}
 		return err
 	}
 
-	if p.SourceApp.BundleID != "" && s.appDetect != nil && !s.blobs.HasAppIcon(p.SourceApp.BundleID) {
+	if ctx.Err() == nil && p.SourceApp.BundleID != "" && s.appDetect != nil && !s.blobs.HasAppIcon(p.SourceApp.BundleID) {
 		bundleID := p.SourceApp.BundleID
 		if _, loaded := s.iconInFlight.LoadOrStore(bundleID, struct{}{}); !loaded {
+			s.bgWg.Add(1)
 			go func() {
+				defer s.bgWg.Done()
 				defer s.iconInFlight.Delete(bundleID)
 				if ctx.Err() != nil {
 					return
@@ -250,7 +274,7 @@ func (s *DefaultService) Ingest(ctx context.Context, p capture.IngestPayload) er
 		}
 	}
 
-	if p.PrimaryType == model.TypeImage && needsThumb {
+	if ctx.Err() == nil && p.PrimaryType == model.TypeImage && needsThumb {
 		if blobHash, ok := metaMap["blobHash"].(string); ok && blobHash != "" {
 			clonedMeta := make(map[string]any, len(metaMap))
 			for k, v := range metaMap {
@@ -260,7 +284,11 @@ func (s *DefaultService) Ingest(ctx context.Context, p capture.IngestPayload) er
 			select {
 			case s.thumbCh <- job:
 			default:
-				go s.processThumbJob(ctx, job)
+				s.bgWg.Add(1)
+				go func() {
+					defer s.bgWg.Done()
+					s.processThumbJob(ctx, job)
+				}()
 			}
 		}
 	}
@@ -350,11 +378,17 @@ func (s *DefaultService) UpdateItemText(ctx context.Context, id string, newText 
 	newType, metaMap := capture.ClassifyTextValue(newText)
 	metaJSON, _ := json.Marshal(metaMap)
 	newHash := model.HashText(newText)
-	fmtRec, err := s.makeFormatRecord("public.utf8-plain-text", []byte(newText))
-	if err != nil {
-		return nil, err
-	}
-	survivingID, err := s.store.UpdateItemText(ctx, id, newText, newHash, newType, string(metaJSON), fmtRec, time.Now().UnixMilli())
+
+	survivingID, err := func() (string, error) {
+		s.blobMu.RLock()
+		defer s.blobMu.RUnlock()
+
+		fmtRec, fmtErr := s.makeFormatRecord("public.utf8-plain-text", []byte(newText))
+		if fmtErr != nil {
+			return "", fmtErr
+		}
+		return s.store.UpdateItemText(ctx, id, newText, newHash, newType, string(metaJSON), fmtRec, time.Now().UnixMilli())
+	}()
 	if err != nil {
 		return nil, err
 	}

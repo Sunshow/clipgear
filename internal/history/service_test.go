@@ -3,8 +3,10 @@ package history_test
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"image"
 	"image/color"
+	"image/png"
 	"os"
 	"path/filepath"
 	"strings"
@@ -46,9 +48,6 @@ func (e *recordingEmitter) hasEvent(name string) bool {
 }
 
 func TestHistoryService_ImageAsyncThumb_FilePaste_LargeEdit_AndBenchmark(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
 	tmp := t.TempDir()
 	cfgMgr, _ := config.NewFileManager(filepath.Join(tmp, "config.json"))
 	blobMgr, _ := blob.NewFSManager(filepath.Join(tmp, "blobs"), filepath.Join(tmp, "thumbs"), filepath.Join(tmp, "icons"))
@@ -58,9 +57,14 @@ func TestHistoryService_ImageAsyncThumb_FilePaste_LargeEdit_AndBenchmark(t *test
 	}
 	defer st.Close()
 
+	ctx, cancel := context.WithCancel(context.Background())
 	mockPlat := platform.NewMockPlatform()
 	emitter := &recordingEmitter{}
 	svc := history.NewService(cfgMgr, st, blobMgr, mockPlat, mockPlat, mockPlat, emitter)
+	defer func() {
+		cancel()
+		svc.Wait()
+	}()
 	svc.StartBackgroundWorkers(ctx)
 
 	// 1. 入库 TIFF 图片，验证归一化单 PNG 存储 + 异步缩略图最终就绪
@@ -183,9 +187,6 @@ func TestHistoryService_ImageAsyncThumb_FilePaste_LargeEdit_AndBenchmark(t *test
 }
 
 func TestHistoryService_Collections_Pin_Maintenance_AndRichPaste(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
 	tmp := t.TempDir()
 	cfgMgr, err := config.NewFileManager(filepath.Join(tmp, "config.json"))
 	if err != nil {
@@ -201,9 +202,14 @@ func TestHistoryService_Collections_Pin_Maintenance_AndRichPaste(t *testing.T) {
 	}
 	defer st.Close()
 
+	ctx, cancel := context.WithCancel(context.Background())
 	mockPlat := platform.NewMockPlatform()
 	emitter := &recordingEmitter{}
 	svc := history.NewService(cfgMgr, st, blobMgr, mockPlat, mockPlat, mockPlat, emitter)
+	defer func() {
+		cancel()
+		svc.Wait()
+	}()
 
 	// 1. 富文本入库及原格式 / 纯文本粘贴（有辅助功能权限时自动模拟 Cmd+V）
 	mockPlat.SetAccessibilityTrusted(true)
@@ -325,4 +331,184 @@ func TestHistoryService_Collections_Pin_Maintenance_AndRichPaste(t *testing.T) {
 		t.Fatalf("ListRecentSourceApps() error = %v", err)
 	}
 	_ = apps
+}
+
+type slowIconDetector struct {
+	*platform.MockPlatform
+	iconPNG []byte
+}
+
+func (d *slowIconDetector) ExtractAppIconPNG(_ string) ([]byte, error) {
+	time.Sleep(10 * time.Millisecond)
+	return d.iconPNG, nil
+}
+
+func TestHistoryService_ConcurrentBlobIngestEdit_AndMaintenanceGC(t *testing.T) {
+	tmp := t.TempDir()
+	cfgMgr, err := config.NewFileManager(filepath.Join(tmp, "config.json"))
+	if err != nil {
+		t.Fatalf("NewFileManager() error = %v", err)
+	}
+	blobMgr, err := blob.NewFSManager(filepath.Join(tmp, "blobs"), filepath.Join(tmp, "thumbs"), filepath.Join(tmp, "icons"))
+	if err != nil {
+		t.Fatalf("NewFSManager() error = %v", err)
+	}
+	st, err := store.OpenSQLiteStore(filepath.Join(tmp, "clipgear.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLiteStore() error = %v", err)
+	}
+	defer st.Close()
+
+	var iconBuf bytes.Buffer
+	iconImg := image.NewNRGBA(image.Rect(0, 0, 16, 16))
+	_ = png.Encode(&iconBuf, iconImg)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	mockPlat := platform.NewMockPlatform()
+	appDet := &slowIconDetector{MockPlatform: mockPlat, iconPNG: iconBuf.Bytes()}
+	emitter := &recordingEmitter{}
+	svc := history.NewService(cfgMgr, st, blobMgr, mockPlat, appDet, mockPlat, emitter)
+	defer func() {
+		cancel()
+		svc.Wait()
+	}()
+	svc.StartBackgroundWorkers(ctx)
+
+	// 预置 8 条待并发编辑为 >16KB 大文本的初始记录
+	const editTargets = 8
+	editIDs := make([]string, 0, editTargets)
+	for i := range editTargets {
+		seedText := fmt.Sprintf("seed-item-%d", i)
+		if err := svc.Ingest(ctx, capture.IngestPayload{
+			PrimaryType: model.TypeText,
+			PlainText:   seedText,
+		}); err != nil {
+			t.Fatalf("seed Ingest(%d) error = %v", i, err)
+		}
+	}
+	seedList, err := svc.ListItems(ctx, model.ListQuery{Filter: model.FilterText, Limit: 20})
+	if err != nil || len(seedList.Items) != editTargets {
+		t.Fatalf("expected %d seed items, got %+v (err=%v)", editTargets, seedList, err)
+	}
+	for _, it := range seedList.Items {
+		editIDs = append(editIDs, it.ID)
+	}
+
+	stopGC := make(chan struct{})
+	var gcWg sync.WaitGroup
+	for g := range 2 {
+		gcWg.Add(1)
+		go func(workerIdx int) {
+			defer gcWg.Done()
+			iter := 0
+			for {
+				select {
+				case <-stopGC:
+					return
+				default:
+					if (workerIdx+iter)%2 == 0 {
+						_ = svc.RunMaintenanceNow(ctx)
+					} else {
+						_, _ = svc.ClearBenchmarkData(ctx)
+					}
+					iter++
+				}
+			}
+		}(g)
+	}
+
+	var writersWg sync.WaitGroup
+	errCh := make(chan error, 64)
+
+	// 并发写入不同像素的图片（触发 SaveNormalizedImage + 异步缩略图）
+	for w := range 2 {
+		writersWg.Add(1)
+		go func(worker int) {
+			defer writersWg.Done()
+			for i := range 10 {
+				img := image.NewNRGBA(image.Rect(0, 0, 32, 32))
+				img.SetNRGBA(worker, i, color.NRGBA{R: uint8(worker*50 + 10), G: uint8(i*20 + 5), B: 128, A: 255})
+				var raw bytes.Buffer
+				_ = png.Encode(&raw, img)
+				if err := svc.Ingest(ctx, capture.IngestPayload{
+					PrimaryType:   model.TypeImage,
+					RawImageBytes: raw.Bytes(),
+					SourceApp:     platform.AppInfo{BundleID: fmt.Sprintf("com.example.app%d", i%4), Name: "App"},
+				}); err != nil {
+					errCh <- fmt.Errorf("concurrent image Ingest: %w", err)
+					return
+				}
+			}
+		}(w)
+	}
+
+	// 并发写入 >16KB 大文本（触发 makeFormatRecord PutBytes）
+	for w := range 2 {
+		writersWg.Add(1)
+		go func(worker int) {
+			defer writersWg.Done()
+			for i := range 10 {
+				big := fmt.Sprintf("worker-%d-item-%d-", worker, i) + strings.Repeat("并发大文本压测PAYLOAD_", 1200)
+				if err := svc.Ingest(ctx, capture.IngestPayload{
+					PrimaryType: model.TypeText,
+					PlainText:   big,
+					SourceApp:   platform.AppInfo{BundleID: fmt.Sprintf("com.example.editor%d", i%4), Name: "Editor"},
+				}); err != nil {
+					errCh <- fmt.Errorf("concurrent big text Ingest: %w", err)
+					return
+				}
+			}
+		}(w)
+	}
+
+	// 并发将预置文本编辑为 >16KB 大文本（触发 UpdateItemText makeFormatRecord PutBytes）
+	for idx, targetID := range editIDs {
+		writersWg.Add(1)
+		go func(i int, id string) {
+			defer writersWg.Done()
+			editedBig := fmt.Sprintf("edited-%d-", i) + strings.Repeat("编辑后超16KB内容验证_", 1200)
+			if _, err := svc.UpdateItemText(ctx, id, editedBig); err != nil {
+				errCh <- fmt.Errorf("concurrent UpdateItemText(%d): %w", i, err)
+			}
+		}(idx, targetID)
+	}
+
+	writersWg.Wait()
+	close(stopGC)
+	gcWg.Wait()
+	close(errCh)
+
+	for wErr := range errCh {
+		t.Fatalf("concurrent writer error: %v", wErr)
+	}
+
+	// 再执行一次维护，确保所有已提交记录的关联 Blob 均完好存在、无悬空引用
+	if err := svc.RunMaintenanceNow(ctx); err != nil {
+		t.Fatalf("final RunMaintenanceNow() error = %v", err)
+	}
+
+	allItems, err := svc.ListItems(ctx, model.ListQuery{Filter: model.FilterAll, Limit: 100, IncludeTotal: true})
+	if err != nil {
+		t.Fatalf("ListItems(all) error = %v", err)
+	}
+	const expectedTotal = 2*10 + 2*10 + editTargets // 48 条均使用外部 Blob 存储
+	if int(allItems.TotalCount) != expectedTotal || len(allItems.Items) != expectedTotal {
+		t.Fatalf("expected %d active items, got total=%d len=%d", expectedTotal, allItems.TotalCount, len(allItems.Items))
+	}
+
+	for _, it := range allItems.Items {
+		_, fmts, err := st.GetItemByID(ctx, it.ID)
+		if err != nil || len(fmts) == 0 {
+			t.Fatalf("GetItemByID(%s) formats empty or err = %v", it.ID, err)
+		}
+		for _, f := range fmts {
+			if f.BlobHash == "" {
+				t.Fatalf("expected item %s (%s) to use blob storage, got inline", it.ID, it.PrimaryType)
+			}
+			raw, err := blobMgr.GetBytes(f.BlobHash)
+			if err != nil || len(raw) == 0 {
+				t.Fatalf("dangling blob_hash %s for item %s (%s): err=%v", f.BlobHash, it.ID, it.PrimaryType, err)
+			}
+		}
+	}
 }
