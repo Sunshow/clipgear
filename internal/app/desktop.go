@@ -31,9 +31,12 @@ const (
 )
 
 type DesktopApp struct {
-	wailsApp *application.App
-	cfgMgr   config.Manager
-	winInt   platform.WindowIntegration
+	wailsApp   *application.App
+	cfgMgr     config.Manager
+	winInt     platform.WindowIntegration
+	onShutdown func()
+	unsubCfg   func()
+	quitWails  func()
 
 	tray        *application.SystemTray
 	popupWin    *application.WebviewWindow
@@ -43,6 +46,8 @@ type DesktopApp struct {
 
 	mu                sync.Mutex
 	shutdownOnce      sync.Once
+	shuttingDown      atomic.Bool
+	quitStarted       atomic.Bool
 	shortcutConflict  string
 	contextMenuOpen   atomic.Bool
 	suppressBlurUntil atomic.Int64
@@ -54,9 +59,22 @@ var (
 )
 
 func (d *DesktopApp) Emit(eventName string, payload any) {
-	if d.wailsApp != nil {
-		d.wailsApp.Event.Emit(eventName, payload)
+	if d.shuttingDown.Load() || d.wailsApp == nil {
+		return
 	}
+	d.wailsApp.Event.Emit(eventName, payload)
+}
+
+func (d *DesktopApp) runShutdown() {
+	d.shuttingDown.Store(true)
+	d.shutdownOnce.Do(func() {
+		if d.unsubCfg != nil {
+			d.unsubCfg()
+		}
+		if d.onShutdown != nil {
+			d.onShutdown()
+		}
+	})
 }
 
 func normalizeWailsAccelerator(sc string) string {
@@ -100,8 +118,9 @@ func NewDesktopApp(
 	buildService func(emitter history.EventEmitter) history.Service,
 ) *DesktopApp {
 	d := &DesktopApp{
-		cfgMgr: cfgMgr,
-		winInt: winInt,
+		cfgMgr:     cfgMgr,
+		winInt:     winInt,
+		onShutdown: onShutdown,
 	}
 	svc := buildService(d)
 	binding := NewClipGearBinding(dataDir, cfgMgr, svc, winInt, d, d)
@@ -126,14 +145,17 @@ func NewDesktopApp(
 			},
 		},
 		OnShutdown: func() {
-			if onShutdown != nil {
-				d.shutdownOnce.Do(onShutdown)
-			}
+			d.runShutdown()
 		},
 		Mac: application.MacOptions{
 			ActivationPolicy: application.ActivationPolicyAccessory,
 		},
 	})
+	d.quitWails = func() {
+		if d.wailsApp != nil {
+			d.wailsApp.Quit()
+		}
+	}
 
 	d.setupWindows()
 	d.setupTray(trayIcon)
@@ -168,7 +190,7 @@ func (d *DesktopApp) setupWindows() {
 	})
 
 	d.popupWin.OnWindowEvent(events.Common.WindowLostFocus, func(_ *application.WindowEvent) {
-		if time.Now().UnixMilli() < d.suppressBlurUntil.Load() {
+		if d.shuttingDown.Load() || time.Now().UnixMilli() < d.suppressBlurUntil.Load() {
 			return
 		}
 		d.contextMenuOpen.Store(false)
@@ -237,7 +259,10 @@ func (d *DesktopApp) setupTray(iconBytes []byte) {
 }
 
 func (d *DesktopApp) setupConfigSync() {
-	d.cfgMgr.Subscribe(func(_, newCfg config.AppConfig) {
+	d.unsubCfg = d.cfgMgr.Subscribe(func(_, newCfg config.AppConfig) {
+		if d.shuttingDown.Load() {
+			return
+		}
 		if d.showItem != nil {
 			d.showItem.SetLabel(formatShowMenuLabel(newCfg.GlobalShortcut))
 		}
@@ -356,9 +381,17 @@ func (d *DesktopApp) SetContextMenuOpen(open bool) {
 }
 
 func (d *DesktopApp) Quit() {
-	if d.wailsApp != nil {
-		d.wailsApp.Quit()
+	if !d.quitStarted.CompareAndSwap(false, true) {
+		return
 	}
+	go func() {
+		d.runShutdown()
+		if d.quitWails != nil {
+			d.quitWails()
+		} else if d.wailsApp != nil {
+			d.wailsApp.Quit()
+		}
+	}()
 }
 
 func (d *DesktopApp) Run() error {

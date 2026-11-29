@@ -20,6 +20,7 @@ type WindowController interface {
 
 type ClipGearBinding struct {
 	dataDir string
+	openCmd string
 	cfgMgr  config.Manager
 	svc     history.Service
 	winInt  platform.WindowIntegration
@@ -166,8 +167,23 @@ func (b *ClipGearBinding) RequestAccessibilityPermission() bool {
 	return false
 }
 
+func startAndReapCommand(name string, args ...string) error {
+	cmd := exec.Command(name, args...)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() {
+		_ = cmd.Wait()
+	}()
+	return nil
+}
+
 func (b *ClipGearBinding) OpenDataDirectory() error {
-	return exec.Command("open", b.dataDir).Start()
+	openCmd := b.openCmd
+	if openCmd == "" {
+		openCmd = "open"
+	}
+	return startAndReapCommand(openCmd, b.dataDir)
 }
 
 func (b *ClipGearBinding) GetStorageStats() (*model.StorageStats, error) {

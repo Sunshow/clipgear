@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"clipgear/internal/app"
 	"clipgear/internal/blob"
@@ -30,6 +31,22 @@ func resolveFrontendFS() fs.FS {
 	return os.DirFS("frontend/dist")
 }
 
+func waitWithTimeout(fn func(), timeout time.Duration) bool {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		fn()
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
 func main() {
 	paths, err := config.ResolveDataPaths()
 	if err != nil {
@@ -41,18 +58,31 @@ func main() {
 		log.SetOutput(mw)
 		slog.SetDefault(slog.New(slog.NewTextHandler(mw, nil)))
 	}
+	closeLog := func() {
+		if logFile != nil {
+			log.SetOutput(os.Stderr)
+			slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, nil)))
+			_ = logFile.Close()
+		}
+	}
 
 	cfgMgr, err := config.NewFileManager(paths.ConfigPath)
 	if err != nil {
-		log.Fatalf("init config manager: %v", err)
+		log.Printf("init config manager: %v", err)
+		closeLog()
+		os.Exit(1)
 	}
 	blobMgr, err := blob.NewFSManager(paths.BlobsDir, paths.ThumbsDir, paths.IconsDir)
 	if err != nil {
-		log.Fatalf("init blob manager: %v", err)
+		log.Printf("init blob manager: %v", err)
+		closeLog()
+		os.Exit(1)
 	}
 	sqliteStore, err := store.OpenSQLiteStore(paths.DBPath)
 	if err != nil {
-		log.Fatalf("open sqlite store: %v", err)
+		log.Printf("open sqlite store: %v", err)
+		closeLog()
+		os.Exit(1)
 	}
 
 	darwinAdapter := darwin.NewAdapter()
@@ -65,16 +95,14 @@ func main() {
 	cleanup := func() {
 		cleanupOnce.Do(func() {
 			cancel()
-			coordWg.Wait()
-			if histSvc != nil {
-				histSvc.Wait()
+			if !waitWithTimeout(coordWg.Wait, time.Second) {
+				log.Printf("timed out waiting for capture coordinator shutdown")
+			}
+			if histSvc != nil && !waitWithTimeout(histSvc.Wait, 2*time.Second) {
+				log.Printf("timed out waiting for history background workers shutdown")
 			}
 			_ = sqliteStore.Close()
-			if logFile != nil {
-				log.SetOutput(os.Stderr)
-				slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, nil)))
-				_ = logFile.Close()
-			}
+			closeLog()
 		})
 	}
 	defer cleanup()
@@ -104,6 +132,8 @@ func main() {
 	}()
 
 	if err := desktop.Run(); err != nil {
-		log.Fatalf("wails app exited with error: %v", err)
+		log.Printf("wails app exited with error: %v", err)
+		cleanup()
+		os.Exit(1)
 	}
 }
