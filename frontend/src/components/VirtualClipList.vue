@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onUnmounted, ref, watch } from 'vue'
 import {
   measureElement as defaultMeasureElement,
   observeElementRect as defaultObserveElementRect,
@@ -27,6 +27,7 @@ const parentRef = ref<HTMLElement | null>(null)
 const virtualizerOptions = computed(() => ({
   count: props.items.length,
   getScrollElement: () => parentRef.value,
+  getItemKey: (index: number) => props.items[index]?.id ?? index,
   estimateSize: () => 74,
   overscan: 6,
   initialRect: DEFAULT_RECT,
@@ -51,6 +52,30 @@ watch(
   },
 )
 
+let pendingUnmountCleanup = false
+let isUnmounted = false
+
+function setRowRef(el: unknown) {
+  if (el instanceof Element) {
+    rowVirtualizer.value.measureElement(el)
+    return
+  }
+  rowVirtualizer.value.measureElement(null)
+  if (!pendingUnmountCleanup && !isUnmounted) {
+    pendingUnmountCleanup = true
+    queueMicrotask(() => {
+      pendingUnmountCleanup = false
+      if (!isUnmounted) {
+        rowVirtualizer.value.measureElement(null)
+      }
+    })
+  }
+}
+
+onUnmounted(() => {
+  isUnmounted = true
+})
+
 function onScroll(ev: Event) {
   const el = ev.target as HTMLElement
   if (el.scrollHeight - el.scrollTop - el.clientHeight < 180) {
@@ -68,11 +93,11 @@ function onScroll(ev: Event) {
       v-else
       :style="{ height: `${rowVirtualizer.getTotalSize()}px`, position: 'relative', width: '100%' }"
     >
-      <template v-for="vRow in rowVirtualizer.getVirtualItems()" :key="items[vRow.index]?.id ?? vRow.index">
+      <template v-for="vRow in rowVirtualizer.getVirtualItems()" :key="String(vRow.key)">
         <div
           v-if="items[vRow.index]"
           :data-index="vRow.index"
-          :ref="(el) => el && rowVirtualizer.measureElement(el as Element)"
+          :ref="setRowRef"
           :style="{
             position: 'absolute',
             top: 0,

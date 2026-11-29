@@ -1,4 +1,4 @@
-import { computed, ref } from 'vue'
+import { computed, getCurrentScope, onScopeDispose, ref } from 'vue'
 import type { BackendAPI } from '../api/bridge'
 import type {
   AppConfig,
@@ -39,10 +39,31 @@ export function useClipboardPopup(api: BackendAPI) {
   const config = ref<AppConfig | null>(null)
 
   let debounceTimer: ReturnType<typeof setTimeout> | null = null
+  let querySeq = 0
+  let previewSeq = 0
+  let disposed = false
 
   const selectedItem = computed(() => items.value[selectedIndex.value] ?? null)
 
+  function clearDebounce() {
+    if (debounceTimer) {
+      clearTimeout(debounceTimer)
+      debounceTimer = null
+    }
+  }
+
+  if (getCurrentScope()) {
+    onScopeDispose(() => {
+      disposed = true
+      clearDebounce()
+      ++querySeq
+      ++previewSeq
+    })
+  }
+
   async function refreshFirstPage() {
+    const seq = ++querySeq
+    loadingMore.value = false
     const res = await api.listItems({
       filter: activeCollectionId.value ? 'all' : activeFilter.value,
       collectionId: activeCollectionId.value || undefined,
@@ -50,6 +71,7 @@ export function useClipboardPopup(api: BackendAPI) {
       limit: 50,
       includeTotal: true,
     })
+    if (seq !== querySeq || disposed) return
     items.value = res.items ?? []
     nextCursor.value = res.nextCursor
     hasMore.value = res.hasMore
@@ -59,8 +81,17 @@ export function useClipboardPopup(api: BackendAPI) {
     }
   }
 
+  function refreshFirstPageSafe() {
+    const expectedSeq = querySeq + 1
+    void refreshFirstPage().catch((err: unknown) => {
+      if (disposed || querySeq !== expectedSeq) return
+      toastMessage.value = err instanceof Error ? err.message : String(err)
+    })
+  }
+
   async function loadNextPage() {
     if (!hasMore.value || !nextCursor.value || loadingMore.value) return
+    const seq = querySeq
     loadingMore.value = true
     try {
       const res = await api.listItems({
@@ -71,27 +102,28 @@ export function useClipboardPopup(api: BackendAPI) {
         limit: 50,
         includeTotal: false,
       })
+      if (seq !== querySeq || disposed) return
       items.value = [...items.value, ...(res.items ?? [])]
       nextCursor.value = res.nextCursor
       hasMore.value = res.hasMore
     } finally {
-      loadingMore.value = false
-    }
-  }
-
-  function clearDebounce() {
-    if (debounceTimer) {
-      clearTimeout(debounceTimer)
-      debounceTimer = null
+      if (seq === querySeq) {
+        loadingMore.value = false
+      }
     }
   }
 
   function setKeywordDebounced(val: string) {
     keyword.value = val
     selectedIndex.value = 0
+    ++querySeq
+    loadingMore.value = false
     clearDebounce()
     debounceTimer = setTimeout(() => {
-      void refreshFirstPage()
+      debounceTimer = null
+      if (!disposed) {
+        refreshFirstPageSafe()
+      }
     }, 120)
   }
 
@@ -100,14 +132,14 @@ export function useClipboardPopup(api: BackendAPI) {
     activeCollectionId.value = ''
     activeFilter.value = tab
     selectedIndex.value = 0
-    void refreshFirstPage()
+    refreshFirstPageSafe()
   }
 
   function selectCollection(colId: string) {
     clearDebounce()
     activeCollectionId.value = colId
     selectedIndex.value = 0
-    void refreshFirstPage()
+    refreshFirstPageSafe()
   }
 
   function cycleTab(delta: 1 | -1) {
@@ -132,19 +164,24 @@ export function useClipboardPopup(api: BackendAPI) {
 
   async function togglePreview() {
     if (previewDetail.value) {
+      ++previewSeq
       previewDetail.value = null
       isEditingPreview.value = false
       return
     }
     const cur = selectedItem.value
     if (!cur) return
-    previewDetail.value = await api.getItemDetail(cur.id)
+    const seq = ++previewSeq
+    const detail = await api.getItemDetail(cur.id)
+    if (seq !== previewSeq || disposed) return
+    previewDetail.value = detail
     isEditingPreview.value = false
   }
 
   async function triggerPaste(index: number, mode: PasteMode) {
     const item = items.value[index]
     if (!item) return
+    ++previewSeq
     previewDetail.value = null
     isEditingPreview.value = false
     await api.pasteItem(item.id, mode)
@@ -155,6 +192,7 @@ export function useClipboardPopup(api: BackendAPI) {
       isEditingPreview.value = false
       return
     }
+    ++previewSeq
     if (previewDetail.value) {
       previewDetail.value = null
       return
@@ -163,7 +201,14 @@ export function useClipboardPopup(api: BackendAPI) {
       clearDebounce()
       keyword.value = ''
       selectedIndex.value = 0
-      await refreshFirstPage()
+      const expectedSeq = querySeq + 1
+      try {
+        await refreshFirstPage()
+      } catch (err: unknown) {
+        if (!disposed && querySeq === expectedSeq) {
+          toastMessage.value = err instanceof Error ? err.message : String(err)
+        }
+      }
       return
     }
     await api.hidePopup()

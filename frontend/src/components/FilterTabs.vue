@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref } from 'vue'
+import { nextTick, onMounted, onUnmounted, ref } from 'vue'
 import { BUILTIN_TABS } from '../composables/useClipboardPopup'
 import type { Collection, FilterTab } from '../types/models'
 
@@ -23,6 +23,15 @@ const menuCol = ref<Collection | null>(null)
 const menuPos = ref({ x: 80, y: 72 })
 const renamingId = ref('')
 const renameDraft = ref('')
+const createInputEl = ref<HTMLInputElement | null>(null)
+const renameInputEl = ref<HTMLInputElement | null>(null)
+
+function startCreate() {
+  creating.value = true
+  void nextTick(() => {
+    createInputEl.value?.focus()
+  })
+}
 
 function cancelCreate() {
   creating.value = false
@@ -52,6 +61,9 @@ function startRename(col: Collection) {
   menuCol.value = null
   renamingId.value = col.id
   renameDraft.value = col.name
+  void nextTick(() => {
+    renameInputEl.value?.focus()
+  })
 }
 
 function cancelRename() {
@@ -93,9 +105,10 @@ onUnmounted(() => window.removeEventListener('click', closeColMenu))
     <template v-for="col in collections" :key="col.id">
       <form v-if="renamingId === col.id" class="inline-flex" @submit.prevent="submitRename(col.id)">
         <input
+          :ref="(el) => { renameInputEl = el as HTMLInputElement | null }"
           v-model="renameDraft"
           autofocus
-          class="w-20 px-1.5 py-0.5 text-xs rounded border border-blue-500 bg-white dark:bg-neutral-800"
+          class="w-20 px-1.5 py-0.5 text-xs rounded border border-blue-500 bg-white dark:bg-neutral-800 text-neutral-900 dark:text-neutral-100 focus:outline-none"
           @blur="submitRename(col.id)"
           @keydown.esc.stop.prevent="cancelRename"
         />
@@ -140,6 +153,7 @@ onUnmounted(() => window.removeEventListener('click', closeColMenu))
 
     <form v-if="creating" class="inline-flex" @submit.prevent="submitCreate">
       <input
+        ref="createInputEl"
         v-model="newName"
         autofocus
         placeholder="分组名"
@@ -153,7 +167,7 @@ onUnmounted(() => window.removeEventListener('click', closeColMenu))
       type="button"
       title="新建收藏分组"
       class="px-1.5 py-0.5 rounded-md text-neutral-500 hover:bg-black/5 dark:hover:bg-white/8"
-      @click="creating = true"
+      @click="startCreate"
     >
       +
     </button>

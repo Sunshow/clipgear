@@ -25,12 +25,20 @@ import ClipCard from '../components/ClipCard.vue'
 import VirtualClipList from '../components/VirtualClipList.vue'
 import type { ClipItemSummary, Collection } from '../types/models'
 
+const observedElements = new Set<Element>()
+
 vi.stubGlobal(
   'ResizeObserver',
   class {
-    observe() {}
-    unobserve() {}
-    disconnect() {}
+    observe(el: Element) {
+      observedElements.add(el)
+    }
+    unobserve(el: Element) {
+      observedElements.delete(el)
+    }
+    disconnect() {
+      observedElements.clear()
+    }
   },
 )
 
@@ -333,6 +341,119 @@ describe('useClipboardPopup composable', () => {
     expect(popup.previewDetail.value).toBeNull()
     expect(api.pasteItem).toHaveBeenCalledWith('a', 'plaintext')
   })
+
+  it('guards against out-of-order list/preview responses, cleans up on scope dispose, and handles background rejections', async () => {
+    vi.useFakeTimers()
+    const itemStale = makeItem({ id: 'stale-1', snippet: 'stale result' })
+    const itemStalePage2 = makeItem({ id: 'stale-2', snippet: 'stale page 2' })
+    const itemFresh = makeItem({ id: 'fresh-1', snippet: 'fresh result' })
+    const api = createMockAPI([itemFresh])
+
+    let resolveSlowRefresh!: (val: any) => void
+    let resolveStalePage2!: (val: any) => void
+    let resolveSlowDetail!: (val: any) => void
+
+    vi.mocked(api.listItems)
+      // 1. Initial load with hasMore=true so we can trigger loadNextPage
+      .mockResolvedValueOnce({
+        items: [itemStale],
+        nextCursor: 'cursor-page-2',
+        hasMore: true,
+        totalCount: 2,
+      })
+      // 2. In-flight loadNextPage that resolves late
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveStalePage2 = resolve
+          }),
+      )
+      // 3. Slow refreshFirstPage (e.g. 1-char scan)
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveSlowRefresh = resolve
+          }),
+      )
+      // 4. Fast refreshFirstPage (e.g. tab switch) resolving before #2 and #3
+      .mockResolvedValueOnce({
+        items: [itemFresh],
+        nextCursor: '',
+        hasMore: false,
+        totalCount: 1,
+      })
+
+    const popup = useClipboardPopup(api)
+    await popup.refreshFirstPage()
+    expect(popup.items.value.map((i) => i.id)).toEqual(['stale-1'])
+
+    // Start loadNextPage (call #2, still pending)
+    const nextPagePromise = popup.loadNextPage()
+    // Start slow tab query (call #3, still pending)
+    popup.selectBuiltinTab('text')
+    // Start fast tab query (call #4, resolves immediately)
+    popup.selectBuiltinTab('image')
+    await flushPromises()
+
+    expect(popup.items.value.map((i) => i.id)).toEqual(['fresh-1'])
+    expect(popup.hasMore.value).toBe(false)
+
+    // Now resolve the stale page-2 response and slow first-page response
+    resolveStalePage2({
+      items: [itemStalePage2],
+      nextCursor: 'cursor-page-3',
+      hasMore: true,
+      totalCount: -1,
+    })
+    resolveSlowRefresh({
+      items: [itemStale],
+      nextCursor: 'cursor-stale',
+      hasMore: true,
+      totalCount: 99,
+    })
+    await nextPagePromise
+    await flushPromises()
+
+    // Neither stale response may overwrite or append onto fresh state
+    expect(popup.items.value.map((i) => i.id)).toEqual(['fresh-1'])
+    expect(popup.hasMore.value).toBe(false)
+    expect(popup.totalCount.value).toBe(1)
+    const callsAfterStale = vi.mocked(api.listItems).mock.calls.length
+    await popup.loadNextPage()
+    expect(vi.mocked(api.listItems).mock.calls.length).toBe(callsAfterStale)
+
+    // Guard togglePreview if dismissed before getItemDetail resolves
+    vi.mocked(api.getItemDetail).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveSlowDetail = resolve
+        }),
+    )
+    const previewPromise = popup.togglePreview()
+    await popup.handleEscape()
+    resolveSlowDetail({
+      ...itemFresh,
+      plainText: 'late detail',
+      createdAt: 1000,
+    })
+    await previewPromise
+    expect(popup.previewDetail.value).toBeNull()
+
+    // Fire-and-forget rejection handling + scope disposal timer cleanup
+    vi.mocked(api.listItems).mockRejectedValueOnce(new Error('db busy'))
+    const scope = effectScope()
+    const scopedPopup = scope.run(() => useClipboardPopup(api))!
+    scopedPopup.selectBuiltinTab('pinned')
+    await flushPromises()
+    expect(scopedPopup.toastMessage.value).toContain('db busy')
+
+    const callsBeforeDispose = vi.mocked(api.listItems).mock.calls.length
+    scopedPopup.setKeywordDebounced('pending-after-dispose')
+    scope.stop()
+    vi.advanceTimersByTime(200)
+    await flushPromises()
+    expect(vi.mocked(api.listItems).mock.calls.length).toBe(callsBeforeDispose)
+  })
 })
 
 describe('Core Popup Components', () => {
@@ -365,11 +486,12 @@ describe('Core Popup Components', () => {
     wrapper.unmount()
   })
 
-  it('FilterTabs handles builtin selection, collection creation, rename, and delete', async () => {
+  it('FilterTabs handles builtin selection, collection creation, rename, delete, focus, and dark-mode classes', async () => {
     const collections: Collection[] = [
       { id: 'col-1', name: '常用命令', icon: 'folder', sortOrder: 1, itemCount: 3 },
     ]
     const wrapper = mount(FilterTabs, {
+      attachTo: document.body,
       props: {
         activeFilter: 'all',
         activeCollectionId: '',
@@ -381,19 +503,26 @@ describe('Core Popup Components', () => {
     await textTab.trigger('click')
     expect(wrapper.emitted('selectBuiltin')?.[0]).toEqual(['text'])
 
-    // Create collection
+    // Create collection dynamically focuses input
     await wrapper.find('button[title="新建收藏分组"]').trigger('click')
+    await nextTick()
     const createInput = wrapper.find('input[placeholder="分组名"]')
+    expect(document.activeElement).toBe(createInput.element)
     await createInput.setValue('灵感片段')
     await createInput.trigger('submit')
     expect(wrapper.emitted('createCollection')?.[0]).toEqual(['灵感片段'])
 
-    // Context menu -> rename collection
+    // Context menu -> rename collection dynamically focuses input and applies dark-mode text classes
     const colBtn = wrapper.findAll('button').find((b) => b.text() === '常用命令')!
     await colBtn.trigger('contextmenu', { clientX: 100, clientY: 40 })
     const renameBtn = wrapper.findAll('button').find((b) => b.text() === '重命名分组')!
     await renameBtn.trigger('click')
+    await nextTick()
     const renameInput = wrapper.find('input')
+    expect(document.activeElement).toBe(renameInput.element)
+    expect(renameInput.classes()).toContain('text-neutral-900')
+    expect(renameInput.classes()).toContain('dark:text-neutral-100')
+    expect(renameInput.classes()).toContain('focus:outline-none')
     await renameInput.setValue('终端命令')
     await renameInput.trigger('submit')
     expect(wrapper.emitted('renameCollection')?.[0]).toEqual([
@@ -406,6 +535,7 @@ describe('Core Popup Components', () => {
     const deleteBtn = wrapper.findAll('button').find((b) => b.text() === '删除分组')!
     await deleteBtn.trigger('click')
     expect(wrapper.emitted('deleteCollection')?.[0]).toEqual(['col-1'])
+    wrapper.unmount()
   })
 
   it('ClipCard renders richtext colors, image thumbnails, color swatches, file counts, and ⌘1-9 badges', () => {
@@ -486,5 +616,63 @@ describe('Core Popup Components', () => {
     Object.defineProperty(scrollContainer, 'clientHeight', { value: 100, configurable: true })
     await listWrapper.trigger('scroll')
     expect(listWrapper.emitted('reachBottom')).toHaveLength(1)
+    listWrapper.unmount()
+  })
+
+  it('VirtualClipList keys measurements by item id across prepend and unobserves unmounted rows', async () => {
+    observedElements.clear()
+    const heightBySnippet: Record<string, number> = {
+      tall: 130,
+      short: 56,
+      prepended: 64,
+    }
+    const offsetHeightSpy = vi
+      .spyOn(HTMLElement.prototype, 'offsetHeight', 'get')
+      .mockImplementation(function (this: HTMLElement) {
+        const text = this.textContent || ''
+        for (const [k, h] of Object.entries(heightBySnippet)) {
+          if (text.includes(k)) return h
+        }
+        return 0
+      })
+
+    try {
+      const tall = makeItem({ id: 'id-tall', snippet: 'tall' })
+      const short = makeItem({ id: 'id-short', snippet: 'short' })
+      const prepended = makeItem({ id: 'id-prepended', snippet: 'prepended' })
+
+      const wrapper = mount(VirtualClipList, {
+        attachTo: document.body,
+        props: { items: [tall, short], selectedIndex: 0 },
+      })
+      await nextTick()
+      await nextTick()
+
+      // Prepend a new item at index 0: 'id-tall' moves to index 1, 'id-short' moves to index 2
+      await wrapper.setProps({ items: [prepended, tall, short] })
+      await nextTick()
+      await nextTick()
+
+      const row2 = wrapper.find('[data-index="2"]').element as HTMLElement
+      // start of index 2 should equal prepended(64) + tall(130) = 194px
+      expect(row2.style.transform).toBe('translateY(194px)')
+
+      // Removing a row must forward null to measureElement so detached row elements are unobserved
+      const rowElementsBefore = Array.from(observedElements).filter((el) =>
+        el.hasAttribute('data-index'),
+      )
+      expect(rowElementsBefore.length).toBe(3)
+
+      await wrapper.setProps({ items: [prepended] })
+      await nextTick()
+
+      const detachedStillObserved = Array.from(observedElements).filter(
+        (el) => el.hasAttribute('data-index') && !el.isConnected,
+      )
+      expect(detachedStillObserved).toHaveLength(0)
+      wrapper.unmount()
+    } finally {
+      offsetHeightSpy.mockRestore()
+    }
   })
 })
