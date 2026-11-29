@@ -193,6 +193,10 @@ func (s *SQLiteStore) scanSummaryPage(ctx context.Context, querySQL string, args
 	items := make([]model.ClipItemSummary, 0, limit)
 	hasMore := false
 	for rows.Next() {
+		if len(items) == limit {
+			hasMore = true
+			break
+		}
 		var it model.ClipItemSummary
 		var pType, rawSub string
 		var pinnedInt int
@@ -202,16 +206,15 @@ func (s *SQLiteStore) scanSummaryPage(ctx context.Context, querySQL string, args
 		); err != nil {
 			return nil, false, "", err
 		}
-		if len(items) == limit {
-			hasMore = true
-			break
-		}
 		it.PrimaryType = model.PrimaryType(pType)
 		it.IsPinned = pinnedInt == 1
 		it.Snippet, it.Truncated = model.MakeSnippet(rawSub, model.MaxSnippetRunes)
 		items = append(items, it)
 	}
 	if err := rows.Err(); err != nil {
+		return nil, false, "", err
+	}
+	if err := rows.Close(); err != nil {
 		return nil, false, "", err
 	}
 

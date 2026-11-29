@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"clipgear/internal/store"
@@ -291,5 +293,67 @@ func TestSearch_Filters_CursorPagination_QuoteEscape_AndStats(t *testing.T) {
 	resAfterColDel, err := st.ListItems(ctx, model.ListQuery{Filter: model.FilterAll, Limit: 10, IncludeTotal: true}, 0)
 	if err != nil || resAfterColDel.TotalCount != 1 || resAfterColDel.Items[0].ID != idRich {
 		t.Fatalf("expected only pinned idRich surviving after collection deletion, got %+v (err=%v)", resAfterColDel, err)
+	}
+}
+
+func TestConcurrentListItems_HasMore_NoDeadlock(t *testing.T) {
+	st := newTestStore(t)
+	baseCtx := context.Background()
+
+	colID, _ := model.NewID()
+	if _, err := st.CreateCollection(baseCtx, colID, "Shared", "folder", 100); err != nil {
+		t.Fatalf("CreateCollection() error = %v", err)
+	}
+
+	for i := 0; i < 10; i++ {
+		id, _ := model.NewID()
+		seedSearchItem(t, st, id, fmt.Sprintf("并发检索压力项-%d sharedKeyword", i), "com.test.app", "TestApp", model.TypeText, int64(1000+i))
+		if err := st.SetItemCollections(baseCtx, id, []string{colID}, int64(1000+i)); err != nil {
+			t.Fatalf("SetItemCollections() error = %v", err)
+		}
+	}
+
+	// readDB 最大连接数为 4，使用 8 个并发协程同时在 hasMore=true (Limit=2 < 10) 时调用 ListItems，
+	// 验证外层 rows 在 populateCollectionIDs 查询前已释放连接，绝不引发连接池耗尽死锁
+	ctx, cancel := context.WithTimeout(baseCtx, 2*time.Second)
+	defer cancel()
+
+	const workers = 8
+	startCh := make(chan struct{})
+	errCh := make(chan error, workers)
+	var wg sync.WaitGroup
+
+	queries := []model.ListQuery{
+		{Filter: model.FilterAll, Limit: 2, IncludeTotal: true},
+		{Filter: model.FilterAll, Keyword: "sharedKeyword", Limit: 2, IncludeTotal: true},
+		{Filter: model.FilterAll, Keyword: "并发", Limit: 2, IncludeTotal: true},
+	}
+
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			<-startCh
+			for iter := 0; iter < 15; iter++ {
+				q := queries[(worker+iter)%len(queries)]
+				res, err := st.ListItems(ctx, q, 0)
+				if err != nil {
+					errCh <- fmt.Errorf("worker %d iter %d: %w", worker, iter, err)
+					return
+				}
+				if len(res.Items) != 2 || !res.HasMore || len(res.Items[0].CollectionIDs) != 1 {
+					errCh <- fmt.Errorf("worker %d unexpected result: %+v", worker, res)
+					return
+				}
+			}
+		}(w)
+	}
+
+	close(startCh)
+	wg.Wait()
+	close(errCh)
+
+	for err := range errCh {
+		t.Fatalf("concurrent ListItems with HasMore=true failed: %v", err)
 	}
 }
