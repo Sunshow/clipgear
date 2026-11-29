@@ -139,6 +139,6 @@ go test -v ./internal/... ./pkg/...
 仓库已配置 [.github/workflows/release.yml](.github/workflows/release.yml)，推送 `v*` 标签即可自动运行前后端测试门禁、交叉编译 `arm64` 与 `x64` 两个 `.dmg` 镜像并发布 GitHub Release：
 
 ```bash
-git tag v0.1.0
-git push origin v0.1.0
+git tag v0.0.1
+git push origin v0.0.1
 ```

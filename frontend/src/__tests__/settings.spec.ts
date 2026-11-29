@@ -376,7 +376,7 @@ describe('SettingsView four tabs & interactions', () => {
     // 切换到「关于与压测」标签页
     await wrapper.findAll('aside nav button')[3].trigger('click')
     await flushPromises()
-    expect(wrapper.text()).toContain('ClipGear v0.1.0')
+    expect(wrapper.text()).toMatch(/ClipGear v\d+\.\d+\.\d+/)
 
     await wrapper
       .findAll('button')

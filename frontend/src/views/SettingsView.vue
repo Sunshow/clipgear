@@ -15,7 +15,7 @@ const props = withDefaults(defineProps<{ api?: BackendAPI }>(), {
   api: () => defaultBackendAPI,
 })
 
-const appVersion = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.1.0'
+const appVersion = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.0.1'
 
 const activeTab = ref<SettingsTab>('general')
 const cfg = ref<AppConfig | null>(null)
