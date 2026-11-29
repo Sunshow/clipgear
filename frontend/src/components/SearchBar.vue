@@ -1,0 +1,63 @@
+<script setup lang="ts">
+import { ref } from 'vue'
+
+defineProps<{
+  modelValue: string
+  paused: boolean
+}>()
+
+const emit = defineEmits<{
+  (e: 'update:modelValue', v: string): void
+  (e: 'resume'): void
+  (e: 'openSettings'): void
+}>()
+
+const inputEl = ref<HTMLInputElement | null>(null)
+defineExpose({
+  focus: () => inputEl.value?.focus(),
+  isFocused: () => document.activeElement === inputEl.value,
+})
+</script>
+
+<template>
+  <div class="flex items-center gap-2 px-3 pt-2.5 pb-2 border-b border-black/8 dark:border-white/10">
+    <div class="relative flex-1">
+      <span class="absolute left-2.5 top-1/2 -translate-y-1/2 text-xs text-neutral-400">🔍</span>
+      <input
+        ref="inputEl"
+        type="text"
+        :value="modelValue"
+        placeholder="Type to Search..."
+        class="w-full pl-7 pr-6 py-1.5 text-xs rounded-lg bg-black/5 dark:bg-white/10 text-neutral-900 dark:text-neutral-100 placeholder:text-neutral-400 focus:outline-none focus:ring-1 focus:ring-blue-500"
+        @input="emit('update:modelValue', ($event.target as HTMLInputElement).value)"
+      />
+      <button
+        v-if="modelValue"
+        type="button"
+        class="absolute right-2 top-1/2 -translate-y-1/2 text-[11px] text-neutral-400 hover:text-neutral-600"
+        @click="emit('update:modelValue', '')"
+      >
+        ✕
+      </button>
+    </div>
+
+    <button
+      v-if="paused"
+      type="button"
+      title="点击恢复剪贴板记录"
+      class="px-2 py-1 text-[11px] font-medium rounded-md bg-amber-500/15 text-amber-600 dark:text-amber-400"
+      @click="emit('resume')"
+    >
+      已暂停
+    </button>
+
+    <button
+      type="button"
+      title="偏好设置 (⌘,)"
+      class="p-1.5 rounded-lg text-neutral-500 hover:bg-black/5 dark:hover:bg-white/10"
+      @click="emit('openSettings')"
+    >
+      ⚙️
+    </button>
+  </div>
+</template>

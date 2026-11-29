@@ -12,6 +12,7 @@ build/bin/
 # Frontend dependencies & build
 frontend/node_modules/
 frontend/dist/
+*.tsbuildinfo
 
 # Local test/dev data
 .clipgear-dev/

@@ -1,0 +1,608 @@
+package history_test
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"image"
+	"image/color"
+	"image/png"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"golang.org/x/image/tiff"
+
+	"clipgear/internal/blob"
+	"clipgear/internal/capture"
+	"clipgear/internal/config"
+	"clipgear/internal/history"
+	"clipgear/internal/platform"
+	"clipgear/internal/store"
+	"clipgear/pkg/model"
+)
+
+type recordedEvent struct {
+	name    string
+	payload map[string]any
+}
+
+type recordingEmitter struct {
+	mu       sync.Mutex
+	events   []string
+	detailed []recordedEvent
+}
+
+func (e *recordingEmitter) Emit(name string, payload any) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.events = append(e.events, name)
+	m, _ := payload.(map[string]any)
+	e.detailed = append(e.detailed, recordedEvent{name: name, payload: m})
+}
+
+func (e *recordingEmitter) reset() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.events = nil
+	e.detailed = nil
+}
+
+func (e *recordingEmitter) snapshot() []recordedEvent {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := make([]recordedEvent, len(e.detailed))
+	copy(out, e.detailed)
+	return out
+}
+
+func (e *recordingEmitter) hasEvent(name string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, ev := range e.events {
+		if ev == name {
+			return true
+		}
+	}
+	return false
+}
+
+func TestHistoryService_ImageAsyncThumb_FilePaste_LargeEdit_AndBenchmark(t *testing.T) {
+	tmp := t.TempDir()
+	cfgMgr, _ := config.NewFileManager(filepath.Join(tmp, "config.json"))
+	blobMgr, _ := blob.NewFSManager(filepath.Join(tmp, "blobs"), filepath.Join(tmp, "thumbs"), filepath.Join(tmp, "icons"))
+	st, err := store.OpenSQLiteStore(filepath.Join(tmp, "clipgear.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLiteStore() error = %v", err)
+	}
+	defer st.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	mockPlat := platform.NewMockPlatform()
+	emitter := &recordingEmitter{}
+	svc := history.NewService(cfgMgr, st, blobMgr, mockPlat, mockPlat, mockPlat, emitter)
+	defer func() {
+		cancel()
+		svc.Wait()
+	}()
+	svc.StartBackgroundWorkers(ctx)
+
+	// 1. 入库 TIFF 图片，验证归一化单 PNG 存储 + 异步缩略图最终就绪
+	img := image.NewNRGBA(image.Rect(0, 0, 300, 300))
+	img.SetNRGBA(10, 10, color.NRGBA{R: 255, A: 255})
+	var tiffBuf bytes.Buffer
+	_ = tiff.Encode(&tiffBuf, img, nil)
+
+	if err := svc.Ingest(ctx, capture.IngestPayload{
+		PrimaryType:   model.TypeImage,
+		RawImageBytes: tiffBuf.Bytes(),
+		PreviewMeta:   map[string]any{},
+		SourceApp:     platform.AppInfo{BundleID: "com.apple.Preview", Name: "Preview"},
+	}); err != nil {
+		t.Fatalf("Ingest image error = %v", err)
+	}
+
+	var imgItemID string
+	deadline := time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) {
+		list, _ := svc.ListItems(ctx, model.ListQuery{Filter: model.FilterImage, Limit: 10})
+		if len(list.Items) == 1 && strings.Contains(list.Items[0].PreviewMeta, `"thumbReady":true`) {
+			imgItemID = list.Items[0].ID
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if imgItemID == "" {
+		t.Fatal("expected image ingested and async thumbnail marked thumbReady:true")
+	}
+	// 再次入库同一张图片，验证保留原 ID 且已生成的缩略图状态 thumbReady 仍保持 true 不会回退为 false
+	if err := svc.Ingest(ctx, capture.IngestPayload{
+		PrimaryType:   model.TypeImage,
+		RawImageBytes: tiffBuf.Bytes(),
+		PreviewMeta:   map[string]any{},
+		SourceApp:     platform.AppInfo{BundleID: "com.apple.Preview", Name: "Preview"},
+	}); err != nil {
+		t.Fatalf("re-ingest same image error = %v", err)
+	}
+	reList, _ := svc.ListItems(ctx, model.ListQuery{Filter: model.FilterImage, Limit: 10})
+	if len(reList.Items) != 1 || reList.Items[0].ID != imgItemID || !strings.Contains(reList.Items[0].PreviewMeta, `"thumbReady":true`) {
+		t.Fatalf("expected duplicate image re-ingest to keep same ID and thumbReady:true, got %+v", reList.Items)
+	}
+
+	// 2. 入库多文件引用（1 个存在，1 个不存在），验证详情探测与无辅助权限时的降级粘贴
+	realFile := filepath.Join(tmp, "exists.txt")
+	_ = os.WriteFile(realFile, []byte("ok"), 0o644)
+	missingFile := filepath.Join(tmp, "missing.txt")
+
+	if err := svc.Ingest(ctx, capture.IngestPayload{
+		PrimaryType: model.TypeFile,
+		PlainText:   realFile + "\n" + missingFile,
+		FileURLs:    []string{realFile, missingFile},
+		PreviewMeta: map[string]any{"count": 2},
+	}); err != nil {
+		t.Fatalf("Ingest files error = %v", err)
+	}
+
+	fileList, _ := svc.ListItems(ctx, model.ListQuery{Filter: model.FilterFile, Limit: 10})
+	detail, err := svc.GetItemDetail(ctx, fileList.Items[0].ID)
+	if err != nil || len(detail.Files) != 2 || !detail.Files[0].Exists || detail.Files[1].Exists {
+		t.Fatalf("unexpected file detail existence status: %+v (err=%v)", detail, err)
+	}
+
+	mockPlat.SetAccessibilityTrusted(false)
+	if err := svc.PasteItem(ctx, detail.ID, model.PasteOriginal); err != nil {
+		t.Fatalf("PasteItem(files) error = %v", err)
+	}
+	if len(mockPlat.LastWrite.FileURLs) != 2 || !mockPlat.LastWrite.MarkSelfWrite || mockPlat.SimulatedCmdV {
+		t.Fatalf("expected fileURLs written with MarkSelfWrite=true and SimulatedCmdV=false, got %+v", mockPlat.LastWrite)
+	}
+
+	// 3. 验证编辑超过 16KB 的大文本自动走 blob_hash 存储且能以纯文本模式粘贴还原
+	if err := svc.Ingest(ctx, capture.IngestPayload{
+		PrimaryType: model.TypeText,
+		PlainText:   "small-initial",
+		PreviewMeta: map[string]any{},
+	}); err != nil {
+		t.Fatalf("Ingest text error = %v", err)
+	}
+	txtList, _ := svc.ListItems(ctx, model.ListQuery{Filter: model.FilterText, Limit: 10})
+	bigText := strings.Repeat("大文本编辑测试ABCD", 2000) // > 16KB
+	updatedDetail, err := svc.UpdateItemText(ctx, txtList.Items[0].ID, bigText)
+	if err != nil || updatedDetail.PlainText != bigText {
+		t.Fatalf("UpdateItemText(>16KB) failed: err=%v", err)
+	}
+	_, storedFmts, err := st.GetItemByID(ctx, updatedDetail.ID)
+	if err != nil || len(storedFmts) != 1 || storedFmts[0].BlobHash == "" || len(storedFmts[0].InlineData) != 0 {
+		t.Fatalf("expected >16KB edited text stored via blob_hash, got %+v (err=%v)", storedFmts, err)
+	}
+	if err := svc.PasteItem(ctx, updatedDetail.ID, model.PasteOriginal); err != nil {
+		t.Fatalf("PasteItem(>16KB original) error = %v", err)
+	}
+	if len(mockPlat.LastWrite.Formats) != 1 || string(mockPlat.LastWrite.Formats[0].Bytes) != bigText {
+		t.Fatalf("expected >16KB blob restored on original paste")
+	}
+	if err := svc.PasteItem(ctx, updatedDetail.ID, model.PastePlainText); err != nil {
+		t.Fatalf("PasteItem(>16KB plaintext) error = %v", err)
+	}
+	if string(mockPlat.LastWrite.Formats[0].Bytes) != bigText {
+		t.Fatalf("expected >16KB plaintext paste match")
+	}
+
+	// 4. 压测生成与一键清理（不误删真实记录）
+	report, err := svc.RunBenchmark(ctx, 200)
+	if err != nil || report.GeneratedCount != 200 {
+		t.Fatalf("RunBenchmark() failed: %+v (err=%v)", report, err)
+	}
+	cleared, err := svc.ClearBenchmarkData(ctx)
+	if err != nil || cleared != 200 {
+		t.Fatalf("ClearBenchmarkData() expected 200, got %d (err=%v)", cleared, err)
+	}
+	remaining, _ := svc.ListItems(ctx, model.ListQuery{Filter: model.FilterAll, Limit: 10, IncludeTotal: true})
+	if remaining.TotalCount != 3 {
+		t.Fatalf("expected 3 user items intact after clearing benchmark, got %d", remaining.TotalCount)
+	}
+	if !emitter.hasEvent("clip:changed") {
+		t.Fatal("expected clip:changed event emitted")
+	}
+}
+
+func TestHistoryService_Collections_Pin_Maintenance_AndRichPaste(t *testing.T) {
+	tmp := t.TempDir()
+	cfgMgr, err := config.NewFileManager(filepath.Join(tmp, "config.json"))
+	if err != nil {
+		t.Fatalf("NewFileManager() error = %v", err)
+	}
+	blobMgr, err := blob.NewFSManager(filepath.Join(tmp, "blobs"), filepath.Join(tmp, "thumbs"), filepath.Join(tmp, "icons"))
+	if err != nil {
+		t.Fatalf("NewFSManager() error = %v", err)
+	}
+	st, err := store.OpenSQLiteStore(filepath.Join(tmp, "clipgear.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLiteStore() error = %v", err)
+	}
+	defer st.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	mockPlat := platform.NewMockPlatform()
+	emitter := &recordingEmitter{}
+	svc := history.NewService(cfgMgr, st, blobMgr, mockPlat, mockPlat, mockPlat, emitter)
+	defer func() {
+		cancel()
+		svc.Wait()
+	}()
+
+	// 1. 富文本入库及原格式 / 纯文本粘贴（有辅助功能权限时自动模拟 Cmd+V）
+	mockPlat.SetAccessibilityTrusted(true)
+	if err := svc.Ingest(ctx, capture.IngestPayload{
+		PrimaryType: model.TypeRichText,
+		PlainText:   "Hello Rich",
+		PreviewMeta: map[string]any{"textColor": "#112233"},
+		ExtraFormats: []platform.FormatData{
+			{UTI: "public.html", Bytes: []byte(`<span style="color:#112233">Hello Rich</span>`)},
+		},
+		SourceApp: platform.AppInfo{BundleID: "com.apple.Safari", Name: "Safari"},
+	}); err != nil {
+		t.Fatalf("Ingest richtext error = %v", err)
+	}
+
+	allList, err := svc.ListItems(ctx, model.ListQuery{Filter: model.FilterAll, Limit: 10})
+	if err != nil || len(allList.Items) != 1 {
+		t.Fatalf("ListItems() unexpected: %+v (err=%v)", allList, err)
+	}
+	richID := allList.Items[0].ID
+
+	if err := svc.PasteItem(ctx, richID, model.PasteOriginal); err != nil {
+		t.Fatalf("PasteItem(richtext original) error = %v", err)
+	}
+	if len(mockPlat.LastWrite.Formats) != 2 || !mockPlat.SimulatedCmdV {
+		t.Fatalf("expected 2 formats and SimulatedCmdV=true, got formats=%d sim=%v", len(mockPlat.LastWrite.Formats), mockPlat.SimulatedCmdV)
+	}
+
+	if err := svc.PasteItem(ctx, richID, model.PastePlainText); err != nil {
+		t.Fatalf("PasteItem(richtext plaintext) error = %v", err)
+	}
+	if len(mockPlat.LastWrite.Formats) != 1 || mockPlat.LastWrite.Formats[0].UTI != "public.utf8-plain-text" {
+		t.Fatalf("expected single utf8-plain-text format, got %+v", mockPlat.LastWrite.Formats)
+	}
+
+	// 2. 目录类型探测验证
+	subDir := filepath.Join(tmp, "docs_folder")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll error = %v", err)
+	}
+	if err := svc.Ingest(ctx, capture.IngestPayload{
+		PrimaryType: model.TypeFile,
+		FileURLs:    []string{subDir},
+	}); err != nil {
+		t.Fatalf("Ingest directory error = %v", err)
+	}
+	dirList, _ := svc.ListItems(ctx, model.ListQuery{Filter: model.FilterFile, Limit: 10})
+	if len(dirList.Items) != 1 || !strings.Contains(dirList.Items[0].PreviewMeta, `"isDir":true`) {
+		t.Fatalf("expected directory previewMeta isDir:true, got %+v", dirList.Items)
+	}
+	dirDetail, err := svc.GetItemDetail(ctx, dirList.Items[0].ID)
+	if err != nil || len(dirDetail.Files) != 1 || !dirDetail.Files[0].Exists || !dirDetail.Files[0].IsDir {
+		t.Fatalf("expected directory detail Exists=true IsDir=true, got %+v (err=%v)", dirDetail, err)
+	}
+
+	// 3. 收藏分组增删改、置顶保护与清空未保护历史
+	if _, err := svc.CreateCollection(ctx, "   "); err == nil {
+		t.Fatal("expected empty collection name to fail")
+	}
+	col, err := svc.CreateCollection(ctx, " 常用代码 ")
+	if err != nil || col.Name != "常用代码" {
+		t.Fatalf("CreateCollection() got %+v, err=%v", col, err)
+	}
+	if err := svc.RenameCollection(ctx, col.ID, "核心片段"); err != nil {
+		t.Fatalf("RenameCollection() error = %v", err)
+	}
+	if err := svc.SetItemCollections(ctx, richID, []string{col.ID}); err != nil {
+		t.Fatalf("SetItemCollections() error = %v", err)
+	}
+	cols, err := svc.ListCollections(ctx)
+	if err != nil || len(cols) != 1 || cols[0].Name != "核心片段" || cols[0].ItemCount != 1 {
+		t.Fatalf("ListCollections() unexpected: %+v (err=%v)", cols, err)
+	}
+
+	// 新增一条受置顶保护的记录和一条普通未保护记录
+	_ = svc.Ingest(ctx, capture.IngestPayload{PrimaryType: model.TypeText, PlainText: "pinned-note"})
+	_ = svc.Ingest(ctx, capture.IngestPayload{PrimaryType: model.TypeText, PlainText: "ephemeral-note"})
+	textItems, _ := svc.ListItems(ctx, model.ListQuery{Filter: model.FilterText, Limit: 10})
+	for _, it := range textItems.Items {
+		if it.Snippet == "pinned-note" {
+			if err := svc.SetPinned(ctx, it.ID, true); err != nil {
+				t.Fatalf("SetPinned() error = %v", err)
+			}
+		}
+	}
+
+	// 清空未保护历史：应清理 subDir(file) + ephemeral-note(text) 共 2 条，保留收藏项(richID)与置顶项(pinned-note)
+	clearedCount, err := svc.ClearUnprotectedHistory(ctx)
+	if err != nil || clearedCount != 2 {
+		t.Fatalf("ClearUnprotectedHistory() expected 2, got %d (err=%v)", clearedCount, err)
+	}
+
+	// 删除分组并单条软删除
+	if err := svc.DeleteCollection(ctx, col.ID); err != nil {
+		t.Fatalf("DeleteCollection() error = %v", err)
+	}
+	if err := svc.DeleteItem(ctx, richID); err != nil {
+		t.Fatalf("DeleteItem() error = %v", err)
+	}
+
+	// 4. 存储统计、最近来源应用与手动维护（清理孤儿 Blob）
+	orphanHash, _, err := blobMgr.PutBytes([]byte("orphan-blob-payload"))
+	if err != nil || orphanHash == "" {
+		t.Fatalf("PutBytes() error = %v", err)
+	}
+	stats, err := svc.GetStorageStats(ctx)
+	if err != nil || stats.TotalItems != 1 || stats.PinnedItems != 1 || stats.BlobsBytes == 0 {
+		t.Fatalf("GetStorageStats() unexpected: %+v (err=%v)", stats, err)
+	}
+	if err := svc.RunMaintenanceNow(ctx); err != nil {
+		t.Fatalf("RunMaintenanceNow() error = %v", err)
+	}
+	if _, err := blobMgr.GetBytes(orphanHash); err == nil {
+		t.Fatal("expected orphan blob to be removed by RunMaintenanceNow")
+	}
+
+	apps, err := svc.ListRecentSourceApps(ctx)
+	if err != nil {
+		t.Fatalf("ListRecentSourceApps() error = %v", err)
+	}
+	_ = apps
+}
+
+type slowIconDetector struct {
+	*platform.MockPlatform
+	iconPNG []byte
+}
+
+func (d *slowIconDetector) ExtractAppIconPNG(_ string) ([]byte, error) {
+	time.Sleep(10 * time.Millisecond)
+	return d.iconPNG, nil
+}
+
+func TestHistoryService_ConcurrentBlobIngestEdit_AndMaintenanceGC(t *testing.T) {
+	tmp := t.TempDir()
+	cfgMgr, err := config.NewFileManager(filepath.Join(tmp, "config.json"))
+	if err != nil {
+		t.Fatalf("NewFileManager() error = %v", err)
+	}
+	blobMgr, err := blob.NewFSManager(filepath.Join(tmp, "blobs"), filepath.Join(tmp, "thumbs"), filepath.Join(tmp, "icons"))
+	if err != nil {
+		t.Fatalf("NewFSManager() error = %v", err)
+	}
+	st, err := store.OpenSQLiteStore(filepath.Join(tmp, "clipgear.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLiteStore() error = %v", err)
+	}
+	defer st.Close()
+
+	var iconBuf bytes.Buffer
+	iconImg := image.NewNRGBA(image.Rect(0, 0, 16, 16))
+	_ = png.Encode(&iconBuf, iconImg)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	mockPlat := platform.NewMockPlatform()
+	appDet := &slowIconDetector{MockPlatform: mockPlat, iconPNG: iconBuf.Bytes()}
+	emitter := &recordingEmitter{}
+	svc := history.NewService(cfgMgr, st, blobMgr, mockPlat, appDet, mockPlat, emitter)
+	defer func() {
+		cancel()
+		svc.Wait()
+	}()
+	svc.StartBackgroundWorkers(ctx)
+
+	// 预置 8 条待并发编辑为 >16KB 大文本的初始记录
+	const editTargets = 8
+	editIDs := make([]string, 0, editTargets)
+	for i := range editTargets {
+		seedText := fmt.Sprintf("seed-item-%d", i)
+		if err := svc.Ingest(ctx, capture.IngestPayload{
+			PrimaryType: model.TypeText,
+			PlainText:   seedText,
+		}); err != nil {
+			t.Fatalf("seed Ingest(%d) error = %v", i, err)
+		}
+	}
+	seedList, err := svc.ListItems(ctx, model.ListQuery{Filter: model.FilterText, Limit: 20})
+	if err != nil || len(seedList.Items) != editTargets {
+		t.Fatalf("expected %d seed items, got %+v (err=%v)", editTargets, seedList, err)
+	}
+	for _, it := range seedList.Items {
+		editIDs = append(editIDs, it.ID)
+	}
+
+	stopGC := make(chan struct{})
+	var gcWg sync.WaitGroup
+	for g := range 2 {
+		gcWg.Add(1)
+		go func(workerIdx int) {
+			defer gcWg.Done()
+			iter := 0
+			for {
+				select {
+				case <-stopGC:
+					return
+				default:
+					if (workerIdx+iter)%2 == 0 {
+						_ = svc.RunMaintenanceNow(ctx)
+					} else {
+						_, _ = svc.ClearBenchmarkData(ctx)
+					}
+					iter++
+				}
+			}
+		}(g)
+	}
+
+	var writersWg sync.WaitGroup
+	errCh := make(chan error, 64)
+
+	// 并发写入不同像素的图片（触发 SaveNormalizedImage + 异步缩略图）
+	for w := range 2 {
+		writersWg.Add(1)
+		go func(worker int) {
+			defer writersWg.Done()
+			for i := range 10 {
+				img := image.NewNRGBA(image.Rect(0, 0, 32, 32))
+				img.SetNRGBA(worker, i, color.NRGBA{R: uint8(worker*50 + 10), G: uint8(i*20 + 5), B: 128, A: 255})
+				var raw bytes.Buffer
+				_ = png.Encode(&raw, img)
+				if err := svc.Ingest(ctx, capture.IngestPayload{
+					PrimaryType:   model.TypeImage,
+					RawImageBytes: raw.Bytes(),
+					SourceApp:     platform.AppInfo{BundleID: fmt.Sprintf("com.example.app%d", i%4), Name: "App"},
+				}); err != nil {
+					errCh <- fmt.Errorf("concurrent image Ingest: %w", err)
+					return
+				}
+			}
+		}(w)
+	}
+
+	// 并发写入 >16KB 大文本（触发 makeFormatRecord PutBytes）
+	for w := range 2 {
+		writersWg.Add(1)
+		go func(worker int) {
+			defer writersWg.Done()
+			for i := range 10 {
+				big := fmt.Sprintf("worker-%d-item-%d-", worker, i) + strings.Repeat("并发大文本压测PAYLOAD_", 1200)
+				if err := svc.Ingest(ctx, capture.IngestPayload{
+					PrimaryType: model.TypeText,
+					PlainText:   big,
+					SourceApp:   platform.AppInfo{BundleID: fmt.Sprintf("com.example.editor%d", i%4), Name: "Editor"},
+				}); err != nil {
+					errCh <- fmt.Errorf("concurrent big text Ingest: %w", err)
+					return
+				}
+			}
+		}(w)
+	}
+
+	// 并发将预置文本编辑为 >16KB 大文本（触发 UpdateItemText makeFormatRecord PutBytes）
+	for idx, targetID := range editIDs {
+		writersWg.Add(1)
+		go func(i int, id string) {
+			defer writersWg.Done()
+			editedBig := fmt.Sprintf("edited-%d-", i) + strings.Repeat("编辑后超16KB内容验证_", 1200)
+			if _, err := svc.UpdateItemText(ctx, id, editedBig); err != nil {
+				errCh <- fmt.Errorf("concurrent UpdateItemText(%d): %w", i, err)
+			}
+		}(idx, targetID)
+	}
+
+	writersWg.Wait()
+	close(stopGC)
+	gcWg.Wait()
+	close(errCh)
+
+	for wErr := range errCh {
+		t.Fatalf("concurrent writer error: %v", wErr)
+	}
+
+	// 再执行一次维护，确保所有已提交记录的关联 Blob 均完好存在、无悬空引用
+	if err := svc.RunMaintenanceNow(ctx); err != nil {
+		t.Fatalf("final RunMaintenanceNow() error = %v", err)
+	}
+
+	allItems, err := svc.ListItems(ctx, model.ListQuery{Filter: model.FilterAll, Limit: 100, IncludeTotal: true})
+	if err != nil {
+		t.Fatalf("ListItems(all) error = %v", err)
+	}
+	const expectedTotal = 2*10 + 2*10 + editTargets // 48 条均使用外部 Blob 存储
+	if int(allItems.TotalCount) != expectedTotal || len(allItems.Items) != expectedTotal {
+		t.Fatalf("expected %d active items, got total=%d len=%d", expectedTotal, allItems.TotalCount, len(allItems.Items))
+	}
+
+	for _, it := range allItems.Items {
+		_, fmts, err := st.GetItemByID(ctx, it.ID)
+		if err != nil || len(fmts) == 0 {
+			t.Fatalf("GetItemByID(%s) formats empty or err = %v", it.ID, err)
+		}
+		for _, f := range fmts {
+			if f.BlobHash == "" {
+				t.Fatalf("expected item %s (%s) to use blob storage, got inline", it.ID, it.PrimaryType)
+			}
+			raw, err := blobMgr.GetBytes(f.BlobHash)
+			if err != nil || len(raw) == 0 {
+				t.Fatalf("dangling blob_hash %s for item %s (%s): err=%v", f.BlobHash, it.ID, it.PrimaryType, err)
+			}
+		}
+	}
+}
+
+func TestHistoryService_RunMaintenanceNow_EmitsClipChangedOnRetentionPurge(t *testing.T) {
+	tmp := t.TempDir()
+	cfgMgr, err := config.NewFileManager(filepath.Join(tmp, "config.json"))
+	if err != nil {
+		t.Fatalf("NewFileManager() error = %v", err)
+	}
+	if _, err := cfgMgr.Update(func(c *config.AppConfig) error {
+		c.MaxItems = 1
+		return nil
+	}); err != nil {
+		t.Fatalf("cfgMgr.Update() error = %v", err)
+	}
+
+	blobMgr, err := blob.NewFSManager(filepath.Join(tmp, "blobs"), filepath.Join(tmp, "thumbs"), filepath.Join(tmp, "icons"))
+	if err != nil {
+		t.Fatalf("NewFSManager() error = %v", err)
+	}
+	st, err := store.OpenSQLiteStore(filepath.Join(tmp, "clipgear.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLiteStore() error = %v", err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	mockPlat := platform.NewMockPlatform()
+	emitter := &recordingEmitter{}
+	svc := history.NewService(cfgMgr, st, blobMgr, mockPlat, mockPlat, mockPlat, emitter)
+	defer svc.Wait()
+
+	for _, txt := range []string{"old-1", "old-2", "newest-3"} {
+		if err := svc.Ingest(ctx, capture.IngestPayload{
+			PrimaryType: model.TypeText,
+			PlainText:   txt,
+		}); err != nil {
+			t.Fatalf("Ingest(%s) error = %v", txt, err)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	before, err := svc.ListItems(ctx, model.ListQuery{Filter: model.FilterAll, Limit: 10, IncludeTotal: true})
+	if err != nil || before.TotalCount != 3 {
+		t.Fatalf("expected 3 items before maintenance, got %+v (err=%v)", before, err)
+	}
+
+	emitter.reset()
+	if err := svc.RunMaintenanceNow(ctx); err != nil {
+		t.Fatalf("RunMaintenanceNow() error = %v", err)
+	}
+
+	after, err := svc.ListItems(ctx, model.ListQuery{Filter: model.FilterAll, Limit: 10, IncludeTotal: true})
+	if err != nil || after.TotalCount != 1 || len(after.Items) != 1 || after.Items[0].Snippet != "newest-3" {
+		t.Fatalf("expected only newest-3 retained after maintenance, got %+v (err=%v)", after, err)
+	}
+
+	evs := emitter.snapshot()
+	if len(evs) != 1 || evs[0].name != "clip:changed" || evs[0].payload["reason"] != "deleted" {
+		t.Fatalf("expected clip:changed(reason=deleted) emitted by RunMaintenanceNow, got %+v", evs)
+	}
+
+	// 若数据库事务因上下文取消而失败，不应误发 clip:changed
+	emitter.reset()
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := svc.RunMaintenanceNow(canceledCtx); err == nil {
+		t.Fatal("expected error when running maintenance with canceled context")
+	}
+	if got := emitter.snapshot(); len(got) != 0 {
+		t.Fatalf("expected no clip:changed emitted on failed maintenance, got %+v", got)
+	}
+}
