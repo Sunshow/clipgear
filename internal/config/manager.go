@@ -1,0 +1,199 @@
+package config
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"sync"
+
+	"clipgear/pkg/model"
+)
+
+type AppConfig struct {
+	GlobalShortcut      string   `json:"globalShortcut"`
+	PopupPosition       string   `json:"popupPosition"`
+	LaunchAtLogin       bool     `json:"launchAtLogin"`
+	MoveToTopOnPaste    bool     `json:"moveToTopOnPaste"`
+	Theme               string   `json:"theme"`
+	PauseCapture        bool     `json:"pauseCapture"`
+	RetentionDays       int      `json:"retentionDays"`
+	MaxItems            int      `json:"maxItems"`
+	MaxBlobSizeMB       int      `json:"maxBlobSizeMB"`
+	MaxTextSizeMB       int      `json:"maxTextSizeMB"`
+	IgnoreConcealed     bool     `json:"ignoreConcealed"`
+	IgnoredAppBundleIDs []string `json:"ignoredAppBundleIDs"`
+	DeviceID            string   `json:"deviceId"`
+}
+
+func DefaultConfig() AppConfig {
+	return AppConfig{
+		GlobalShortcut:   "Shift+Super+V",
+		PopupPosition:    "tray",
+		LaunchAtLogin:    false,
+		MoveToTopOnPaste: true,
+		Theme:            "system",
+		PauseCapture:     false,
+		RetentionDays:    0,
+		MaxItems:         0,
+		MaxBlobSizeMB:    50,
+		MaxTextSizeMB:    5,
+		IgnoreConcealed:  true,
+		IgnoredAppBundleIDs: []string{
+			"com.apple.keychainaccess",
+			"com.1password.1password",
+			"com.bitwarden.desktop",
+		},
+		DeviceID: model.NewDeviceID(),
+	}
+}
+
+type Manager interface {
+	Get() AppConfig
+	Update(mutator func(*AppConfig) error) (AppConfig, error)
+	Subscribe(listener func(oldCfg, newCfg AppConfig)) (unsubscribe func())
+}
+
+type FileManager struct {
+	path      string
+	mu        sync.RWMutex
+	cfg       AppConfig
+	nextSubID int
+	subs      map[int]func(oldCfg, newCfg AppConfig)
+}
+
+var _ Manager = (*FileManager)(nil)
+
+func NewFileManager(path string) (*FileManager, error) {
+	m := &FileManager{
+		path: path,
+		cfg:  DefaultConfig(),
+		subs: make(map[int]func(oldCfg, newCfg AppConfig)),
+	}
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("read config %s: %w", path, err)
+		}
+		if err := m.saveLocked(); err != nil {
+			return nil, err
+		}
+		return m, nil
+	}
+
+	loaded := DefaultConfig()
+	if err := json.Unmarshal(raw, &loaded); err != nil {
+		return nil, fmt.Errorf("parse config %s: %w", path, err)
+	}
+	normalizeConfig(&loaded)
+	m.cfg = loaded
+	if err := m.saveLocked(); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+func normalizeConfig(c *AppConfig) {
+	if c.PopupPosition != "tray" && c.PopupPosition != "cursor" && c.PopupPosition != "center" {
+		c.PopupPosition = "tray"
+	}
+	if c.Theme != "system" && c.Theme != "light" && c.Theme != "dark" {
+		c.Theme = "system"
+	}
+	if c.MaxBlobSizeMB <= 0 {
+		c.MaxBlobSizeMB = 50
+	}
+	if c.MaxTextSizeMB <= 0 {
+		c.MaxTextSizeMB = 5
+	}
+	if c.RetentionDays < 0 {
+		c.RetentionDays = 0
+	}
+	if c.MaxItems < 0 {
+		c.MaxItems = 0
+	}
+	if c.DeviceID == "" {
+		c.DeviceID = model.NewDeviceID()
+	}
+	if c.IgnoredAppBundleIDs == nil {
+		c.IgnoredAppBundleIDs = []string{}
+	}
+}
+
+func cloneConfig(c AppConfig) AppConfig {
+	c.IgnoredAppBundleIDs = slices.Clone(c.IgnoredAppBundleIDs)
+	return c
+}
+
+func (m *FileManager) Get() AppConfig {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return cloneConfig(m.cfg)
+}
+
+func (m *FileManager) Update(mutator func(*AppConfig) error) (AppConfig, error) {
+	m.mu.Lock()
+	oldCfg := cloneConfig(m.cfg)
+	nextCfg := cloneConfig(m.cfg)
+	if err := mutator(&nextCfg); err != nil {
+		m.mu.Unlock()
+		return oldCfg, err
+	}
+	normalizeConfig(&nextCfg)
+	m.cfg = nextCfg
+	if err := m.saveLocked(); err != nil {
+		m.cfg = oldCfg
+		m.mu.Unlock()
+		return oldCfg, err
+	}
+
+	listeners := make([]func(AppConfig, AppConfig), 0, len(m.subs))
+	for _, fn := range m.subs {
+		listeners = append(listeners, fn)
+	}
+	m.mu.Unlock()
+
+	for _, fn := range listeners {
+		fn(cloneConfig(oldCfg), cloneConfig(nextCfg))
+	}
+	return cloneConfig(nextCfg), nil
+}
+
+func (m *FileManager) Subscribe(listener func(oldCfg, newCfg AppConfig)) func() {
+	if listener == nil {
+		return func() {}
+	}
+	m.mu.Lock()
+	id := m.nextSubID
+	m.nextSubID++
+	m.subs[id] = listener
+	m.mu.Unlock()
+
+	return func() {
+		m.mu.Lock()
+		delete(m.subs, id)
+		m.mu.Unlock()
+	}
+}
+
+func (m *FileManager) saveLocked() error {
+	if err := os.MkdirAll(filepath.Dir(m.path), 0o755); err != nil {
+		return fmt.Errorf("mkdir config dir: %w", err)
+	}
+	data, err := json.MarshalIndent(m.cfg, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal config: %w", err)
+	}
+	tmpPath := m.path + ".tmp"
+	if err := os.WriteFile(tmpPath, data, 0o600); err != nil {
+		return fmt.Errorf("write temp config: %w", err)
+	}
+	if err := os.Rename(tmpPath, m.path); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("rename config: %w", err)
+	}
+	return nil
+}
