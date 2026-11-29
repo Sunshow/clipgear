@@ -118,36 +118,47 @@ func TestBenchmark50k_EndToEndSLAAndCleanup(t *testing.T) {
 		t.Fatalf("SetPinned() error = %v", err)
 	}
 
-	// 执行 50,000 条基准压测并断言设计文档 7.2 节 P95 性能指标
-	report, err := svc.RunBenchmark(ctx, 50000)
+	benchCount := 50000
+	if raceDetectorEnabled {
+		benchCount = 2000
+	}
+
+	// 执行基准压测并在非 -race 构建下断言设计文档 7.2 节 50,000 条 P95 性能指标
+	// （modernc.org/sqlite 为纯 Go 虚拟机实现，-race 逐指令内存插桩会放大约 35~45 倍耗时，
+	//  因此在 -race 下使用 2,000 条验证并发与数据竞争安全性，在标准构建下验证 50,000 条真实延迟 SLA）
+	report, err := svc.RunBenchmark(ctx, benchCount)
 	if err != nil {
-		t.Fatalf("RunBenchmark(50000) error = %v", err)
+		t.Fatalf("RunBenchmark(%d) error = %v", benchCount, err)
 	}
 	t.Logf(
-		"50k benchmark P95: trigram=%dms (<80ms), short=%dms (<150ms), firstPage=%dms (<25ms)",
+		"%d benchmark P95 (race=%v): trigram=%dms (<80ms), short=%dms (<150ms), firstPage=%dms (<25ms)",
+		benchCount,
+		raceDetectorEnabled,
 		report.TrigramSearchP95Ms,
 		report.ShortSearchP95Ms,
 		report.FirstPageP95Ms,
 	)
-	if report.GeneratedCount != 50000 {
-		t.Fatalf("expected GeneratedCount=50000, got %d", report.GeneratedCount)
+	if report.GeneratedCount != benchCount {
+		t.Fatalf("expected GeneratedCount=%d, got %d", benchCount, report.GeneratedCount)
 	}
-	if report.TrigramSearchP95Ms >= 80 {
-		t.Fatalf("trigram search P95 %dms exceeded 80ms target", report.TrigramSearchP95Ms)
-	}
-	if report.ShortSearchP95Ms >= 150 {
-		t.Fatalf("short search P95 %dms exceeded 150ms target", report.ShortSearchP95Ms)
-	}
-	if report.FirstPageP95Ms >= 25 {
-		t.Fatalf("first page P95 %dms exceeded 25ms target", report.FirstPageP95Ms)
+	if !raceDetectorEnabled {
+		if report.TrigramSearchP95Ms >= 80 {
+			t.Fatalf("trigram search P95 %dms exceeded 80ms target", report.TrigramSearchP95Ms)
+		}
+		if report.ShortSearchP95Ms >= 150 {
+			t.Fatalf("short search P95 %dms exceeded 150ms target", report.ShortSearchP95Ms)
+		}
+		if report.FirstPageP95Ms >= 25 {
+			t.Fatalf("first page P95 %dms exceeded 25ms target", report.FirstPageP95Ms)
+		}
 	}
 
 	stats, err := svc.GetStorageStats(ctx)
 	if err != nil {
 		t.Fatalf("GetStorageStats() error = %v", err)
 	}
-	if stats.BenchmarkItems != 50000 || stats.TotalItems != 50002 {
-		t.Fatalf("expected 50000 benchmark items and 50002 total items, got %+v", stats)
+	if stats.BenchmarkItems != int64(benchCount) || stats.TotalItems != int64(benchCount+2) {
+		t.Fatalf("expected %d benchmark items and %d total items, got %+v", benchCount, benchCount+2, stats)
 	}
 
 	recentApps, err := svc.ListRecentSourceApps(ctx)
@@ -160,10 +171,10 @@ func TestBenchmark50k_EndToEndSLAAndCleanup(t *testing.T) {
 		}
 	}
 
-	// 一键清除压测数据：仅删除 50,000 条压测记录，2 条真实用户记录完好无损
+	// 一键清除压测数据：仅删除压测记录，2 条真实用户记录完好无损
 	removed, err := svc.ClearBenchmarkData(ctx)
-	if err != nil || removed != 50000 {
-		t.Fatalf("ClearBenchmarkData() expected 50000, got %d (err=%v)", removed, err)
+	if err != nil || removed != int64(benchCount) {
+		t.Fatalf("ClearBenchmarkData() expected %d, got %d (err=%v)", benchCount, removed, err)
 	}
 	afterStats, err := svc.GetStorageStats(ctx)
 	if err != nil || afterStats.BenchmarkItems != 0 || afterStats.TotalItems != 2 {
