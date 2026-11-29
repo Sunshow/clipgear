@@ -7,6 +7,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -174,5 +175,76 @@ func TestDarwinAdapter_WatchChangesAndAppIcon(t *testing.T) {
 	_ = adapter.IsControlPressed()
 	if err := adapter.ConfigureFloatingPanel(0); err != nil {
 		t.Fatalf("ConfigureFloatingPanel(0) error = %v", err)
+	}
+}
+
+func TestDarwinAdapter_GoroutinePoolAndInvalidArguments(t *testing.T) {
+	adapter := darwin.NewAdapter()
+	preservePasteboard(t, adapter)
+
+	invalidUTF8 := string([]byte{0xff, 0xfe, 0xfd})
+
+	// 1. 在独立 Go 协程（无外层 NSAutoreleasePool 的 OS 线程）中调用长 BundleID 的 CapturePreviousApp
+	errCh := make(chan error, 1)
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		if err := adapter.CapturePreviousApp(model.AppBundleID); err != nil {
+			errCh <- err
+			return
+		}
+		if err := adapter.CapturePreviousApp(invalidUTF8); err != nil {
+			errCh <- err
+			return
+		}
+		errCh <- nil
+	}()
+	if err := <-errCh; err != nil {
+		t.Fatalf("goroutine CapturePreviousApp() error = %v", err)
+	}
+
+	// 2. 先写入基线内容，验证后续非法写入返回 error 且不崩溃、不清空原剪贴板
+	if err := adapter.WriteFormats([]platform.FormatData{
+		{UTI: "public.utf8-plain-text", Bytes: []byte("baseline-preserved")},
+	}, nil, true); err != nil {
+		t.Fatalf("WriteFormats(baseline) error = %v", err)
+	}
+
+	if err := adapter.WriteFormats(nil, []string{""}, true); err == nil {
+		t.Fatal("expected error when writing empty file path")
+	}
+	if err := adapter.WriteFormats(nil, []string{invalidUTF8}, true); err == nil {
+		t.Fatal("expected error when writing invalid UTF-8 file path")
+	}
+	if err := adapter.WriteFormats([]platform.FormatData{{UTI: "", Bytes: []byte("data")}}, nil, true); err == nil {
+		t.Fatal("expected error when writing empty UTI")
+	}
+	if err := adapter.WriteFormats([]platform.FormatData{{UTI: invalidUTF8, Bytes: []byte("data")}}, nil, true); err == nil {
+		t.Fatal("expected error when writing invalid UTF-8 UTI")
+	}
+	if err := adapter.WriteFormats(nil, nil, true); err == nil {
+		t.Fatal("expected error when writing zero formats and zero files")
+	}
+
+	afterSnap, err := adapter.ReadCurrent()
+	if err != nil {
+		t.Fatalf("ReadCurrent() after invalid writes error = %v", err)
+	}
+	foundBaseline := false
+	for _, f := range afterSnap.Formats {
+		if f.UTI == "public.utf8-plain-text" && string(f.Bytes) == "baseline-preserved" {
+			foundBaseline = true
+		}
+	}
+	if !foundBaseline {
+		t.Fatalf("expected baseline pasteboard content preserved after invalid writes, got %+v", afterSnap.Formats)
+	}
+
+	// 3. 验证空字符串与非法 UTF-8 BundleID 提取图标安全返回 nil, nil
+	if b, err := adapter.ExtractAppIconPNG(""); err != nil || b != nil {
+		t.Fatalf("expected nil, nil for empty bundleID, got len=%d err=%v", len(b), err)
+	}
+	if b, err := adapter.ExtractAppIconPNG(invalidUTF8); err != nil || b != nil {
+		t.Fatalf("expected nil, nil for invalid UTF-8 bundleID, got len=%d err=%v", len(b), err)
 	}
 }

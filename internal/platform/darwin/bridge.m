@@ -48,6 +48,9 @@ CGPasteboardSnapshot cg_read_pasteboard(const char *self_marker_uti) {
             }
 
             NSString *selfMarker = self_marker_uti ? [NSString stringWithUTF8String:self_marker_uti] : @"";
+            if (!selfMarker) {
+                selfMarker = @"";
+            }
             NSSet<NSString *> *sensitiveSet = [NSSet setWithArray:@[
                 @"org.nspasteboard.ConcealedType",
                 @"org.nspasteboard.TransientType",
@@ -133,41 +136,69 @@ int cg_write_pasteboard(
     run_on_main_sync(^{
         @autoreleasepool {
             NSPasteboard *pb = [NSPasteboard generalPasteboard];
-            [pb clearContents];
 
-            if (file_count > 0 && file_paths != NULL) {
+            if (file_count > 0) {
+                if (file_paths == NULL) {
+                    result = 0;
+                    return;
+                }
                 NSMutableArray<NSURL *> *urls = [NSMutableArray arrayWithCapacity:file_count];
                 for (size_t i = 0; i < file_count; i++) {
-                    NSString *p = [NSString stringWithUTF8String:file_paths[i]];
-                    if (p) {
+                    const char *rawPath = file_paths[i];
+                    NSString *p = rawPath ? [NSString stringWithUTF8String:rawPath] : nil;
+                    if (p && [p length] > 0) {
                         NSURL *u = [NSURL fileURLWithPath:p];
                         if (u) [urls addObject:u];
                     }
                 }
+                if ([urls count] == 0) {
+                    result = 0;
+                    return;
+                }
+                [pb clearContents];
                 BOOL ok = [pb writeObjects:urls];
                 if (ok && self_marker_uti && strlen(self_marker_uti) > 0) {
                     NSString *marker = [NSString stringWithUTF8String:self_marker_uti];
-                    NSPasteboardItem *firstItem = [[pb pasteboardItems] firstObject];
-                    if (firstItem) {
-                        [firstItem setData:[NSData dataWithBytes:"1" length:1] forType:marker];
+                    if (marker && [marker length] > 0) {
+                        NSPasteboardItem *firstItem = [[pb pasteboardItems] firstObject];
+                        if (firstItem) {
+                            [firstItem setData:[NSData dataWithBytes:"1" length:1] forType:marker];
+                        }
                     }
                 }
                 result = ok ? 1 : 0;
                 return;
             }
 
+            if (format_count == 0 || formats == NULL) {
+                result = 0;
+                return;
+            }
+
             NSPasteboardItem *item = [[[NSPasteboardItem alloc] init] autorelease];
+            size_t added = 0;
             for (size_t i = 0; i < format_count; i++) {
+                if (!formats[i].uti) continue;
                 NSString *uti = [NSString stringWithUTF8String:formats[i].uti];
-                NSData *data = [NSData dataWithBytes:formats[i].bytes length:formats[i].len];
-                if (uti && data) {
-                    [item setData:data forType:uti];
+                if (!uti || [uti length] == 0) continue;
+                NSData *data = (formats[i].bytes != NULL && formats[i].len > 0)
+                    ? [NSData dataWithBytes:formats[i].bytes length:formats[i].len]
+                    : [NSData data];
+                if (data && [item setData:data forType:uti]) {
+                    added++;
                 }
+            }
+            if (added == 0) {
+                result = 0;
+                return;
             }
             if (self_marker_uti && strlen(self_marker_uti) > 0) {
                 NSString *marker = [NSString stringWithUTF8String:self_marker_uti];
-                [item setData:[NSData dataWithBytes:"1" length:1] forType:marker];
+                if (marker && [marker length] > 0) {
+                    [item setData:[NSData dataWithBytes:"1" length:1] forType:marker];
+                }
             }
+            [pb clearContents];
             result = [pb writeObjects:@[item]] ? 1 : 0;
         }
     });
@@ -189,11 +220,12 @@ void cg_frontmost_app(char **out_bundle_id, char **out_name) {
 }
 
 unsigned char *cg_extract_app_icon_png(const char *bundle_id, size_t *out_len) {
-    *out_len = 0;
+    if (out_len) *out_len = 0;
     if (!bundle_id || strlen(bundle_id) == 0) return NULL;
 
     @autoreleasepool {
         NSString *bid = [NSString stringWithUTF8String:bundle_id];
+        if (!bid || [bid length] == 0) return NULL;
         NSURL *appURL = [[NSWorkspace sharedWorkspace] URLForApplicationWithBundleIdentifier:bid];
         if (!appURL || !appURL.path) return NULL;
 
@@ -233,8 +265,10 @@ unsigned char *cg_extract_app_icon_png(const char *bundle_id, size_t *out_len) {
 
 void cg_set_accessory_policy(void) {
     run_on_main_sync(^{
-        if (NSApp != nil) {
-            [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        @autoreleasepool {
+            if (NSApp != nil) {
+                [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+            }
         }
     });
 }
@@ -242,24 +276,29 @@ void cg_set_accessory_policy(void) {
 void cg_configure_floating_panel(uintptr_t ns_window_ptr) {
     if (ns_window_ptr == 0) return;
     run_on_main_sync(^{
-        NSWindow *win = (NSWindow *)ns_window_ptr;
-        [win setLevel:NSPopUpMenuWindowLevel];
-        [win setCollectionBehavior:
-            NSWindowCollectionBehaviorCanJoinAllSpaces |
-            NSWindowCollectionBehaviorFullScreenAuxiliary |
-            NSWindowCollectionBehaviorTransient];
-        if ([win isKindOfClass:[NSPanel class]]) {
-            NSPanel *panel = (NSPanel *)win;
-            [panel setFloatingPanel:YES];
-            [panel setHidesOnDeactivate:NO];
+        @autoreleasepool {
+            NSWindow *win = (NSWindow *)ns_window_ptr;
+            [win setLevel:NSPopUpMenuWindowLevel];
+            [win setCollectionBehavior:
+                NSWindowCollectionBehaviorCanJoinAllSpaces |
+                NSWindowCollectionBehaviorFullScreenAuxiliary |
+                NSWindowCollectionBehaviorTransient];
+            if ([win isKindOfClass:[NSPanel class]]) {
+                NSPanel *panel = (NSPanel *)win;
+                [panel setFloatingPanel:YES];
+                [panel setHidesOnDeactivate:NO];
+            }
         }
     });
 }
 
 void cg_capture_previous_app(const char *self_bundle_id) {
-    NSString *selfID = self_bundle_id ? [NSString stringWithUTF8String:self_bundle_id] : @"";
     run_on_main_sync(^{
         @autoreleasepool {
+            NSString *selfID = self_bundle_id ? [NSString stringWithUTF8String:self_bundle_id] : @"";
+            if (!selfID) {
+                selfID = @"";
+            }
             NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
             if (!front) return;
             // 优先按 PID 过滤自身进程（兼容裸二进制开发/单测模式 bundleIdentifier 为 nil 的情况）
@@ -388,15 +427,17 @@ void cg_restore_focus_and_paste(int simulate_cmd_v) {
         @autoreleasepool {
             if (target && ![target isTerminated]) {
                 run_on_main_sync(^{
-                    if (@available(macOS 14.0, *)) {
-                        if (NSApp != nil) {
-                            [NSApp yieldActivationToApplication:target];
+                    @autoreleasepool {
+                        if (@available(macOS 14.0, *)) {
+                            if (NSApp != nil) {
+                                [NSApp yieldActivationToApplication:target];
+                            }
                         }
-                    }
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-                    [target activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+                        [target activateWithOptions:NSApplicationActivateIgnoringOtherApps];
 #pragma clang diagnostic pop
+                    }
                 });
             }
             if (simulate_cmd_v) {
