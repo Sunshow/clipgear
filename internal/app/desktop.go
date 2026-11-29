@@ -37,6 +37,7 @@ type DesktopApp struct {
 	onShutdown func()
 	unsubCfg   func()
 	quitWails  func()
+	emitFn     func(eventName string, payload any)
 
 	tray        *application.SystemTray
 	popupWin    *application.WebviewWindow
@@ -59,7 +60,14 @@ var (
 )
 
 func (d *DesktopApp) Emit(eventName string, payload any) {
-	if d.shuttingDown.Load() || d.wailsApp == nil {
+	if d.shuttingDown.Load() {
+		return
+	}
+	if d.emitFn != nil {
+		d.emitFn(eventName, payload)
+		return
+	}
+	if d.wailsApp == nil {
 		return
 	}
 	d.wailsApp.Event.Emit(eventName, payload)
@@ -207,6 +215,7 @@ func (d *DesktopApp) setupWindows() {
 	})
 	d.settingsWin.RegisterHook(events.Common.WindowClosing, func(e *application.WindowEvent) {
 		d.settingsWin.Hide()
+		d.Emit("settings:hidden", nil)
 		e.Cancel()
 	})
 }
@@ -361,9 +370,19 @@ func (d *DesktopApp) HidePopup() {
 func (d *DesktopApp) OpenSettings() {
 	d.suppressBlurUntil.Store(time.Now().Add(300 * time.Millisecond).UnixMilli())
 	d.HidePopup()
-	d.settingsWin.Center()
-	d.settingsWin.Show()
-	d.settingsWin.Focus()
+	if d.settingsWin != nil {
+		d.settingsWin.Center()
+		d.settingsWin.Show()
+		d.settingsWin.Focus()
+	}
+
+	trusted := false
+	if d.winInt != nil {
+		trusted = d.winInt.IsAccessibilityTrusted(false)
+	}
+	d.Emit("settings:shown", map[string]any{
+		"accessibilityTrusted": trusted,
+	})
 
 	d.mu.Lock()
 	conflictMsg := d.shortcutConflict

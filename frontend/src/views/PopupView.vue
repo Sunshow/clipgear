@@ -417,6 +417,9 @@ onMounted(async () => {
       if (typeof data?.accessibilityTrusted === 'boolean') {
         state.accessibilityTrusted.value = data.accessibilityTrusted
       }
+      if (!state.activeCollectionId.value && state.activeFilter.value === 'today') {
+        state.refreshFirstPageSafe()
+      }
     }),
     props.api.onEvent('config:changed', (cfg: any) => {
       if (unmounted) return

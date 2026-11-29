@@ -25,15 +25,38 @@ import (
 	"clipgear/pkg/model"
 )
 
-type recordingEmitter struct {
-	mu     sync.Mutex
-	events []string
+type recordedEvent struct {
+	name    string
+	payload map[string]any
 }
 
-func (e *recordingEmitter) Emit(name string, _ any) {
+type recordingEmitter struct {
+	mu       sync.Mutex
+	events   []string
+	detailed []recordedEvent
+}
+
+func (e *recordingEmitter) Emit(name string, payload any) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.events = append(e.events, name)
+	m, _ := payload.(map[string]any)
+	e.detailed = append(e.detailed, recordedEvent{name: name, payload: m})
+}
+
+func (e *recordingEmitter) reset() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.events = nil
+	e.detailed = nil
+}
+
+func (e *recordingEmitter) snapshot() []recordedEvent {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := make([]recordedEvent, len(e.detailed))
+	copy(out, e.detailed)
+	return out
 }
 
 func (e *recordingEmitter) hasEvent(name string) bool {
@@ -510,5 +533,76 @@ func TestHistoryService_ConcurrentBlobIngestEdit_AndMaintenanceGC(t *testing.T) 
 				t.Fatalf("dangling blob_hash %s for item %s (%s): err=%v", f.BlobHash, it.ID, it.PrimaryType, err)
 			}
 		}
+	}
+}
+
+func TestHistoryService_RunMaintenanceNow_EmitsClipChangedOnRetentionPurge(t *testing.T) {
+	tmp := t.TempDir()
+	cfgMgr, err := config.NewFileManager(filepath.Join(tmp, "config.json"))
+	if err != nil {
+		t.Fatalf("NewFileManager() error = %v", err)
+	}
+	if _, err := cfgMgr.Update(func(c *config.AppConfig) error {
+		c.MaxItems = 1
+		return nil
+	}); err != nil {
+		t.Fatalf("cfgMgr.Update() error = %v", err)
+	}
+
+	blobMgr, err := blob.NewFSManager(filepath.Join(tmp, "blobs"), filepath.Join(tmp, "thumbs"), filepath.Join(tmp, "icons"))
+	if err != nil {
+		t.Fatalf("NewFSManager() error = %v", err)
+	}
+	st, err := store.OpenSQLiteStore(filepath.Join(tmp, "clipgear.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLiteStore() error = %v", err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	mockPlat := platform.NewMockPlatform()
+	emitter := &recordingEmitter{}
+	svc := history.NewService(cfgMgr, st, blobMgr, mockPlat, mockPlat, mockPlat, emitter)
+	defer svc.Wait()
+
+	for _, txt := range []string{"old-1", "old-2", "newest-3"} {
+		if err := svc.Ingest(ctx, capture.IngestPayload{
+			PrimaryType: model.TypeText,
+			PlainText:   txt,
+		}); err != nil {
+			t.Fatalf("Ingest(%s) error = %v", txt, err)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	before, err := svc.ListItems(ctx, model.ListQuery{Filter: model.FilterAll, Limit: 10, IncludeTotal: true})
+	if err != nil || before.TotalCount != 3 {
+		t.Fatalf("expected 3 items before maintenance, got %+v (err=%v)", before, err)
+	}
+
+	emitter.reset()
+	if err := svc.RunMaintenanceNow(ctx); err != nil {
+		t.Fatalf("RunMaintenanceNow() error = %v", err)
+	}
+
+	after, err := svc.ListItems(ctx, model.ListQuery{Filter: model.FilterAll, Limit: 10, IncludeTotal: true})
+	if err != nil || after.TotalCount != 1 || len(after.Items) != 1 || after.Items[0].Snippet != "newest-3" {
+		t.Fatalf("expected only newest-3 retained after maintenance, got %+v (err=%v)", after, err)
+	}
+
+	evs := emitter.snapshot()
+	if len(evs) != 1 || evs[0].name != "clip:changed" || evs[0].payload["reason"] != "deleted" {
+		t.Fatalf("expected clip:changed(reason=deleted) emitted by RunMaintenanceNow, got %+v", evs)
+	}
+
+	// 若数据库事务因上下文取消而失败，不应误发 clip:changed
+	emitter.reset()
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := svc.RunMaintenanceNow(canceledCtx); err == nil {
+		t.Fatal("expected error when running maintenance with canceled context")
+	}
+	if got := emitter.snapshot(); len(got) != 0 {
+		t.Fatalf("expected no clip:changed emitted on failed maintenance, got %+v", got)
 	}
 }

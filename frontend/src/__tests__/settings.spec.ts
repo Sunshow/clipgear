@@ -14,7 +14,7 @@ import SettingsView from '../views/SettingsView.vue'
 import App from '../App.vue'
 import PopupView from '../views/PopupView.vue'
 import type { BackendAPI } from '../api/bridge'
-import type { AppConfig, StorageStats } from '../types/models'
+import type { AppConfig, SourceAppSummary, StorageStats } from '../types/models'
 
 vi.stubGlobal(
   'ResizeObserver',
@@ -54,6 +54,11 @@ function createSettingsMockAPI() {
     blobsBytes: 5 * 1024 * 1024,
     thumbsBytes: 512 * 1024,
   }
+  let currentTrusted = false
+  let currentRecentApps: SourceAppSummary[] = [
+    { bundleId: 'com.1password.1password', name: '1Password' },
+    { bundleId: 'com.apple.Terminal', name: 'Terminal' },
+  ]
   const eventHandlers = new Map<string, (data: any) => void>()
 
   const api: BackendAPI = {
@@ -109,14 +114,11 @@ function createSettingsMockAPI() {
     openSettingsWindow: vi.fn(async () => {}),
     setContextMenuOpen: vi.fn(async () => {}),
     quitApp: vi.fn(async () => {}),
-    getAccessibilityStatus: vi.fn(async () => false),
+    getAccessibilityStatus: vi.fn(async () => currentTrusted),
     requestAccessibilityPermission: vi.fn(async () => true),
     openDataDirectory: vi.fn(async () => {}),
     getStorageStats: vi.fn(async () => ({ ...currentStats })),
-    listRecentSourceApps: vi.fn(async () => [
-      { bundleId: 'com.1password.1password', name: '1Password' },
-      { bundleId: 'com.apple.Terminal', name: 'Terminal' },
-    ]),
+    listRecentSourceApps: vi.fn(async () => [...currentRecentApps]),
     runMaintenanceNow: vi.fn(async () => {
       currentStats = { ...currentStats, blobsBytes: 1024 * 1024 }
     }),
@@ -153,6 +155,12 @@ function createSettingsMockAPI() {
     eventHandlers,
     setStats(next: StorageStats) {
       currentStats = next
+    },
+    setTrusted(next: boolean) {
+      currentTrusted = next
+    },
+    setRecentApps(next: SourceAppSummary[]) {
+      currentRecentApps = next
     },
   }
 }
@@ -400,6 +408,99 @@ describe('SettingsView four tabs & interactions', () => {
     expect(wrapper.text()).toContain('一键清除压测数据 (0 条)')
 
     wrapper.unmount()
+  })
+
+  it('syncs stats, recent source apps, and accessibility status via settings:shown, window focus, and debounced clip:changed when visible', async () => {
+    vi.useFakeTimers()
+    try {
+      const { api, eventHandlers, setStats, setTrusted, setRecentApps } = createSettingsMockAPI()
+      vi.mocked(api.requestAccessibilityPermission).mockResolvedValueOnce(false)
+
+      const wrapper = mount(SettingsView, { props: { api } })
+      await flushPromises()
+
+      expect(api.getStorageStats).toHaveBeenCalledTimes(1)
+      expect(api.listRecentSourceApps).toHaveBeenCalledTimes(1)
+      expect(api.getAccessibilityStatus).toHaveBeenCalledTimes(1)
+      expect(wrapper.text()).toContain('未授权：当前仅写回剪贴板，需手动 ⌘V')
+
+      // 1. 可见态下多次连续触发 clip:changed：应防抖合并为单次 stats + recentApps 刷新
+      setStats({
+        totalItems: 135,
+        pinnedItems: 5,
+        benchmarkItems: 0,
+        dbBytes: 3 * 1024 * 1024,
+        blobsBytes: 6 * 1024 * 1024,
+        thumbsBytes: 512 * 1024,
+      })
+      setRecentApps([
+        { bundleId: 'com.figma.Desktop', name: 'Figma' },
+        { bundleId: 'com.1password.1password', name: '1Password' },
+        { bundleId: 'com.apple.Terminal', name: 'Terminal' },
+      ])
+
+      eventHandlers.get('clip:changed')?.({ reason: 'ingested', itemId: 'n1' })
+      vi.advanceTimersByTime(50)
+      eventHandlers.get('clip:changed')?.({ reason: 'ingested', itemId: 'n2' })
+      vi.advanceTimersByTime(50)
+      eventHandlers.get('clip:changed')?.({ reason: 'thumb_ready', itemId: 'n2' })
+      expect(api.getStorageStats).toHaveBeenCalledTimes(1)
+
+      vi.advanceTimersByTime(150)
+      await flushPromises()
+      expect(api.getStorageStats).toHaveBeenCalledTimes(2)
+      expect(api.listRecentSourceApps).toHaveBeenCalledTimes(2)
+
+      // 切到「存储与清理」与「隐私与过滤」验证新复制记录已反映
+      await wrapper.findAll('aside nav button')[1].trigger('click')
+      await flushPromises()
+      expect(wrapper.text()).toContain('活跃总记录：135 条（置顶 5 条）')
+
+      await wrapper.findAll('aside nav button')[2].trigger('click')
+      await flushPromises()
+      expect(wrapper.find('select').text()).toContain('Figma (com.figma.Desktop)')
+
+      // 2. 隐藏态（关闭设置窗口触发 settings:hidden）收到 clip:changed 不发起后台刷新，重开 settings:shown 时立即同步
+      eventHandlers.get('settings:hidden')?.(null)
+      setStats({
+        totalItems: 142,
+        pinnedItems: 5,
+        benchmarkItems: 0,
+        dbBytes: 3 * 1024 * 1024,
+        blobsBytes: 6 * 1024 * 1024,
+        thumbsBytes: 512 * 1024,
+      })
+      eventHandlers.get('clip:changed')?.({ reason: 'ingested', itemId: 'n3' })
+      vi.advanceTimersByTime(300)
+      await flushPromises()
+      expect(api.getStorageStats).toHaveBeenCalledTimes(2)
+
+      eventHandlers.get('settings:shown')?.({ accessibilityTrusted: false })
+      await flushPromises()
+      await wrapper.findAll('aside nav button')[1].trigger('click')
+      await flushPromises()
+      expect(wrapper.text()).toContain('活跃总记录：142 条（置顶 5 条）')
+
+      // 3. 用户点击「前往系统设置授权」（首次返回 false 跳转系统设置），开启权限后切回窗口触发 focus -> 立即更新为「已授权」
+      await wrapper.findAll('aside nav button')[0].trigger('click')
+      await flushPromises()
+      const authBtn = wrapper.findAll('button').find((b) => b.text() === '前往系统设置授权')!
+      await authBtn.trigger('click')
+      await flushPromises()
+      expect(wrapper.text()).toContain('未授权：当前仅写回剪贴板，需手动 ⌘V')
+
+      setTrusted(true)
+      window.dispatchEvent(new Event('focus'))
+      await flushPromises()
+      expect(wrapper.text()).toContain('已授权：支持自动发送 ⌘V 粘贴')
+      expect(
+        wrapper.findAll('button').find((b) => b.text() === '前往系统设置授权'),
+      ).toBeUndefined()
+
+      wrapper.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
 

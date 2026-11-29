@@ -92,19 +92,27 @@ func (s *DefaultService) runMaintenanceLoop(ctx context.Context) {
 
 func (s *DefaultService) RunMaintenanceNow(ctx context.Context) error {
 	cfg := s.cfgMgr.Get()
-	s.blobMu.Lock()
-	defer s.blobMu.Unlock()
+	var purgeCommitted bool
+	err := func() error {
+		s.blobMu.Lock()
+		defer s.blobMu.Unlock()
 
-	refs, err := s.store.RunRetentionAndPurge(
-		ctx,
-		cfg.RetentionDays,
-		cfg.MaxItems,
-		tombstoneRetentionMs,
-		time.Now().UnixMilli(),
-	)
-	if err != nil {
+		refs, err := s.store.RunRetentionAndPurge(
+			ctx,
+			cfg.RetentionDays,
+			cfg.MaxItems,
+			tombstoneRetentionMs,
+			time.Now().UnixMilli(),
+		)
+		if err != nil {
+			return err
+		}
+		purgeCommitted = true
+		_, err = s.blobs.DeleteUnreferenced(refs)
 		return err
+	}()
+	if purgeCommitted {
+		s.emitChanged("deleted", "")
 	}
-	_, err = s.blobs.DeleteUnreferenced(refs)
 	return err
 }

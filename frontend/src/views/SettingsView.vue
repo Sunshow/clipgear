@@ -28,7 +28,14 @@ const benchReport = ref<BenchmarkReport | null>(null)
 const actionNotice = ref('')
 const errorNotice = ref('')
 
+const CLIP_REFRESH_DEBOUNCE_MS = 150
+
 let noticeTimer: ReturnType<typeof setTimeout> | null = null
+let clipRefreshTimer: ReturnType<typeof setTimeout> | null = null
+let windowHiddenByHost = false
+let cfgSeq = 0
+let loadSeq = 0
+let clipDataSeq = 0
 let unmounted = false
 
 const themeMode = computed(() => cfg.value?.theme ?? 'system')
@@ -73,7 +80,42 @@ function formatMB(bytes: number) {
   return (bytes / (1024 * 1024)).toFixed(2) + ' MB'
 }
 
+function clearClipRefreshTimer() {
+  if (clipRefreshTimer) {
+    clearTimeout(clipRefreshTimer)
+    clipRefreshTimer = null
+  }
+}
+
+function isViewVisible(): boolean {
+  return !windowHiddenByHost && document.visibilityState !== 'hidden'
+}
+
+async function refreshClipData() {
+  const seq = ++clipDataSeq
+  const [loadedStats, apps] = await Promise.all([
+    props.api.getStorageStats(),
+    props.api.listRecentSourceApps(),
+  ])
+  if (unmounted || seq !== clipDataSeq) return
+  stats.value = loadedStats
+  recentApps.value = apps ?? []
+}
+
+function scheduleClipDataRefresh() {
+  clearClipRefreshTimer()
+  clipRefreshTimer = setTimeout(() => {
+    clipRefreshTimer = null
+    if (unmounted || !isViewVisible()) return
+    void refreshClipData().catch(reportError)
+  }, CLIP_REFRESH_DEBOUNCE_MS)
+}
+
 async function loadAll() {
+  clearClipRefreshTimer()
+  const myCfgSeq = ++cfgSeq
+  const myLoadSeq = ++loadSeq
+  const myClipSeq = ++clipDataSeq
   const [loadedCfg, trusted, loadedStats, apps] = await Promise.all([
     props.api.getConfig(),
     props.api.getAccessibilityStatus(),
@@ -81,16 +123,27 @@ async function loadAll() {
     props.api.listRecentSourceApps(),
   ])
   if (unmounted) return
-  cfg.value = normalizeConfig(loadedCfg)
-  axTrusted.value = trusted
-  stats.value = loadedStats
-  recentApps.value = apps ?? []
+  if (myCfgSeq === cfgSeq) {
+    cfg.value = normalizeConfig(loadedCfg)
+  }
+  if (myLoadSeq === loadSeq) {
+    axTrusted.value = trusted
+  }
+  if (myClipSeq === clipDataSeq) {
+    stats.value = loadedStats
+    recentApps.value = apps ?? []
+  }
+}
+
+function refreshAllSafe() {
+  void loadAll().catch(reportError)
 }
 
 async function saveConfig(): Promise<boolean> {
   if (!cfg.value) return false
   shortcutError.value = ''
   errorNotice.value = ''
+  const myCfgSeq = ++cfgSeq
   const payload: AppConfig = {
     ...cfg.value,
     retentionDays: Math.trunc(Number(cfg.value.retentionDays) || 0),
@@ -102,7 +155,9 @@ async function saveConfig(): Promise<boolean> {
   try {
     const updated = await props.api.updateConfig(payload)
     if (unmounted) return false
-    cfg.value = normalizeConfig(updated)
+    if (myCfgSeq === cfgSeq) {
+      cfg.value = normalizeConfig(updated)
+    }
     showNotice('已保存设置')
     return true
   } catch (err: any) {
@@ -113,9 +168,10 @@ async function saveConfig(): Promise<boolean> {
     } else {
       errorNotice.value = msg
     }
+    const reloadSeq = ++cfgSeq
     try {
       const latest = await props.api.getConfig()
-      if (!unmounted) {
+      if (!unmounted && reloadSeq === cfgSeq) {
         cfg.value = normalizeConfig(latest)
       }
     } catch (reloadErr) {
@@ -238,10 +294,14 @@ async function triggerBenchmark(count: number) {
   errorNotice.value = ''
   try {
     const report = await props.api.runBenchmark(count)
+    clearClipRefreshTimer()
+    const seq = ++clipDataSeq
     const latestStats = await props.api.getStorageStats()
     if (!unmounted) {
       benchReport.value = report
-      stats.value = latestStats
+      if (seq === clipDataSeq) {
+        stats.value = latestStats
+      }
     }
   } catch (err) {
     reportError(err)
@@ -257,11 +317,15 @@ async function triggerClearBenchmark() {
   errorNotice.value = ''
   try {
     const removed = await props.api.clearBenchmarkData()
+    clearClipRefreshTimer()
+    const seq = ++clipDataSeq
     const latestStats = await props.api.getStorageStats()
     if (!unmounted) {
       showNotice(`已清除 ${removed.toLocaleString()} 条压测记录`)
       benchReport.value = null
-      stats.value = latestStats
+      if (seq === clipDataSeq) {
+        stats.value = latestStats
+      }
     }
   } catch (err) {
     reportError(err)
@@ -272,13 +336,52 @@ async function triggerClearBenchmark() {
   }
 }
 
+function onWindowFocus() {
+  if (unmounted) return
+  windowHiddenByHost = false
+  refreshAllSafe()
+}
+
+function onVisibilityChange() {
+  if (unmounted) return
+  if (document.visibilityState === 'hidden') {
+    clearClipRefreshTimer()
+    return
+  }
+  windowHiddenByHost = false
+  refreshAllSafe()
+}
+
 const unsubs: Array<() => void> = []
 
 onMounted(async () => {
   window.addEventListener('keydown', onRecordKey)
+  window.addEventListener('focus', onWindowFocus)
+  document.addEventListener('visibilitychange', onVisibilityChange)
   unsubs.push(
+    props.api.onEvent('settings:shown', (payload: any) => {
+      if (unmounted) return
+      windowHiddenByHost = false
+      recordingShortcut.value = false
+      if (typeof payload?.accessibilityTrusted === 'boolean') {
+        ++loadSeq
+        axTrusted.value = payload.accessibilityTrusted
+      }
+      refreshAllSafe()
+    }),
+    props.api.onEvent('settings:hidden', () => {
+      if (unmounted) return
+      windowHiddenByHost = true
+      recordingShortcut.value = false
+      clearClipRefreshTimer()
+    }),
+    props.api.onEvent('clip:changed', () => {
+      if (unmounted || !isViewVisible()) return
+      scheduleClipDataRefresh()
+    }),
     props.api.onEvent('config:changed', (next: AppConfig) => {
       if (unmounted || !next) return
+      ++cfgSeq
       cfg.value = normalizeConfig(next)
     }),
     props.api.onEvent('shortcut:conflict', (payload: any) => {
@@ -302,10 +405,13 @@ onMounted(async () => {
 onUnmounted(() => {
   unmounted = true
   window.removeEventListener('keydown', onRecordKey)
+  window.removeEventListener('focus', onWindowFocus)
+  document.removeEventListener('visibilitychange', onVisibilityChange)
   if (noticeTimer) {
     clearTimeout(noticeTimer)
     noticeTimer = null
   }
+  clearClipRefreshTimer()
   unsubs.forEach((fn) => fn())
 })
 </script>

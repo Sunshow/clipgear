@@ -381,6 +381,66 @@ describe('PopupView keyboard interactions', () => {
 
     wrapper.unmount()
   })
+
+  it('refreshes list on clip:changed after maintenance purge and refreshes today tab on popup:shown', async () => {
+    const eventHandlers = new Map<string, (data: any) => void>()
+    let liveItems = [...sampleItems]
+    const api = createMockAPI(liveItems)
+    api.listItems = vi.fn(async () => ({
+      items: [...liveItems],
+      nextCursor: '',
+      hasMore: false,
+      totalCount: liveItems.length,
+    }))
+    api.onEvent = vi.fn((name: string, cb: (data: any) => void) => {
+      eventHandlers.set(name, cb)
+      return () => eventHandlers.delete(name)
+    })
+
+    const wrapper = mount(PopupView, { props: { api } })
+    await flushPromises()
+    expect(wrapper.text()).toContain('2 条记录')
+
+    // 模拟后台维护按条数/保留期软删除 item-1 并推送 clip:changed(reason=deleted)
+    liveItems = [sampleItems[1]]
+    eventHandlers.get('clip:changed')?.({ reason: 'deleted', itemId: '' })
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('1 条记录')
+    expect(wrapper.text()).not.toContain('git@github.com:Sunshow/clipgear.git')
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }))
+    await flushPromises()
+    expect(api.pasteItem).toHaveBeenCalledWith('item-2', 'original')
+
+    // 切换到「今天」筛选标签：唤起悬浮窗收到 popup:shown 时主动刷新，保证跨零点即时准确
+    const todayBtn = wrapper.findAll('button').find((b) => b.text() === '今天')!
+    await todayBtn.trigger('click')
+    await flushPromises()
+    expect(api.listItems).toHaveBeenLastCalledWith(
+      expect.objectContaining({ filter: 'today', collectionId: undefined }),
+    )
+
+    const callsBeforeTodayShown = vi.mocked(api.listItems).mock.calls.length
+    liveItems = []
+    eventHandlers.get('popup:shown')?.({ accessibilityTrusted: true })
+    await flushPromises()
+    expect(vi.mocked(api.listItems).mock.calls.length).toBe(callsBeforeTodayShown + 1)
+    expect(api.listItems).toHaveBeenLastCalledWith(
+      expect.objectContaining({ filter: 'today', collectionId: undefined }),
+    )
+    expect(wrapper.text()).toContain('0 条记录')
+
+    // 非「今天」筛选标签（如「全部」）唤起时无需重复重查首屏
+    const allBtn = wrapper.findAll('button').find((b) => b.text() === '全部')!
+    await allBtn.trigger('click')
+    await flushPromises()
+    const callsBeforeAllShown = vi.mocked(api.listItems).mock.calls.length
+    eventHandlers.get('popup:shown')?.({ accessibilityTrusted: true })
+    await flushPromises()
+    expect(vi.mocked(api.listItems).mock.calls.length).toBe(callsBeforeAllShown)
+
+    wrapper.unmount()
+  })
 })
 
 describe('QuickPreviewModal specialized types', () => {

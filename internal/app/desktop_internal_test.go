@@ -11,6 +11,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"clipgear/internal/platform"
 )
 
 func TestDesktopApp_QuitDrainsMainThreadDependentWorkerBeforeWailsQuit(t *testing.T) {
@@ -137,5 +139,74 @@ func TestOpenDataDirectory_ReapsChildProcessWithoutZombie(t *testing.T) {
 	bBad := &ClipGearBinding{dataDir: tmp, openCmd: "/nonexistent-binary-clipgear-test"}
 	if err := bBad.OpenDataDirectory(); err == nil {
 		t.Fatal("expected error for nonexistent open command")
+	}
+}
+
+func TestDesktopApp_OpenSettingsEmitsShownAndConflictEvents(t *testing.T) {
+	type emitted struct {
+		name    string
+		payload map[string]any
+	}
+
+	var mu sync.Mutex
+	var got []emitted
+
+	mockPlat := platform.NewMockPlatform()
+	mockPlat.SetAccessibilityTrusted(false)
+
+	d := &DesktopApp{
+		winInt:           mockPlat,
+		shortcutConflict: "全局快捷键 Shift+Super+V 已被占用",
+		emitFn: func(eventName string, payload any) {
+			m, _ := payload.(map[string]any)
+			mu.Lock()
+			got = append(got, emitted{name: eventName, payload: m})
+			mu.Unlock()
+		},
+	}
+	d.SetContextMenuOpen(true)
+
+	d.OpenSettings()
+
+	if d.contextMenuOpen.Load() {
+		t.Fatal("expected OpenSettings to reset contextMenuOpen via HidePopup")
+	}
+
+	mu.Lock()
+	if len(got) != 1 || got[0].name != "settings:shown" || got[0].payload["accessibilityTrusted"] != false {
+		mu.Unlock()
+		t.Fatalf("expected immediate settings:shown with accessibilityTrusted=false, got %+v", got)
+	}
+	mu.Unlock()
+
+	deadline := time.Now().Add(1 * time.Second)
+	conflictReceived := false
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		if len(got) >= 2 && got[1].name == "shortcut:conflict" && got[1].payload["message"] == "全局快捷键 Shift+Super+V 已被占用" {
+			conflictReceived = true
+			mu.Unlock()
+			break
+		}
+		mu.Unlock()
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !conflictReceived {
+		t.Fatalf("expected delayed shortcut:conflict event after OpenSettings, got %+v", got)
+	}
+
+	// 用户在系统设置授予辅助功能权限后重开设置窗口：应推送最新 accessibilityTrusted=true
+	d.mu.Lock()
+	d.shortcutConflict = ""
+	d.mu.Unlock()
+	mockPlat.SetAccessibilityTrusted(true)
+
+	d.OpenSettings()
+
+	mu.Lock()
+	last := got[len(got)-1]
+	mu.Unlock()
+	if last.name != "settings:shown" || last.payload["accessibilityTrusted"] != true {
+		t.Fatalf("expected settings:shown with accessibilityTrusted=true after granting permission, got %+v", last)
 	}
 }

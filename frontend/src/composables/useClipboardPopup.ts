@@ -230,6 +230,7 @@ export function useClipboardPopup(api: BackendAPI) {
     toastMessage,
     config,
     refreshFirstPage,
+    refreshFirstPageSafe,
     loadNextPage,
     setKeywordDebounced,
     selectBuiltinTab,
