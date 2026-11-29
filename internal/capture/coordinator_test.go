@@ -1,0 +1,351 @@
+package capture_test
+
+import (
+	"context"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"clipgear/internal/capture"
+	"clipgear/internal/config"
+	"clipgear/internal/platform"
+	"clipgear/pkg/model"
+)
+
+type sliceSink struct {
+	mu    sync.Mutex
+	items []capture.IngestPayload
+}
+
+func (s *sliceSink) Ingest(_ context.Context, p capture.IngestPayload) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.items = append(s.items, p)
+	return nil
+}
+
+func (s *sliceSink) snapshot() []capture.IngestPayload {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]capture.IngestPayload, len(s.items))
+	copy(out, s.items)
+	return out
+}
+
+func waitProcessed(t *testing.T, coord *capture.Coordinator, want int64) {
+	t.Helper()
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if coord.ProcessedCount() >= want {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for ProcessedCount=%d, got %d", want, coord.ProcessedCount())
+}
+
+func TestClassifySnapshot_PriorityAndMetadata(t *testing.T) {
+	// 1. Finder 复制文件时同时附带图标 TIFF，必须优先识别为 TypeFile
+	fileSnap := platform.RawSnapshot{
+		FileURLs: []string{"/Users/sunshow/report.pdf"},
+		Formats:  []platform.FormatData{{UTI: "public.tiff", Bytes: []byte("fake-icon-tiff")}},
+	}
+	resFile, ok, _ := capture.ClassifySnapshot(fileSnap, 50*1024*1024, 5*1024*1024)
+	if !ok || resFile.PrimaryType != model.TypeFile || resFile.PreviewMeta["firstName"] != "report.pdf" {
+		t.Fatalf("expected TypeFile for Finder copy with TIFF icon, got ok=%v %+v", ok, resFile)
+	}
+
+	// 2. 纯图片（无 utf8-plain-text，即使含 <img> HTML 也识别为 TypeImage）
+	imgSnap := platform.RawSnapshot{
+		Formats: []platform.FormatData{
+			{UTI: "public.png", Bytes: []byte("png-raw")},
+			{UTI: "public.html", Bytes: []byte(`<img src="https://example.com/a.png">`)},
+		},
+	}
+	resImg, ok, _ := capture.ClassifySnapshot(imgSnap, 50*1024*1024, 5*1024*1024)
+	if !ok || resImg.PrimaryType != model.TypeImage || string(resImg.RawImageBytes) != "png-raw" {
+		t.Fatalf("expected TypeImage, got ok=%v %+v", ok, resImg)
+	}
+
+	// 3. 超限纯文本伴随附带 TIFF 时，绝不误判为 TypeImage，且返回 oversized=true
+	oversizeTextSnap := platform.RawSnapshot{
+		Formats: []platform.FormatData{
+			{UTI: "public.utf8-plain-text", Bytes: []byte("exceeds-tiny-limit")},
+			{UTI: "public.tiff", Bytes: []byte("tiny-tiff")},
+		},
+	}
+	_, okOver, oversized := capture.ClassifySnapshot(oversizeTextSnap, 1024, 4)
+	if okOver || !oversized {
+		t.Fatalf("expected oversized text snapshot rejected (not misclassified as image), got ok=%v oversized=%v", okOver, oversized)
+	}
+
+	// 4. 链接与颜色识别（同时包含 hex 与 rgba，且多行颜色不误判）
+	linkSnap := platform.RawSnapshot{
+		Formats: []platform.FormatData{{UTI: "public.utf8-plain-text", Bytes: []byte("https://github.com/Sunshow/clipgear")}},
+	}
+	resLink, ok, _ := capture.ClassifySnapshot(linkSnap, 50*1024*1024, 5*1024*1024)
+	if !ok || resLink.PrimaryType != model.TypeLink || resLink.PreviewMeta["host"] != "github.com" {
+		t.Fatalf("expected TypeLink, got ok=%v %+v", ok, resLink)
+	}
+
+	colorSnap := platform.RawSnapshot{
+		Formats: []platform.FormatData{{UTI: "public.utf8-plain-text", Bytes: []byte("#0A84FF")}},
+	}
+	resColor, ok, _ := capture.ClassifySnapshot(colorSnap, 50*1024*1024, 5*1024*1024)
+	if !ok || resColor.PrimaryType != model.TypeColor || resColor.PreviewMeta["hex"] != "#0A84FF" || resColor.PreviewMeta["rgba"] != "rgba(10, 132, 255, 1)" {
+		t.Fatalf("expected TypeColor with hex+rgba, got ok=%v %+v", ok, resColor)
+	}
+
+	// 5. HTML 富文本与纯 RTF 颜色表回退提取
+	richSnap := platform.RawSnapshot{
+		Formats: []platform.FormatData{
+			{UTI: "public.utf8-plain-text", Bytes: []byte("Wails v3")},
+			{UTI: "public.html", Bytes: []byte(`<span style="color: #f5f5f7; background-color: #1e1e20;">Wails v3</span>`)},
+		},
+	}
+	resRich, ok, _ := capture.ClassifySnapshot(richSnap, 50*1024*1024, 5*1024*1024)
+	if !ok || resRich.PrimaryType != model.TypeRichText || resRich.PreviewMeta["bgColor"] != "#1e1e20" {
+		t.Fatalf("expected TypeRichText with HTML bgColor, got ok=%v %+v", ok, resRich)
+	}
+
+	rtfSample := `{\rtf1\ansi{\colortbl;\red245\green245\blue247;\red30\green30\blue32;}\cf1\cb2 Wails v3}`
+	rtfSnap := platform.RawSnapshot{
+		Formats: []platform.FormatData{
+			{UTI: "public.utf8-plain-text", Bytes: []byte("Wails v3")},
+			{UTI: "public.rtf", Bytes: []byte(rtfSample)},
+		},
+	}
+	resRTF, ok, _ := capture.ClassifySnapshot(rtfSnap, 50*1024*1024, 5*1024*1024)
+	if !ok || resRTF.PrimaryType != model.TypeRichText || resRTF.PreviewMeta["bgColor"] != "#1E1E20" || resRTF.PreviewMeta["textColor"] != "#F5F5F7" {
+		t.Fatalf("expected TypeRichText with RTF colortbl colors, got ok=%v %+v", ok, resRTF)
+	}
+}
+
+func TestCoordinator_FiltersSelfWriteSensitiveBlacklistAndPause(t *testing.T) {
+	cfgMgr, err := config.NewFileManager(filepath.Join(t.TempDir(), "config.json"))
+	if err != nil {
+		t.Fatalf("NewFileManager() error = %v", err)
+	}
+	mockPlat := platform.NewMockPlatform()
+	sink := &sliceSink{}
+
+	coord := capture.NewCoordinator(cfgMgr, mockPlat, mockPlat, sink, 10)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = coord.Run(ctx) }()
+
+	// 1) 自写回环应被跳过
+	mockPlat.SetFrontmostApp("com.apple.Terminal", "Terminal")
+	mockPlat.PushSnapshot(platform.RawSnapshot{
+		ChangeCount: 1,
+		IsSelfWrite: true,
+		Formats:     []platform.FormatData{{UTI: "public.utf8-plain-text", Bytes: []byte("self")}},
+	})
+	waitProcessed(t, coord, 1)
+
+	// 2) 敏感标记（密码管理器）应被跳过
+	mockPlat.PushSnapshot(platform.RawSnapshot{
+		ChangeCount: 2,
+		IsSensitive: true,
+		Formats:     []platform.FormatData{{UTI: "public.utf8-plain-text", Bytes: []byte("secret-pwd")}},
+	})
+	waitProcessed(t, coord, 2)
+
+	// 3) 黑名单应用（1Password）应被跳过（等待处理完再切换前台应用，杜绝测试竞态）
+	mockPlat.SetFrontmostApp("com.1password.1password", "1Password")
+	mockPlat.PushSnapshot(platform.RawSnapshot{
+		ChangeCount: 3,
+		Formats:     []platform.FormatData{{UTI: "public.utf8-plain-text", Bytes: []byte("otp-123456")}},
+	})
+	waitProcessed(t, coord, 3)
+
+	// 4) 暂停采集开关开启时应被跳过
+	_, _ = cfgMgr.Update(func(c *config.AppConfig) error {
+		c.PauseCapture = true
+		return nil
+	})
+	mockPlat.SetFrontmostApp("com.google.antigravity", "Antigravity")
+	mockPlat.PushSnapshot(platform.RawSnapshot{
+		ChangeCount: 4,
+		Formats:     []platform.FormatData{{UTI: "public.utf8-plain-text", Bytes: []byte("while-paused")}},
+	})
+	waitProcessed(t, coord, 4)
+
+	// 5) 恢复采集后正常前台应用正常放行
+	_, _ = cfgMgr.Update(func(c *config.AppConfig) error {
+		c.PauseCapture = false
+		return nil
+	})
+	mockPlat.PushSnapshot(platform.RawSnapshot{
+		ChangeCount: 5,
+		Formats:     []platform.FormatData{{UTI: "public.utf8-plain-text", Bytes: []byte("valid-clip")}},
+	})
+	waitProcessed(t, coord, 5)
+
+	got := sink.snapshot()
+	if len(got) != 1 || got[0].PlainText != "valid-clip" {
+		t.Fatalf("expected exactly 1 valid clip ingested, got count=%d items=%+v", len(got), got)
+	}
+	if got[0].SourceApp.BundleID != "com.google.antigravity" || got[0].SourceApp.Name != "Antigravity" {
+		t.Fatalf("expected source app metadata attached, got %+v", got[0].SourceApp)
+	}
+}
+
+func TestClassifyTextValue_ColorsLinksAndEdgeCases(t *testing.T) {
+	cases := []struct {
+		name     string
+		input    string
+		wantType model.PrimaryType
+		wantHex  string
+		wantRGBA string
+		wantHost string
+	}{
+		{
+			name:     "short hex",
+			input:    " #f0a ",
+			wantType: model.TypeColor,
+			wantHex:  "#FF00AA",
+			wantRGBA: "rgba(255, 0, 170, 1)",
+		},
+		{
+			name:     "8-digit hex with alpha",
+			input:    "#0A84FF80",
+			wantType: model.TypeColor,
+			wantHex:  "#0A84FF",
+			wantRGBA: "rgba(10, 132, 255, 0.5)",
+		},
+		{
+			name:     "rgb literal",
+			input:    "rgb(10, 132, 255)",
+			wantType: model.TypeColor,
+			wantHex:  "#0A84FF",
+			wantRGBA: "rgba(10, 132, 255, 1)",
+		},
+		{
+			name:     "rgba literal",
+			input:    "rgba(10, 132, 255, 0.75)",
+			wantType: model.TypeColor,
+			wantHex:  "#0A84FF",
+			wantRGBA: "rgba(10, 132, 255, 0.75)",
+		},
+		{
+			name:     "hsla literal",
+			input:    "hsla(0, 100%, 50%, 0.5)",
+			wantType: model.TypeColor,
+			wantHex:  "#FF0000",
+			wantRGBA: "rgba(255, 0, 0, 0.5)",
+		},
+		{
+			name:     "multiline hex not classified as color",
+			input:    "#0A84FF\n#FFFFFF",
+			wantType: model.TypeText,
+		},
+		{
+			name:     "out of range rgb rejected",
+			input:    "rgb(300, 10, 20)",
+			wantType: model.TypeText,
+		},
+		{
+			name:     "out of range alpha rejected",
+			input:    "rgba(10, 20, 30, 1.5)",
+			wantType: model.TypeText,
+		},
+		{
+			name:     "http link with port and query",
+			input:    "http://localhost:8080/api/health?v=1",
+			wantType: model.TypeLink,
+			wantHost: "localhost:8080",
+		},
+		{
+			name:     "url with space is plain text",
+			input:    "https://example.com hello",
+			wantType: model.TypeText,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotType, meta := capture.ClassifyTextValue(tc.input)
+			if gotType != tc.wantType {
+				t.Fatalf("ClassifyTextValue(%q) type = %q, want %q", tc.input, gotType, tc.wantType)
+			}
+			if tc.wantHex != "" && meta["hex"] != tc.wantHex {
+				t.Fatalf("ClassifyTextValue(%q) hex = %v, want %q", tc.input, meta["hex"], tc.wantHex)
+			}
+			if tc.wantRGBA != "" && meta["rgba"] != tc.wantRGBA {
+				t.Fatalf("ClassifyTextValue(%q) rgba = %v, want %q", tc.input, meta["rgba"], tc.wantRGBA)
+			}
+			if tc.wantHost != "" && meta["host"] != tc.wantHost {
+				t.Fatalf("ClassifyTextValue(%q) host = %v, want %q", tc.input, meta["host"], tc.wantHost)
+			}
+		})
+	}
+}
+
+func TestClassifySnapshot_PNGPreferredOverTIFFAndLinkKeepsExtraFormats(t *testing.T) {
+	// TIFF 在前、PNG 在后时，应优先选取 PNG
+	snapImg := platform.RawSnapshot{
+		Formats: []platform.FormatData{
+			{UTI: "public.tiff", Bytes: []byte("tiff-bytes")},
+			{UTI: "public.png", Bytes: []byte("png-bytes")},
+		},
+	}
+	resImg, ok, _ := capture.ClassifySnapshot(snapImg, 1024, 1024)
+	if !ok || resImg.PrimaryType != model.TypeImage || string(resImg.RawImageBytes) != "png-bytes" {
+		t.Fatalf("expected PNG preferred over TIFF, got ok=%v %+v", ok, resImg)
+	}
+
+	// 浏览器复制链接同时携带 HTML 时，主类型为 TypeLink 且保留 ExtraFormats
+	snapLink := platform.RawSnapshot{
+		Formats: []platform.FormatData{
+			{UTI: "public.utf8-plain-text", Bytes: []byte("https://wails.io")},
+			{UTI: "public.html", Bytes: []byte(`<a href="https://wails.io">Wails</a>`)},
+		},
+	}
+	resLink, ok, _ := capture.ClassifySnapshot(snapLink, 1024, 1024)
+	if !ok || resLink.PrimaryType != model.TypeLink || len(resLink.ExtraFormats) != 1 {
+		t.Fatalf("expected TypeLink with preserved HTML format, got ok=%v %+v", ok, resLink)
+	}
+}
+
+func TestCoordinator_AllowsSensitiveWhenIgnoreConcealedDisabled(t *testing.T) {
+	cfgMgr, err := config.NewFileManager(filepath.Join(t.TempDir(), "config.json"))
+	if err != nil {
+		t.Fatalf("NewFileManager() error = %v", err)
+	}
+	_, _ = cfgMgr.Update(func(c *config.AppConfig) error {
+		c.IgnoreConcealed = false
+		return nil
+	})
+
+	mockPlat := platform.NewMockPlatform()
+	sink := &sliceSink{}
+	coord := capture.NewCoordinator(cfgMgr, mockPlat, mockPlat, sink, 0)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- coord.Run(ctx) }()
+
+	mockPlat.PushSnapshot(platform.RawSnapshot{
+		ChangeCount: 1,
+		IsSensitive: true,
+		Formats:     []platform.FormatData{{UTI: "public.utf8-plain-text", Bytes: []byte("allowed-when-disabled")}},
+	})
+	waitProcessed(t, coord, 1)
+	cancel()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("coord.Run() returned unexpected error: %v", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("timed out waiting for coord.Run() to exit after cancel")
+	}
+
+	got := sink.snapshot()
+	if len(got) != 1 || got[0].PlainText != "allowed-when-disabled" {
+		t.Fatalf("expected sensitive item allowed when IgnoreConcealed=false, got %+v", got)
+	}
+}
