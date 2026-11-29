@@ -1,0 +1,50 @@
+//go:build darwin
+
+#ifndef CLIPGEAR_DARWIN_BRIDGE_H
+#define CLIPGEAR_DARWIN_BRIDGE_H
+
+#include <stdint.h>
+#include <stddef.h>
+
+typedef struct {
+    char *uti;
+    unsigned char *bytes;
+    size_t len;
+} CGFormatEntry;
+
+typedef struct {
+    long change_count;
+    int is_sensitive;
+    int is_self_write;
+    CGFormatEntry *formats;
+    size_t format_count;
+    char **file_paths;
+    size_t file_count;
+} CGPasteboardSnapshot;
+
+long cg_pasteboard_change_count(void);
+CGPasteboardSnapshot cg_read_pasteboard(const char *self_marker_uti);
+void cg_free_snapshot(CGPasteboardSnapshot snap);
+
+int cg_write_pasteboard(
+    const CGFormatEntry *formats,
+    size_t format_count,
+    const char **file_paths,
+    size_t file_count,
+    const char *self_marker_uti
+);
+
+void cg_frontmost_app(char **out_bundle_id, char **out_name);
+unsigned char *cg_extract_app_icon_png(const char *bundle_id, size_t *out_len);
+
+void cg_configure_floating_panel(uintptr_t ns_window_ptr);
+void cg_set_accessory_policy(void);
+void cg_capture_previous_app(const char *self_bundle_id);
+void cg_compute_popup_origin(int mode, int win_w, int win_h, int *out_x, int *out_y);
+int cg_is_accessibility_trusted(int prompt_user);
+void cg_open_accessibility_settings(void);
+int cg_set_launch_at_login(int enabled);
+int cg_is_control_pressed(void);
+void cg_restore_focus_and_paste(int simulate_cmd_v);
+
+#endif
