@@ -1,0 +1,18 @@
+# macOS
+.DS_Store
+
+# Brainstorming visual companion artifacts
+.superpowers/
+
+# Build outputs
+bin/
+dist/
+build/bin/
+
+# Frontend dependencies & build
+frontend/node_modules/
+frontend/dist/
+
+# Local test/dev data
+.clipgear-dev/
+*.cov
