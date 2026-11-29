@@ -1,7 +1,7 @@
 # ClipGear 子项目 1 设计规范：桌面端核心与 macOS 原生体验
 
 - **日期**：2026-11-29
-- **状态**：Draft（修订版 v2）
+- **状态**：Reviewed（已通过规范审查，待用户确认）
 - **所属子项目**：子项目 1 / 共 3 个规划子项目
 - **应用标识（Bundle ID）**：`com.sunshow.clipgear`
 
@@ -355,7 +355,7 @@ type Store interface {
     UpdateThumbReady(ctx context.Context, itemID string, previewMetaJSON string) error
     ListItems(ctx context.Context, q model.ListQuery, todayStartMs int64) (*model.ListResult, error)
     GetItemByID(ctx context.Context, id string) (*model.ClipItemDetail, []FormatRecord, error)
-    UpdateItemText(ctx context.Context, id string, newText string, newHash string, newType model.PrimaryType, newMeta string, nowMs int64) (survivingID string, err error)
+    UpdateItemText(ctx context.Context, id string, newText string, newHash string, newType model.PrimaryType, newMeta string, newFormat FormatRecord, nowMs int64) (survivingID string, err error)
     SetPinned(ctx context.Context, id string, pinned bool, nowMs int64) error
     TouchCopiedAt(ctx context.Context, id string, nowMs int64) error
     SoftDeleteItem(ctx context.Context, id string, nowMs int64) error
@@ -762,7 +762,7 @@ END;
 包含四个标签页（底部常驻「退出 ClipGear」按钮）：
 1. **通用与快捷键**：全局快捷键录制（冲突时红字内联提示）、唤起位置、开机自启、粘贴后移至顶部、主题切换、辅助功能权限状态与一键跳转授权。
 2. **存储与清理**：保留天数、最大条数上限、单文件/文本体积上限、磁盘占用明细（数据库 / 原图 / 缩略图）、「立即执行维护清理」与「清空未收藏历史」按钮。
-3. **隐私与过滤**：忽略敏感剪贴板内容开关、应用黑名单管理（支持从 `ListRecentSourceApps` 下拉点选添加或手动输入 Bundle ID）。
+3. **隐私与过滤**：忽略敏感剪贴板内容开关、应用黑名单管理（支持从 `ListRecentSourceApps` 下拉点选添加或手动输入 Bundle ID；查询自动排除 `dev.clipgear.benchmark` 与自身 `com.sunshow.clipgear`）。
 4. **关于与压测工具**：版本号、打开数据目录、一键生成 `50,000` / `100,000` 条压测数据（所有压测记录固定标记 `source_app_id = "dev.clipgear.benchmark"` 并返回 `BenchmarkReport` 实测 P95 耗时）及「一键清除压测数据」（精准删除 `source_app_id = "dev.clipgear.benchmark"` 的记录并执行孤儿 Blob GC，零误伤真实历史）。
 
 ### 4.4 自定义二进制资源服务（`AssetHandler`）
