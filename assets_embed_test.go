@@ -1,0 +1,172 @@
+package clipgear_test
+
+import (
+	"context"
+	"io/fs"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+
+	"clipgear"
+	"clipgear/internal/app"
+	"clipgear/internal/blob"
+	"clipgear/internal/capture"
+	"clipgear/internal/config"
+	"clipgear/internal/history"
+	"clipgear/internal/platform"
+	"clipgear/internal/store"
+	"clipgear/pkg/model"
+)
+
+var assetRefPattern = regexp.MustCompile(`(?:src|href)="/(assets/[^"]+)"`)
+
+func TestFrontendDistFS_ServesEmbeddedIndexAndAssets(t *testing.T) {
+	distFS, err := clipgear.FrontendDistFS()
+	if err != nil {
+		t.Fatalf("FrontendDistFS() error = %v", err)
+	}
+
+	rawHTML, err := fs.ReadFile(distFS, "index.html")
+	if err != nil {
+		t.Fatalf("ReadFile(index.html) error = %v", err)
+	}
+	html := string(rawHTML)
+	if !strings.Contains(html, `<div id="app"></div>`) {
+		t.Fatalf("expected #app mount point in embedded index.html, got: %s", html)
+	}
+
+	matches := assetRefPattern.FindAllStringSubmatch(html, -1)
+	if len(matches) == 0 {
+		t.Fatalf("expected bundled /assets/* references in embedded index.html, got: %s", html)
+	}
+	for _, m := range matches {
+		assetPath := m[1]
+		data, readErr := fs.ReadFile(distFS, assetPath)
+		if readErr != nil || len(data) == 0 {
+			t.Fatalf("embedded asset %q missing or empty (err=%v)", assetPath, readErr)
+		}
+	}
+
+	// 验证与 LocalAssetMiddleware 组合后支持 /?view=popup 与 /?view=settings 路由服务
+	tmp := t.TempDir()
+	blobMgr, err := blob.NewFSManager(
+		filepath.Join(tmp, "blobs"),
+		filepath.Join(tmp, "thumbs"),
+		filepath.Join(tmp, "icons"),
+	)
+	if err != nil {
+		t.Fatalf("NewFSManager() error = %v", err)
+	}
+	handler := app.NewLocalAssetMiddleware(blobMgr, http.FileServer(http.FS(distFS)))
+
+	for _, urlPath := range []string{"/?view=popup", "/?view=settings"} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, urlPath, nil))
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `<div id="app"></div>`) {
+			t.Fatalf("GET %s expected 200 with embedded SPA HTML, got code=%d", urlPath, rec.Code)
+		}
+	}
+}
+
+func TestBenchmark50k_EndToEndSLAAndCleanup(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping 50,000-item benchmark acceptance in -short mode")
+	}
+
+	tmp := t.TempDir()
+	cfgMgr, err := config.NewFileManager(filepath.Join(tmp, "config.json"))
+	if err != nil {
+		t.Fatalf("NewFileManager() error = %v", err)
+	}
+	blobMgr, err := blob.NewFSManager(
+		filepath.Join(tmp, "blobs"),
+		filepath.Join(tmp, "thumbs"),
+		filepath.Join(tmp, "icons"),
+	)
+	if err != nil {
+		t.Fatalf("NewFSManager() error = %v", err)
+	}
+	st, err := store.OpenSQLiteStore(filepath.Join(tmp, "clipgear.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLiteStore() error = %v", err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	mockPlat := platform.NewMockPlatform()
+	svc := history.NewService(cfgMgr, st, blobMgr, mockPlat, mockPlat, mockPlat, nil)
+	defer svc.Wait()
+
+	// 预置 2 条真实用户记录（1 条置顶、1 条普通）
+	for i, text := range []string{"real-user-pinned", "real-user-normal"} {
+		if err := svc.Ingest(ctx, capture.IngestPayload{
+			PrimaryType: model.TypeText,
+			PlainText:   text,
+			SourceApp:   platform.AppInfo{BundleID: "com.apple.Terminal", Name: "Terminal"},
+		}); err != nil {
+			t.Fatalf("seed user item %d error = %v", i, err)
+		}
+	}
+	initialList, err := svc.ListItems(ctx, model.ListQuery{Filter: model.FilterAll, Limit: 10})
+	if err != nil || len(initialList.Items) != 2 {
+		t.Fatalf("expected 2 initial user items, got %+v (err=%v)", initialList, err)
+	}
+	if err := svc.SetPinned(ctx, initialList.Items[0].ID, true); err != nil {
+		t.Fatalf("SetPinned() error = %v", err)
+	}
+
+	// 执行 50,000 条基准压测并断言设计文档 7.2 节 P95 性能指标
+	report, err := svc.RunBenchmark(ctx, 50000)
+	if err != nil {
+		t.Fatalf("RunBenchmark(50000) error = %v", err)
+	}
+	t.Logf(
+		"50k benchmark P95: trigram=%dms (<80ms), short=%dms (<150ms), firstPage=%dms (<25ms)",
+		report.TrigramSearchP95Ms,
+		report.ShortSearchP95Ms,
+		report.FirstPageP95Ms,
+	)
+	if report.GeneratedCount != 50000 {
+		t.Fatalf("expected GeneratedCount=50000, got %d", report.GeneratedCount)
+	}
+	if report.TrigramSearchP95Ms >= 80 {
+		t.Fatalf("trigram search P95 %dms exceeded 80ms target", report.TrigramSearchP95Ms)
+	}
+	if report.ShortSearchP95Ms >= 150 {
+		t.Fatalf("short search P95 %dms exceeded 150ms target", report.ShortSearchP95Ms)
+	}
+	if report.FirstPageP95Ms >= 25 {
+		t.Fatalf("first page P95 %dms exceeded 25ms target", report.FirstPageP95Ms)
+	}
+
+	stats, err := svc.GetStorageStats(ctx)
+	if err != nil {
+		t.Fatalf("GetStorageStats() error = %v", err)
+	}
+	if stats.BenchmarkItems != 50000 || stats.TotalItems != 50002 {
+		t.Fatalf("expected 50000 benchmark items and 50002 total items, got %+v", stats)
+	}
+
+	recentApps, err := svc.ListRecentSourceApps(ctx)
+	if err != nil {
+		t.Fatalf("ListRecentSourceApps() error = %v", err)
+	}
+	for _, a := range recentApps {
+		if a.BundleID == model.BenchmarkAppBundleID {
+			t.Fatalf("expected benchmark source app excluded from recent apps, got %+v", recentApps)
+		}
+	}
+
+	// 一键清除压测数据：仅删除 50,000 条压测记录，2 条真实用户记录完好无损
+	removed, err := svc.ClearBenchmarkData(ctx)
+	if err != nil || removed != 50000 {
+		t.Fatalf("ClearBenchmarkData() expected 50000, got %d (err=%v)", removed, err)
+	}
+	afterStats, err := svc.GetStorageStats(ctx)
+	if err != nil || afterStats.BenchmarkItems != 0 || afterStats.TotalItems != 2 {
+		t.Fatalf("expected 0 benchmark items and 2 user items after cleanup, got %+v (err=%v)", afterStats, err)
+	}
+}

@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"io"
-	"io/fs"
 	"log"
 	"log/slog"
 	"os"
@@ -11,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"clipgear"
 	"clipgear/internal/app"
 	"clipgear/internal/blob"
 	"clipgear/internal/capture"
@@ -19,17 +19,6 @@ import (
 	"clipgear/internal/platform/darwin"
 	"clipgear/internal/store"
 )
-
-func resolveFrontendFS() fs.FS {
-	exe, err := os.Executable()
-	if err == nil {
-		bundleDist := filepath.Join(filepath.Dir(exe), "..", "Resources", "dist")
-		if st, statErr := os.Stat(bundleDist); statErr == nil && st.IsDir() {
-			return os.DirFS(bundleDist)
-		}
-	}
-	return os.DirFS("frontend/dist")
-}
 
 func waitWithTimeout(fn func(), timeout time.Duration) bool {
 	done := make(chan struct{})
@@ -48,6 +37,10 @@ func waitWithTimeout(fn func(), timeout time.Duration) bool {
 }
 
 func main() {
+	frontendFS, err := clipgear.FrontendDistFS()
+	if err != nil {
+		log.Fatalf("load embedded frontend dist: %v", err)
+	}
 	paths, err := config.ResolveDataPaths()
 	if err != nil {
 		log.Fatalf("resolve data paths: %v", err)
@@ -108,7 +101,7 @@ func main() {
 	defer cleanup()
 
 	desktop := app.NewDesktopApp(
-		resolveFrontendFS(),
+		frontendFS,
 		nil,
 		paths.Root,
 		cfgMgr,

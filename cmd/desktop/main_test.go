@@ -1,9 +1,23 @@
 package main
 
 import (
+	"io/fs"
 	"testing"
 	"time"
+
+	"clipgear"
 )
+
+func TestEmbeddedFrontendDistAvailable(t *testing.T) {
+	frontendFS, err := clipgear.FrontendDistFS()
+	if err != nil {
+		t.Fatalf("FrontendDistFS() error = %v", err)
+	}
+	raw, err := fs.ReadFile(frontendFS, "index.html")
+	if err != nil || len(raw) == 0 {
+		t.Fatalf("expected non-empty embedded index.html, err=%v", err)
+	}
+}
 
 func TestWaitWithTimeout(t *testing.T) {
 	if !waitWithTimeout(func() {}, 200*time.Millisecond) {
