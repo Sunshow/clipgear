@@ -113,3 +113,53 @@ type BenchmarkReport struct {
 	ShortSearchP95Ms   int64 `json:"shortSearchP95Ms"`
 	FirstPageP95Ms     int64 `json:"firstPageP95Ms"`
 }
+
+type SyncState string
+
+const (
+	SyncStateDisabled      SyncState = "disabled"
+	SyncStateVaultLocked   SyncState = "vault_locked"
+	SyncStateIdle          SyncState = "idle"
+	SyncStateSyncing       SyncState = "syncing"
+	SyncStateOffline       SyncState = "offline"
+	SyncStateQuotaExceeded SyncState = "quota_exceeded"
+	SyncStateAuthExpired   SyncState = "auth_expired"
+)
+
+type SyncStatus struct {
+	State              SyncState `json:"state"`
+	Enabled            bool      `json:"enabled"`
+	ServerURL          string    `json:"serverUrl"`
+	UserID             string    `json:"userId"`
+	Username           string    `json:"username"`
+	VaultInitialized   bool      `json:"vaultInitialized"`
+	VaultEpoch         int       `json:"vaultEpoch"`
+	UsedBytes          int64     `json:"usedBytes"`
+	QuotaBytes         int64     `json:"quotaBytes"`
+	LastSyncAt         int64     `json:"lastSyncAt"`
+	PendingOutboxCount int64     `json:"pendingOutboxCount"`
+	LastError          string    `json:"lastError,omitempty"`
+}
+
+type SyncAuthInput struct {
+	ServerURL          string `json:"serverUrl"`
+	Username           string `json:"username"`
+	Password           string `json:"password"`
+	InviteCode         string `json:"inviteCode,omitempty"`
+	DeviceName         string `json:"deviceName,omitempty"`
+	ClearLocalOnSwitch bool   `json:"clearLocalOnSwitch,omitempty"`
+}
+
+type SyncAccountSwitchCheck struct {
+	NeedsConfirm   bool   `json:"needsConfirm"`
+	BoundServerURL string `json:"boundServerUrl,omitempty"`
+	BoundUsername  string `json:"boundUsername,omitempty"`
+}
+
+type DeviceInfo struct {
+	DeviceID   string `json:"deviceId"`
+	DeviceName string `json:"deviceName"`
+	Platform   string `json:"platform"`
+	LastSeenAt int64  `json:"lastSeenAt"`
+	IsCurrent  bool   `json:"isCurrent"`
+}
