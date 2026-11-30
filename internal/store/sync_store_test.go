@@ -1403,6 +1403,19 @@ func TestApplyRemoteBatch_SymmetricHashCollision_NoMutualAnnihilation(t *testing
 	if !foundIDBTombstone {
 		t.Fatalf("expected storeA.ListOutboxCandidates to include idB tombstone, got %+v", outA)
 	}
+
+	// 验证步骤 A 对称合并远端更新的 LastCopiedAt (2100 > 2000) 时，不会将 storeA 的 device_id 误设为 dev-a 污染 MaxLocalDeviceCopiedAt
+	maxA, err := storeA.MaxLocalDeviceCopiedAt(ctx, "dev-a")
+	if err != nil || maxA != 0 {
+		t.Fatalf("expected storeA.MaxLocalDeviceCopiedAt('dev-a') == 0 (not polluted to 2100), got %d (err=%v)", maxA, err)
+	}
+	if resA.LatestRelay == nil || resA.LatestRelay.RemoteCopiedAt != 2100 || resA.LatestRelay.RemoteCopiedAt <= maxA {
+		t.Fatalf("expected valid relay candidate on storeA with RemoteCopiedAt(2100) > maxA(%d), got %+v", maxA, resA.LatestRelay)
+	}
+	maxB, err := storeB.MaxLocalDeviceCopiedAt(ctx, "dev-b")
+	if err != nil || maxB != 2100 {
+		t.Fatalf("expected storeB.MaxLocalDeviceCopiedAt('dev-b') == 2100, got %d (err=%v)", maxB, err)
+	}
 }
 
 func TestApplyRemoteBatch_DeferredCollectionLinks_OutOfOrderPages(t *testing.T) {
@@ -1976,5 +1989,432 @@ func TestLogoutRetainsLastBoundAccount_EpochMigration_AndAccountSwitchReset(t *t
 		if err := rawDB.QueryRow("SELECT COUNT(*) FROM " + tbl).Scan(&c); err != nil || c != 0 {
 			t.Fatalf("expected table %s empty after ResetLocalDataForAccountSwitch, got count=%d err=%v", tbl, c, err)
 		}
+	}
+}
+
+func TestApplyRemoteBatch_OutboxConflictTieBreak_RetentionRevival_AndDeviceCopiedAt(t *testing.T) {
+	ctx := context.Background()
+	st, rawDB := newSyncTestStore(t)
+
+	if err := st.BindSyncAccount(ctx, "https://s1.example.com", "u1", "alice", "dev-a", 1, 1000); err != nil {
+		t.Fatalf("BindSyncAccount() error = %v", err)
+	}
+
+	// 1. 验证源自 "dev-z" 的记录在本机 "dev-a" 修改入队 (t=5000) 后，合入 "dev-m" ("dev-a" < "dev-m" < "dev-z") 同毫秒冲突存活项与墓碑：
+	// 必须使用 localDeviceID ("dev-a") 而非旧 device_id ("dev-z") 决胜，成功覆盖并清除 sync_outbox 防死循环
+	const (
+		idConflictAlive = "01900000-0000-7000-8000-000000000201"
+		idConflictTomb  = "01900000-0000-7000-8000-000000000202"
+		colConflict     = "col-conflict-z"
+	)
+	if _, err := st.ApplyRemoteBatch(ctx, store.RemoteBatchInput{
+		LocalDeviceID: "dev-a",
+		VaultEpoch:    1,
+		NowMs:         2000,
+		Entities: []store.RemoteDecodedEntity{
+			{
+				ServerSeq:       1,
+				EntityType:      syncproto.EntityTypeClipItem,
+				EntityID:        idConflictAlive,
+				ClientUpdatedAt: 2000,
+				OriginDeviceID:  "dev-z",
+				Clip: &syncproto.ClipItemPayload{
+					ID:           idConflictAlive,
+					ContentHash:  model.HashText("origin-z-alive"),
+					PrimaryType:  model.TypeText,
+					PlainText:    "origin-z-alive",
+					CharCount:    14,
+					ByteSize:     14,
+					PreviewMeta:  "{}",
+					LastCopiedAt: 2000,
+					CreatedAt:    2000,
+					CopyCount:    1,
+					Formats:      []syncproto.FormatPayload{{UTIType: "public.utf8-plain-text", ByteSize: 14, InlineData: []byte("origin-z-alive")}},
+				},
+			},
+			{
+				ServerSeq:       2,
+				EntityType:      syncproto.EntityTypeClipItem,
+				EntityID:        idConflictTomb,
+				ClientUpdatedAt: 2000,
+				OriginDeviceID:  "dev-z",
+				Clip: &syncproto.ClipItemPayload{
+					ID:           idConflictTomb,
+					ContentHash:  model.HashText("origin-z-tomb"),
+					PrimaryType:  model.TypeText,
+					PlainText:    "origin-z-tomb",
+					CharCount:    13,
+					ByteSize:     13,
+					PreviewMeta:  "{}",
+					LastCopiedAt: 2000,
+					CreatedAt:    2000,
+					CopyCount:    1,
+					Formats:      []syncproto.FormatPayload{{UTIType: "public.utf8-plain-text", ByteSize: 13, InlineData: []byte("origin-z-tomb")}},
+				},
+			},
+			{
+				ServerSeq:       3,
+				EntityType:      syncproto.EntityTypeCollection,
+				EntityID:        colConflict,
+				ClientUpdatedAt: 2000,
+				OriginDeviceID:  "dev-z",
+				Col: &syncproto.CollectionPayload{
+					ID:        colConflict,
+					Name:      "Z初始名",
+					Icon:      "folder",
+					SortOrder: 1,
+					CreatedAt: 2000,
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("seed from dev-z ApplyRemoteBatch() error = %v", err)
+	}
+
+	// 本机 "dev-a" 在 t=5000 调用 SetPinned / RenameCollection 修改（此时底层原设备仍为 "dev-z"，sync_outbox 待推）
+	if err := st.SetPinned(ctx, idConflictAlive, true, 5000); err != nil {
+		t.Fatalf("SetPinned(idConflictAlive) error = %v", err)
+	}
+	if err := st.SetPinned(ctx, idConflictTomb, true, 5000); err != nil {
+		t.Fatalf("SetPinned(idConflictTomb) error = %v", err)
+	}
+	if err := st.RenameCollection(ctx, colConflict, "A本地改名", 5000); err != nil {
+		t.Fatalf("RenameCollection(colConflict) error = %v", err)
+	}
+	if cnt, _ := st.CountOutbox(ctx); cnt != 3 {
+		t.Fatalf("expected 3 outbox entries before conflict resolution, got %d", cnt)
+	}
+
+	delAt5000 := int64(5000)
+	if _, err := st.ApplyRemoteBatch(ctx, store.RemoteBatchInput{
+		LocalDeviceID: "dev-a",
+		VaultEpoch:    1,
+		NowMs:         5100,
+		Entities: []store.RemoteDecodedEntity{
+			{
+				ServerSeq:       10,
+				EntityType:      syncproto.EntityTypeClipItem,
+				EntityID:        idConflictAlive,
+				ClientUpdatedAt: 5000,
+				OriginDeviceID:  "dev-m",
+				Clip: &syncproto.ClipItemPayload{
+					ID:           idConflictAlive,
+					ContentHash:  model.HashText("edited-by-dev-m"),
+					PrimaryType:  model.TypeText,
+					PlainText:    "edited-by-dev-m",
+					CharCount:    15,
+					ByteSize:     15,
+					PreviewMeta:  "{}",
+					IsPinned:     false,
+					LastCopiedAt: 2000,
+					CreatedAt:    2000,
+					CopyCount:    1,
+					Formats:      []syncproto.FormatPayload{{UTIType: "public.utf8-plain-text", ByteSize: 15, InlineData: []byte("edited-by-dev-m")}},
+				},
+			},
+			{
+				ServerSeq:       11,
+				EntityType:      syncproto.EntityTypeClipItem,
+				EntityID:        idConflictTomb,
+				ClientUpdatedAt: 5000,
+				DeletedAt:       &delAt5000,
+				OriginDeviceID:  "dev-m",
+			},
+			{
+				ServerSeq:       12,
+				EntityType:      syncproto.EntityTypeCollection,
+				EntityID:        colConflict,
+				ClientUpdatedAt: 5000,
+				OriginDeviceID:  "dev-m",
+				Col: &syncproto.CollectionPayload{
+					ID:        colConflict,
+					Name:      "M胜出改名",
+					Icon:      "folder",
+					SortOrder: 1,
+					CreatedAt: 2000,
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("ApplyRemoteBatch(dev-m conflicts at t=5000) error = %v", err)
+	}
+
+	if cnt, _ := st.CountOutbox(ctx); cnt != 0 {
+		t.Fatalf("expected sync_outbox cleared after dev-m beat dev-a at t=5000, got count=%d (%+v)", cnt, dumpOutbox(t, rawDB))
+	}
+	gotAlive, _, err := st.GetItemByID(ctx, idConflictAlive)
+	if err != nil || gotAlive.PlainText != "edited-by-dev-m" || gotAlive.IsPinned {
+		t.Fatalf("expected idConflictAlive overwritten by dev-m, got detail=%+v err=%v", gotAlive, err)
+	}
+	if _, _, err := st.GetItemByID(ctx, idConflictTomb); err == nil {
+		t.Fatalf("expected idConflictTomb soft-deleted by dev-m tombstone")
+	}
+	colsAfterConflict, err := st.ListCollections(ctx)
+	if err != nil || len(colsAfterConflict) != 1 || colsAfterConflict[0].Name != "M胜出改名" {
+		t.Fatalf("expected colConflict overwritten by dev-m, got %+v err=%v", colsAfterConflict, err)
+	}
+
+	// 验证退登期间本地软删收藏夹（updated_at=5500，无 Outbox）后重绑拉取远端存活状态 (ClientUpdatedAt=5000 < 5500) 可恢复收敛
+	if err := st.ClearSyncBinding(ctx); err != nil {
+		t.Fatalf("ClearSyncBinding(before local col delete) error = %v", err)
+	}
+	if err := st.DeleteCollection(ctx, colConflict, 5500); err != nil {
+		t.Fatalf("DeleteCollection(while logged out) error = %v", err)
+	}
+	if err := st.BindSyncAccount(ctx, "https://s1.example.com", "u1", "alice", "dev-a", 1, 5600); err != nil {
+		t.Fatalf("BindSyncAccount(after local col delete) error = %v", err)
+	}
+	for _, r := range dumpOutbox(t, rawDB) {
+		_ = st.AckOutboxItem(ctx, r.seq, r.entityType, r.entityID)
+	}
+	if _, err := st.ApplyRemoteBatch(ctx, store.RemoteBatchInput{
+		LocalDeviceID: "dev-a",
+		VaultEpoch:    1,
+		NowMs:         5700,
+		Entities: []store.RemoteDecodedEntity{
+			{
+				ServerSeq:       13,
+				EntityType:      syncproto.EntityTypeCollection,
+				EntityID:        colConflict,
+				ClientUpdatedAt: 5000,
+				OriginDeviceID:  "dev-m",
+				Col: &syncproto.CollectionPayload{
+					ID:        colConflict,
+					Name:      "M胜出改名",
+					Icon:      "folder",
+					SortOrder: 1,
+					CreatedAt: 2000,
+				},
+			},
+			{
+				ServerSeq:       14,
+				EntityType:      syncproto.EntityTypeCollectionItem,
+				EntityID:        syncproto.MakeCollectionItemEntityID(colConflict, idConflictAlive),
+				ClientUpdatedAt: 5000,
+				OriginDeviceID:  "dev-m",
+				Link: &syncproto.CollectionItemPayload{
+					CollectionID: colConflict,
+					ItemID:       idConflictAlive,
+					AddedAt:      5000,
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("ApplyRemoteBatch(restore logged-out deleted collection) error = %v", err)
+	}
+	colsRestored, err := st.ListCollections(ctx)
+	if err != nil || len(colsRestored) != 1 || colsRestored[0].ID != colConflict || colsRestored[0].ItemCount != 1 {
+		t.Fatalf("expected colConflict restored with ItemCount=1, got %+v err=%v", colsRestored, err)
+	}
+
+	// 2. 验证本地 RunRetentionAndPurge 自动淘汰软删后（updated_at=9000 且无 Outbox）：
+	// (a) 步骤 B 可直接被 ClientUpdatedAt < 9000 的远端记录恢复；
+	// (b) 步骤 A + 步骤 B（winnerID == remoteClip.ID 且 remoteEnhanced == false）绝不发生双杀！
+	const (
+		idEvictedStepB  = "01900000-0000-7000-8000-000000000301"
+		idEvictedWinner = "01900000-0000-7000-8000-000000000302"
+		idLocalLoser    = "01900000-0000-7000-8000-000000000303"
+		idKeepNewest    = "01900000-0000-7000-8000-000000000399"
+	)
+	for _, tc := range []struct {
+		id   string
+		text string
+		ts   int64
+	}{
+		{idEvictedStepB, "evicted-step-b", 3000},
+		{idEvictedWinner, "evicted-step-ab-same", 3100},
+		{idKeepNewest, "keep-newest-anchor", 6000},
+	} {
+		if _, _, err := st.UpsertClipItem(ctx, store.UpsertRecord{
+			ID:          tc.id,
+			ContentHash: model.HashText(tc.text),
+			PrimaryType: model.TypeText,
+			PlainText:   tc.text,
+			CharCount:   len(tc.text),
+			ByteSize:    int64(len(tc.text)),
+			PreviewMeta: "{}",
+			DeviceID:    "dev-a",
+			NowMs:       tc.ts,
+			Formats:     []store.FormatRecord{{UTIType: "public.utf8-plain-text", ByteSize: int64(len(tc.text)), InlineData: []byte(tc.text)}},
+		}); err != nil {
+			t.Fatalf("UpsertClipItem(%s) error = %v", tc.id, err)
+		}
+	}
+	for _, r := range dumpOutbox(t, rawDB) {
+		_ = st.AckOutboxItem(ctx, r.seq, r.entityType, r.entityID)
+	}
+
+	// 在 nowMs = 9000 执行本地保留条数淘汰 (maxItems=1)，使 idEvictedStepB 与 idEvictedWinner 变为 deleted_at=9000, updated_at=9000（无 Outbox）
+	if _, err := st.RunRetentionAndPurge(ctx, 0, 1, 7*24*3600*1000, 9000); err != nil {
+		t.Fatalf("RunRetentionAndPurge() error = %v", err)
+	}
+	if _, _, err := st.GetItemByID(ctx, idEvictedStepB); err == nil {
+		t.Fatalf("expected idEvictedStepB evicted locally")
+	}
+	if _, _, err := st.GetItemByID(ctx, idEvictedWinner); err == nil {
+		t.Fatalf("expected idEvictedWinner evicted locally")
+	}
+
+	// 本地重新复制 "evicted-step-ab-same" 生成新的存活行 idLocalLoser (> idEvictedWinner，未置顶)
+	if _, _, err := st.UpsertClipItem(ctx, store.UpsertRecord{
+		ID:          idLocalLoser,
+		ContentHash: model.HashText("evicted-step-ab-same"),
+		PrimaryType: model.TypeText,
+		PlainText:   "evicted-step-ab-same",
+		CharCount:   20,
+		ByteSize:    20,
+		PreviewMeta: "{}",
+		DeviceID:    "dev-a",
+		NowMs:       9100,
+		Formats:     []store.FormatRecord{{UTIType: "public.utf8-plain-text", ByteSize: 20, InlineData: []byte("evicted-step-ab-same")}},
+	}); err != nil {
+		t.Fatalf("UpsertClipItem(idLocalLoser) error = %v", err)
+	}
+	for _, r := range dumpOutbox(t, rawDB) {
+		_ = st.AckOutboxItem(ctx, r.seq, r.entityType, r.entityID)
+	}
+
+	// 远端发来 ClientUpdatedAt < 9000 的 idEvictedStepB (4000) 与 idEvictedWinner (9200 copied, ClientUpdatedAt=4100 < 9000, 未置顶)
+	if _, err := st.ApplyRemoteBatch(ctx, store.RemoteBatchInput{
+		LocalDeviceID: "dev-a",
+		VaultEpoch:    1,
+		NowMs:         9500,
+		Entities: []store.RemoteDecodedEntity{
+			{
+				ServerSeq:       20,
+				EntityType:      syncproto.EntityTypeClipItem,
+				EntityID:        idEvictedStepB,
+				ClientUpdatedAt: 4000,
+				OriginDeviceID:  "dev-b",
+				Clip: &syncproto.ClipItemPayload{
+					ID:           idEvictedStepB,
+					ContentHash:  model.HashText("evicted-step-b"),
+					PrimaryType:  model.TypeText,
+					PlainText:    "evicted-step-b",
+					CharCount:    14,
+					ByteSize:     14,
+					PreviewMeta:  "{}",
+					IsPinned:     true,
+					LastCopiedAt: 3000,
+					CreatedAt:    3000,
+					CopyCount:    1,
+					Formats:      []syncproto.FormatPayload{{UTIType: "public.utf8-plain-text", ByteSize: 14, InlineData: []byte("evicted-step-b")}},
+				},
+			},
+			{
+				ServerSeq:       21,
+				EntityType:      syncproto.EntityTypeClipItem,
+				EntityID:        idEvictedWinner,
+				ClientUpdatedAt: 4100,
+				OriginDeviceID:  "dev-b",
+				Clip: &syncproto.ClipItemPayload{
+					ID:           idEvictedWinner,
+					ContentHash:  model.HashText("evicted-step-ab-same"),
+					PrimaryType:  model.TypeText,
+					PlainText:    "evicted-step-ab-same",
+					CharCount:    20,
+					ByteSize:     20,
+					PreviewMeta:  "{}",
+					IsPinned:     false,
+					LastCopiedAt: 9200,
+					CreatedAt:    3100,
+					CopyCount:    2,
+					Formats:      []syncproto.FormatPayload{{UTIType: "public.utf8-plain-text", ByteSize: 20, InlineData: []byte("evicted-step-ab-same")}},
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("ApplyRemoteBatch(revive retention-evicted items) error = %v", err)
+	}
+
+	if d, _, err := st.GetItemByID(ctx, idEvictedStepB); err != nil || !d.IsPinned {
+		t.Fatalf("expected idEvictedStepB revived via Step B when no outbox exists, got d=%+v err=%v", d, err)
+	}
+	if d, _, err := st.GetItemByID(ctx, idEvictedWinner); err != nil {
+		t.Fatalf("expected idEvictedWinner revived via Step A+B without double-kill, got d=%+v err=%v", d, err)
+	}
+	if _, _, err := st.GetItemByID(ctx, idLocalLoser); err == nil {
+		t.Fatalf("expected idLocalLoser soft-deleted as loser in Step A")
+	}
+
+	// 3. 验证 winnerID == remoteClip.ID 且因本地旧记录置顶触发 remoteEnhanced == true、但远端拥有更新 LastCopiedAt (12000) 时：
+	// 本机 MaxLocalDeviceCopiedAt("dev-a") 不被远端 12000 污染
+	const (
+		idRemoteWinEnhanced = "01900000-0000-7000-8000-000000000401"
+		idLocalLosePinned   = "01900000-0000-7000-8000-000000000402"
+	)
+	if _, _, err := st.UpsertClipItem(ctx, store.UpsertRecord{
+		ID:          idLocalLosePinned,
+		ContentHash: model.HashText("remote-enhanced-relay-check"),
+		PrimaryType: model.TypeText,
+		PlainText:   "remote-enhanced-relay-check",
+		CharCount:   27,
+		ByteSize:    27,
+		PreviewMeta: "{}",
+		DeviceID:    "dev-a",
+		NowMs:       7000,
+		Formats:     []store.FormatRecord{{UTIType: "public.utf8-plain-text", ByteSize: 27, InlineData: []byte("remote-enhanced-relay-check")}},
+	}); err != nil {
+		t.Fatalf("UpsertClipItem(idLocalLosePinned) error = %v", err)
+	}
+	if err := st.SetPinned(ctx, idLocalLosePinned, true, 7100); err != nil {
+		t.Fatalf("SetPinned(idLocalLosePinned) error = %v", err)
+	}
+
+	resEnhanced, err := st.ApplyRemoteBatch(ctx, store.RemoteBatchInput{
+		LocalDeviceID: "dev-a",
+		VaultEpoch:    1,
+		NowMs:         12100,
+		Entities: []store.RemoteDecodedEntity{
+			{
+				ServerSeq:       30,
+				EntityType:      syncproto.EntityTypeClipItem,
+				EntityID:        idRemoteWinEnhanced,
+				ClientUpdatedAt: 12000,
+				OriginDeviceID:  "dev-b",
+				Clip: &syncproto.ClipItemPayload{
+					ID:           idRemoteWinEnhanced,
+					ContentHash:  model.HashText("remote-enhanced-relay-check"),
+					PrimaryType:  model.TypeText,
+					PlainText:    "remote-enhanced-relay-check",
+					CharCount:    27,
+					ByteSize:     27,
+					PreviewMeta:  "{}",
+					IsPinned:     false,
+					LastCopiedAt: 12000,
+					CreatedAt:    12000,
+					CopyCount:    1,
+					Formats:      []syncproto.FormatPayload{{UTIType: "public.utf8-plain-text", ByteSize: 27, InlineData: []byte("remote-enhanced-relay-check")}},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ApplyRemoteBatch(idRemoteWinEnhanced) error = %v", err)
+	}
+	maxDevA, err := st.MaxLocalDeviceCopiedAt(ctx, "dev-a")
+	if err != nil || maxDevA >= 12000 {
+		t.Fatalf("expected MaxLocalDeviceCopiedAt('dev-a') < 12000 (got %d, err=%v), should stay at local 6000", maxDevA, err)
+	}
+	if resEnhanced.LatestRelay == nil || resEnhanced.LatestRelay.RemoteCopiedAt != 12000 {
+		t.Fatalf("expected LatestRelay RemoteCopiedAt=12000, got %+v", resEnhanced.LatestRelay)
+	}
+
+	// 4. 验证 ClearSyncBinding 始终以当前非空 Bound* 刷新 LastBound*
+	if _, err := rawDB.Exec(`SELECT 1`); err != nil {
+		t.Fatalf("rawDB check error = %v", err)
+	}
+	if err := st.BindSyncAccount(ctx, "https://s2.example.com", "u1", "alice-v2", "dev-a", 1, 13000); err != nil {
+		t.Fatalf("BindSyncAccount(alice-v2) error = %v", err)
+	}
+	if err := st.ClearSyncBinding(ctx); err != nil {
+		t.Fatalf("ClearSyncBinding() error = %v", err)
+	}
+	bFinal, err := st.GetSyncBinding(ctx)
+	if err != nil {
+		t.Fatalf("GetSyncBinding() error = %v", err)
+	}
+	if bFinal.LastBoundServerURL != "https://s2.example.com" || bFinal.LastBoundUsername != "alice-v2" {
+		t.Fatalf("expected ClearSyncBinding to refresh LastBound* to latest Bound*, got %+v", bFinal)
 	}
 }
