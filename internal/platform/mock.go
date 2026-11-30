@@ -2,7 +2,9 @@ package platform
 
 import (
 	"context"
+	"errors"
 	"slices"
+	"strings"
 	"sync"
 )
 
@@ -18,6 +20,7 @@ type MockPlatform struct {
 	current       RawSnapshot
 	frontmost     AppInfo
 	accessibility bool
+	secrets       map[string][]byte
 	LastWrite     WrittenClipboard
 	PasteCalls    int
 	SimulatedCmdV bool
@@ -27,6 +30,7 @@ var (
 	_ ClipboardProvider = (*MockPlatform)(nil)
 	_ AppDetector       = (*MockPlatform)(nil)
 	_ WindowIntegration = (*MockPlatform)(nil)
+	_ CredentialStore   = (*MockPlatform)(nil)
 )
 
 func NewMockPlatform() *MockPlatform {
@@ -34,6 +38,7 @@ func NewMockPlatform() *MockPlatform {
 		watchCh:       make(chan RawSnapshot, 32),
 		frontmost:     AppInfo{BundleID: "com.apple.Terminal", Name: "Terminal"},
 		accessibility: true,
+		secrets:       make(map[string][]byte),
 	}
 }
 
@@ -144,5 +149,45 @@ func (m *MockPlatform) RestoreFocusAndPaste(simulateCmdV bool) error {
 	defer m.mu.Unlock()
 	m.PasteCalls++
 	m.SimulatedCmdV = simulateCmdV
+	return nil
+}
+
+func (m *MockPlatform) SetSecret(account string, secret []byte) error {
+	if strings.TrimSpace(account) == "" {
+		return errors.New("empty credential account")
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.secrets == nil {
+		m.secrets = make(map[string][]byte)
+	}
+	cp := make([]byte, len(secret))
+	copy(cp, secret)
+	m.secrets[account] = cp
+	return nil
+}
+
+func (m *MockPlatform) GetSecret(account string) ([]byte, error) {
+	if strings.TrimSpace(account) == "" {
+		return nil, errors.New("empty credential account")
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	val, ok := m.secrets[account]
+	if !ok {
+		return nil, ErrSecretNotFound
+	}
+	cp := make([]byte, len(val))
+	copy(cp, val)
+	return cp, nil
+}
+
+func (m *MockPlatform) DeleteSecret(account string) error {
+	if strings.TrimSpace(account) == "" {
+		return errors.New("empty credential account")
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.secrets, account)
 	return nil
 }
