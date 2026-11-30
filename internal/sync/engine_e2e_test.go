@@ -1,0 +1,1520 @@
+package sync_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"image"
+	"image/color"
+	"image/png"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	stdsync "sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"clipgear/internal/blob"
+	"clipgear/internal/capture"
+	"clipgear/internal/config"
+	"clipgear/internal/history"
+	"clipgear/internal/platform"
+	"clipgear/internal/server/api"
+	"clipgear/internal/server/auth"
+	srvconfig "clipgear/internal/server/config"
+	"clipgear/internal/server/hub"
+	"clipgear/internal/server/repo"
+	"clipgear/internal/server/s3store"
+	"clipgear/internal/store"
+	gosync "clipgear/internal/sync"
+	"clipgear/pkg/crypto"
+	"clipgear/pkg/model"
+	"clipgear/pkg/syncproto"
+)
+
+type netGate struct {
+	offline atomic.Bool
+	mu      stdsync.Mutex
+	conns   map[net.Conn]struct{}
+}
+
+func newNetGate() *netGate {
+	return &netGate{
+		conns: make(map[net.Conn]struct{}),
+	}
+}
+
+type trackedConn struct {
+	net.Conn
+	gate *netGate
+	once stdsync.Once
+}
+
+func (c *trackedConn) Close() error {
+	c.once.Do(func() {
+		c.gate.mu.Lock()
+		delete(c.gate.conns, c.Conn)
+		c.gate.mu.Unlock()
+	})
+	return c.Conn.Close()
+}
+
+func (g *netGate) SetOffline(down bool) {
+	g.offline.Store(down)
+	if down {
+		g.mu.Lock()
+		active := make([]net.Conn, 0, len(g.conns))
+		for c := range g.conns {
+			active = append(active, c)
+		}
+		g.conns = make(map[net.Conn]struct{})
+		g.mu.Unlock()
+
+		for _, c := range active {
+			_ = c.Close()
+		}
+	}
+}
+
+func (g *netGate) newHTTPClient() *http.Client {
+	dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
+	tr := &http.Transport{
+		ForceAttemptHTTP2:   true,
+		MaxIdleConns:        32,
+		MaxIdleConnsPerHost: 16,
+		IdleConnTimeout:     60 * time.Second,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if g.offline.Load() {
+				return nil, errors.New("simulated network unreachable")
+			}
+			conn, err := dialer.DialContext(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			if g.offline.Load() {
+				_ = conn.Close()
+				return nil, errors.New("simulated network unreachable")
+			}
+			g.mu.Lock()
+			g.conns[conn] = struct{}{}
+			g.mu.Unlock()
+			return &trackedConn{Conn: conn, gate: g}, nil
+		},
+	}
+	return &http.Client{Transport: tr}
+}
+
+type statusRecorderWriter struct {
+	http.ResponseWriter
+	status int
+	buf    bytes.Buffer
+}
+
+func (w *statusRecorderWriter) WriteHeader(code int) {
+	w.status = code
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusRecorderWriter) Write(p []byte) (int, error) {
+	_, _ = w.buf.Write(p)
+	return w.ResponseWriter.Write(p)
+}
+
+type apiTrafficStats struct {
+	mu                     stdsync.Mutex
+	pushReqsByDevice       map[string]int
+	pullReqsByDevice       map[string]int
+	entityPushesByDevice   map[string]map[string]int
+	selfEchoPulledByDevice map[string]int
+	missingBlobErrors      int
+	quotaExceededErrors    int
+	refreshReqs            int
+}
+
+func newAPITrafficStats() *apiTrafficStats {
+	return &apiTrafficStats{
+		pushReqsByDevice:       make(map[string]int),
+		pullReqsByDevice:       make(map[string]int),
+		entityPushesByDevice:   make(map[string]map[string]int),
+		selfEchoPulledByDevice: make(map[string]int),
+	}
+}
+
+func (s *apiTrafficStats) PushRequests(deviceID string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pushReqsByDevice[deviceID]
+}
+
+func (s *apiTrafficStats) PullRequests(deviceID string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pullReqsByDevice[deviceID]
+}
+
+func (s *apiTrafficStats) EntityPushCount(deviceID, entityID string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.entityPushesByDevice[deviceID][entityID]
+}
+
+func (s *apiTrafficStats) SelfEchoEntities(deviceID string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.selfEchoPulledByDevice[deviceID]
+}
+
+func (s *apiTrafficStats) MissingBlob400Count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.missingBlobErrors
+}
+
+func (s *apiTrafficStats) Quota413Count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.quotaExceededErrors
+}
+
+func (s *apiTrafficStats) RefreshRequests() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.refreshReqs
+}
+
+type syncTestServer struct {
+	repo    *repo.MemoryRepo
+	s3      *s3store.MemoryObjectStore
+	authMgr *auth.Manager
+	wsHub   *hub.Hub
+	apiSrv  *api.Server
+	httpSrv *httptest.Server
+	stats   *apiTrafficStats
+}
+
+func newSyncTestServer(t *testing.T) *syncTestServer {
+	t.Helper()
+
+	memRepo := repo.NewMemoryRepo()
+	memS3 := s3store.NewMemoryObjectStore()
+	hasher := auth.NewPasswordHasher(auth.WithArgon2Params(auth.Argon2Params{
+		Time:     1,
+		MemoryKB: 8 * 1024,
+		Threads:  1,
+		KeyLen:   32,
+		SaltLen:  16,
+	}))
+	authMgr, err := auth.NewManager([]byte("0123456789abcdef0123456789abcdef-e2e-jwt-key"), auth.WithPasswordHasher(hasher))
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	wsHub := hub.NewHub(
+		hub.WithPingInterval(10*time.Second),
+		hub.WithPingTimeout(3*time.Second),
+		hub.WithWriteTimeout(3*time.Second),
+	)
+	srvCfg := &srvconfig.ServeConfig{
+		RegistrationMode:       srvconfig.RegistrationModeOpen,
+		DefaultUserQuotaMB:     64,
+		DefaultUserQuotaBytes:  64 * 1024 * 1024,
+		MaxSingleBlobMB:        16,
+		MaxSingleBlobBytes:     16 * 1024 * 1024,
+		TombstoneRetentionDays: 60,
+	}
+	apiSrv := api.NewServer(srvCfg, memRepo, memS3, authMgr, wsHub)
+	stats := newAPITrafficStats()
+
+	wrapped := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/sync/ws" {
+			apiSrv.ServeHTTP(w, r)
+			return
+		}
+
+		var deviceID string
+		if rawAuth := strings.TrimSpace(r.Header.Get("Authorization")); strings.HasPrefix(strings.ToLower(rawAuth), "bearer ") {
+			tok := strings.TrimSpace(rawAuth[7:])
+			if claims, verifyErr := authMgr.VerifyAccessToken(tok); verifyErr == nil {
+				deviceID = claims.DeviceID
+			}
+		}
+
+		var pushReq syncproto.PushRequest
+		isPush := r.Method == http.MethodPost && r.URL.Path == "/api/v1/sync/push"
+		if isPush && r.Body != nil {
+			bodyBytes, _ := io.ReadAll(r.Body)
+			r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+			_ = json.Unmarshal(bodyBytes, &pushReq)
+		}
+
+		rec := &statusRecorderWriter{ResponseWriter: w, status: http.StatusOK}
+		apiSrv.ServeHTTP(rec, r)
+
+		stats.mu.Lock()
+		defer stats.mu.Unlock()
+
+		if rec.status == http.StatusRequestEntityTooLarge {
+			stats.quotaExceededErrors++
+		}
+		if r.Method == http.MethodPost && r.URL.Path == "/api/v1/auth/refresh" && rec.status == http.StatusOK {
+			stats.refreshReqs++
+		}
+		if isPush {
+			if deviceID != "" {
+				stats.pushReqsByDevice[deviceID]++
+			}
+			if rec.status == http.StatusOK && deviceID != "" {
+				if stats.entityPushesByDevice[deviceID] == nil {
+					stats.entityPushesByDevice[deviceID] = make(map[string]int)
+				}
+				for _, it := range pushReq.Items {
+					stats.entityPushesByDevice[deviceID][it.EntityID]++
+				}
+			}
+			if rec.status == http.StatusBadRequest {
+				var errResp syncproto.ErrorResponse
+				if json.Unmarshal(rec.buf.Bytes(), &errResp) == nil && errResp.Code == syncproto.ErrCodeMissingBlob {
+					stats.missingBlobErrors++
+				}
+			}
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/api/v1/sync/changes" && deviceID != "" {
+			stats.pullReqsByDevice[deviceID]++
+			if rec.status == http.StatusOK && r.URL.Query().Get("after_seq") != "" && r.URL.Query().Get("after_seq") != "0" {
+				var pullResp syncproto.PullResponse
+				if json.Unmarshal(rec.buf.Bytes(), &pullResp) == nil {
+					for _, ent := range pullResp.Items {
+						if ent.OriginDeviceID == deviceID {
+							stats.selfEchoPulledByDevice[deviceID]++
+						}
+					}
+				}
+			}
+		}
+	})
+
+	httpSrv := httptest.NewServer(wrapped)
+	t.Cleanup(func() {
+		wsHub.Close()
+		httpSrv.Close()
+		_ = apiSrv.Close()
+		memS3.Close()
+		_ = memRepo.Close()
+	})
+
+	return &syncTestServer{
+		repo:    memRepo,
+		s3:      memS3,
+		authMgr: authMgr,
+		wsHub:   wsHub,
+		apiSrv:  apiSrv,
+		httpSrv: httpSrv,
+		stats:   stats,
+	}
+}
+
+type countingClipboard struct {
+	*platform.MockPlatform
+	mu     stdsync.Mutex
+	writes []platform.WrittenClipboard
+}
+
+func newCountingClipboard(base *platform.MockPlatform) *countingClipboard {
+	return &countingClipboard{MockPlatform: base}
+}
+
+func (c *countingClipboard) WriteFormats(formats []platform.FormatData, fileURLs []string, markSelfWrite bool) error {
+	if err := c.MockPlatform.WriteFormats(formats, fileURLs, markSelfWrite); err != nil {
+		return err
+	}
+	cloned := make([]platform.FormatData, len(formats))
+	for i, f := range formats {
+		cp := make([]byte, len(f.Bytes))
+		copy(cp, f.Bytes)
+		cloned[i] = platform.FormatData{UTI: f.UTI, Bytes: cp}
+	}
+	c.mu.Lock()
+	c.writes = append(c.writes, platform.WrittenClipboard{
+		Formats:       cloned,
+		FileURLs:      append([]string(nil), fileURLs...),
+		MarkSelfWrite: markSelfWrite,
+	})
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *countingClipboard) WriteCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.writes)
+}
+
+func (c *countingClipboard) LastWritten() (platform.WrittenClipboard, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.writes) == 0 {
+		return platform.WrittenClipboard{}, false
+	}
+	return c.writes[len(c.writes)-1], true
+}
+
+type clientEventBus struct {
+	mu     stdsync.RWMutex
+	ctrl   gosync.Controller
+	events []string
+}
+
+func (b *clientEventBus) SetController(ctrl gosync.Controller) {
+	b.mu.Lock()
+	b.ctrl = ctrl
+	b.mu.Unlock()
+}
+
+func (b *clientEventBus) Emit(eventName string, payload any) {
+	b.mu.Lock()
+	b.events = append(b.events, eventName)
+	ctrl := b.ctrl
+	b.mu.Unlock()
+
+	if eventName == "clip:changed" && ctrl != nil {
+		if m, ok := payload.(map[string]any); ok {
+			reason, _ := m["reason"].(string)
+			if reason == "synced" || reason == "remote_thumb_ready" {
+				return
+			}
+		}
+		ctrl.NotifyLocalChange()
+	}
+}
+
+type desktopTestClient struct {
+	name      string
+	rootDir   string
+	deviceID  string
+	cfgMgr    *config.FileManager
+	store     *store.SQLiteStore
+	blobs     *blob.FSManager
+	mockPlat  *platform.MockPlatform
+	clipboard *countingClipboard
+	bus       *clientEventBus
+	hist      *history.DefaultService
+	gate      *netGate
+	engine    *gosync.Engine
+	ctx       context.Context
+	cancel    context.CancelFunc
+}
+
+func newDesktopTestClient(t *testing.T, name, deviceID string) *desktopTestClient {
+	t.Helper()
+
+	rootDir := filepath.Join(t.TempDir(), name)
+	cfgMgr, err := config.NewFileManager(filepath.Join(rootDir, "config.json"))
+	if err != nil {
+		t.Fatalf("[%s] NewFileManager: %v", name, err)
+	}
+	if _, err := cfgMgr.Update(func(c *config.AppConfig) error {
+		c.DeviceID = deviceID
+		c.DeviceName = "Device-" + name
+		return nil
+	}); err != nil {
+		t.Fatalf("[%s] set deviceId: %v", name, err)
+	}
+
+	blobMgr, err := blob.NewFSManager(
+		filepath.Join(rootDir, "blobs"),
+		filepath.Join(rootDir, "thumbs"),
+		filepath.Join(rootDir, "icons"),
+	)
+	if err != nil {
+		t.Fatalf("[%s] NewFSManager: %v", name, err)
+	}
+
+	st, err := store.OpenSQLiteStore(filepath.Join(rootDir, "clipgear.db"))
+	if err != nil {
+		t.Fatalf("[%s] OpenSQLiteStore: %v", name, err)
+	}
+
+	mockPlat := platform.NewMockPlatform()
+	clip := newCountingClipboard(mockPlat)
+	bus := &clientEventBus{}
+	histSvc := history.NewService(cfgMgr, st, blobMgr, clip, mockPlat, mockPlat, bus)
+
+	gate := newNetGate()
+	engine := gosync.NewEngine(
+		cfgMgr,
+		st,
+		blobMgr,
+		mockPlat,
+		clip,
+		bus,
+		gosync.WithKDFParams(crypto.FastTestKDFParams),
+		gosync.WithHTTPClient(gate.newHTTPClient()),
+		gosync.WithDebounce(60*time.Millisecond, 250*time.Millisecond),
+		gosync.WithBackoff(80*time.Millisecond, 400*time.Millisecond),
+	)
+	blobMgr.SetRemoteProvider(engine)
+	bus.SetController(engine)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	histSvc.StartBackgroundWorkers(ctx)
+	engine.Start(ctx)
+
+	c := &desktopTestClient{
+		name:      name,
+		rootDir:   rootDir,
+		deviceID:  deviceID,
+		cfgMgr:    cfgMgr,
+		store:     st,
+		blobs:     blobMgr,
+		mockPlat:  mockPlat,
+		clipboard: clip,
+		bus:       bus,
+		hist:      histSvc,
+		gate:      gate,
+		engine:    engine,
+		ctx:       ctx,
+		cancel:    cancel,
+	}
+
+	t.Cleanup(func() {
+		cancel()
+		engine.Wait()
+		histSvc.Wait()
+		_ = st.Close()
+	})
+	return c
+}
+
+func makeDeterministicPNG(t *testing.T, width, height int, seed byte) []byte {
+	t.Helper()
+	img := image.NewNRGBA(image.Rect(0, 0, width, height))
+	for y := 0; y < height; y++ {
+		for x := 0; x < width; x++ {
+			img.SetNRGBA(x, y, color.NRGBA{
+				R: byte((x*17 + int(seed)) & 0xff),
+				G: byte((y*31 + int(seed)*3) & 0xff),
+				B: byte(((x ^ y) + int(seed)*7) & 0xff),
+				A: 255,
+			})
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("encode png: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func waitForCondition(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("timed out after %v waiting for: %s", timeout, desc)
+}
+
+func extractBlobHashFromMeta(rawMeta string) string {
+	var m map[string]any
+	if err := json.Unmarshal([]byte(rawMeta), &m); err != nil {
+		return ""
+	}
+	h, _ := m["blobHash"].(string)
+	return h
+}
+
+func isThumbReadyInMeta(rawMeta string) bool {
+	var m map[string]any
+	if err := json.Unmarshal([]byte(rawMeta), &m); err != nil {
+		return false
+	}
+	ready, _ := m["thumbReady"].(bool)
+	return ready
+}
+
+func TestSyncE2E_DualPasswordVault_AllFormats_LazyLargeBlob_AndZeroWasteCounters(t *testing.T) {
+	srv := newSyncTestServer(t)
+	clientA := newDesktopTestClient(t, "A", "dev-a")
+	clientB := newDesktopTestClient(t, "B", "dev-b")
+	ctx := context.Background()
+
+	// 1. A 注册并初始化保险库 -> B 登录并输入正确同步主密码解锁（验证错误密码先被拒绝）
+	regStatus, err := clientA.engine.Register(ctx, model.SyncAuthInput{
+		ServerURL:  srv.httpSrv.URL,
+		Username:   "alice",
+		Password:   "login-pass-alice-123",
+		DeviceName: "Alice MacBook",
+	})
+	if err != nil {
+		t.Fatalf("clientA Register: %v", err)
+	}
+	if regStatus.State != model.SyncStateVaultLocked || regStatus.VaultInitialized {
+		t.Fatalf("expected uninitialized vault_locked after Register, got %+v", regStatus)
+	}
+
+	initStatus, err := clientA.engine.InitVault(ctx, "sync-master-secret-999")
+	if err != nil {
+		t.Fatalf("clientA InitVault: %v", err)
+	}
+	if !initStatus.VaultInitialized || initStatus.VaultEpoch != 1 {
+		t.Fatalf("unexpected InitVault status: %+v", initStatus)
+	}
+
+	loginStatusB, err := clientB.engine.Login(ctx, model.SyncAuthInput{
+		ServerURL:  srv.httpSrv.URL,
+		Username:   "alice",
+		Password:   "login-pass-alice-123",
+		DeviceName: "Alice Studio",
+	})
+	if err != nil {
+		t.Fatalf("clientB Login: %v", err)
+	}
+	if loginStatusB.State != model.SyncStateVaultLocked || !loginStatusB.VaultInitialized {
+		t.Fatalf("expected initialized vault_locked on B after Login, got %+v", loginStatusB)
+	}
+
+	if _, err := clientB.engine.UnlockVault(ctx, "wrong-sync-passphrase"); err == nil {
+		t.Fatalf("expected UnlockVault with wrong passphrase to fail")
+	}
+
+	unlockStatusB, err := clientB.engine.UnlockVault(ctx, "sync-master-secret-999")
+	if err != nil {
+		t.Fatalf("clientB UnlockVault: %v", err)
+	}
+	if unlockStatusB.VaultEpoch != 1 {
+		t.Fatalf("expected VaultEpoch=1 on B, got %+v", unlockStatusB)
+	}
+
+	// 等待双端 WebSocket 连接就绪并完成初始同步
+	waitForCondition(t, 5*time.Second, "both devices connected to WS hub and idle", func() bool {
+		stA, _ := clientA.engine.GetStatus(ctx)
+		stB, _ := clientB.engine.GetStatus(ctx)
+		return srv.wsHub.ActiveDeviceCount(regStatus.UserID) == 2 &&
+			stA != nil && stA.State == model.SyncStateIdle &&
+			stB != nil && stB.State == model.SyncStateIdle
+	})
+
+	pullReqsABefore := srv.stats.PullRequests("dev-a")
+
+	// 2. A 复制纯文本、>20KB 富文本、链接、颜色、图片并创建收藏夹关联
+	sourceApp := platform.AppInfo{BundleID: "com.apple.Notes", Name: "Notes"}
+
+	if err := clientA.hist.Ingest(ctx, capture.IngestPayload{
+		PrimaryType: model.TypeText,
+		PlainText:   "hello zero-knowledge sync",
+		SourceApp:   sourceApp,
+	}); err != nil {
+		t.Fatalf("ingest plain text: %v", err)
+	}
+
+	largeRTF := "{\\rtf1\\ansi " + strings.Repeat("RichTextSegment-ClipGear-E2EE-", 900) + "}" // > 25KB (> 20KB)
+	if err := clientA.hist.Ingest(ctx, capture.IngestPayload{
+		PrimaryType: model.TypeRichText,
+		PlainText:   "Rich text summary body",
+		ExtraFormats: []platform.FormatData{
+			{UTI: "public.rtf", Bytes: []byte(largeRTF)},
+		},
+		SourceApp: sourceApp,
+	}); err != nil {
+		t.Fatalf("ingest >20KB richtext: %v", err)
+	}
+
+	if err := clientA.hist.Ingest(ctx, capture.IngestPayload{
+		PrimaryType: model.TypeLink,
+		PlainText:   "https://example.com/clipgear/spec",
+		PreviewMeta: map[string]any{"host": "example.com", "scheme": "https"},
+		SourceApp:   sourceApp,
+	}); err != nil {
+		t.Fatalf("ingest link: %v", err)
+	}
+
+	if err := clientA.hist.Ingest(ctx, capture.IngestPayload{
+		PrimaryType: model.TypeColor,
+		PlainText:   "#3B82F6",
+		PreviewMeta: map[string]any{"hex": "#3B82F6"},
+		SourceApp:   sourceApp,
+	}); err != nil {
+		t.Fatalf("ingest color: %v", err)
+	}
+
+	png1 := makeDeterministicPNG(t, 320, 240, 11)
+	if err := clientA.hist.Ingest(ctx, capture.IngestPayload{
+		PrimaryType:   model.TypeImage,
+		RawImageBytes: png1,
+		SourceApp:     sourceApp,
+	}); err != nil {
+		t.Fatalf("ingest image 1: %v", err)
+	}
+
+	colA, err := clientA.hist.CreateCollection(ctx, "工作素材")
+	if err != nil {
+		t.Fatalf("CreateCollection on A: %v", err)
+	}
+
+	listA, err := clientA.hist.ListItems(ctx, model.ListQuery{Filter: model.FilterAll, Limit: 20, IncludeTotal: true})
+	if err != nil || len(listA.Items) != 5 {
+		t.Fatalf("expected 5 items on A, got len=%d err=%v", len(listA.Items), err)
+	}
+	var img1ID, img1BlobHash, textItemID, rtfItemID string
+	for _, it := range listA.Items {
+		switch it.PrimaryType {
+		case model.TypeImage:
+			img1ID = it.ID
+			img1BlobHash = extractBlobHashFromMeta(it.PreviewMeta)
+		case model.TypeText:
+			textItemID = it.ID
+		case model.TypeRichText:
+			rtfItemID = it.ID
+		}
+	}
+	if img1ID == "" || img1BlobHash == "" || textItemID == "" || rtfItemID == "" {
+		t.Fatalf("missing expected items on A: img=%s hash=%s text=%s rtf=%s", img1ID, img1BlobHash, textItemID, rtfItemID)
+	}
+	if err := clientA.hist.SetItemCollections(ctx, img1ID, []string{colA.ID}); err != nil {
+		t.Fatalf("SetItemCollections on A: %v", err)
+	}
+
+	// B 通过 WebSocket poke 自动拉齐全部 5 条记录、收藏夹关联与图片缩略图
+	waitForCondition(t, 6*time.Second, "B receives all 5 items, collection link, and thumbnail via WS poke", func() bool {
+		listB, err := clientB.hist.ListItems(ctx, model.ListQuery{Filter: model.FilterAll, Limit: 20, IncludeTotal: true})
+		if err != nil || len(listB.Items) != 5 {
+			return false
+		}
+		colsB, err := clientB.hist.ListCollections(ctx)
+		if err != nil || len(colsB) != 1 || colsB[0].ItemCount != 1 {
+			return false
+		}
+		for _, it := range listB.Items {
+			if it.ID == img1ID {
+				if !isThumbReadyInMeta(it.PreviewMeta) {
+					return false
+				}
+				st, statErr := os.Stat(clientB.blobs.ThumbPath(img1BlobHash))
+				return statErr == nil && st.Size() > 0
+			}
+		}
+		return false
+	})
+
+	// 验证 >20KB 富文本在 B 上也可完整读取还原
+	_, rtfFormatsB, err := clientB.store.GetItemByID(ctx, rtfItemID)
+	if err != nil {
+		t.Fatalf("GetItemByID rtf on B: %v", err)
+	}
+	foundRTF := false
+	for _, f := range rtfFormatsB {
+		if f.UTIType == "public.rtf" {
+			gotRTF, readErr := clientB.blobs.GetBytesContext(ctx, f.BlobHash)
+			if readErr != nil {
+				t.Fatalf("GetBytesContext rtf on B: %v", readErr)
+			}
+			if string(gotRTF) != largeRTF {
+				t.Fatalf("rtf content mismatch on B: got len=%d want len=%d", len(gotRTF), len(largeRTF))
+			}
+			foundRTF = true
+		}
+	}
+	if !foundRTF {
+		t.Fatalf("public.rtf format missing on B")
+	}
+
+	// 硬性零回显断言：A 收到自身 poke 原地丢弃（0 次多余 Pull HTTP 请求，0 条自推回显下载实体）
+	time.Sleep(150 * time.Millisecond)
+	if got := srv.stats.SelfEchoEntities("dev-a"); got != 0 {
+		t.Fatalf("expected 0 self-echo downloaded entities for A, got %d", got)
+	}
+	if pullDelta := srv.stats.PullRequests("dev-a") - pullReqsABefore; pullDelta != 0 {
+		t.Fatalf("expected 0 Pull HTTP requests triggered by self-poke on A, got %d", pullDelta)
+	}
+
+	// 3. A 断网模拟下对同一记录连续编辑 5 次、置顶切换 2 次，恢复后断言该 entityId 仅推送 1 次
+	waitForCondition(t, 3*time.Second, "A outbox drained before offline test", func() bool {
+		cnt, _ := clientA.store.CountOutbox(ctx)
+		return cnt == 0
+	})
+	pushesBeforeOfflineEdit := srv.stats.EntityPushCount("dev-a", textItemID)
+	clientA.gate.SetOffline(true)
+
+	currID := textItemID
+	for i := 1; i <= 5; i++ {
+		detail, editErr := clientA.hist.UpdateItemText(ctx, currID, fmt.Sprintf("edited-offline-version-%d", i))
+		if editErr != nil {
+			t.Fatalf("UpdateItemText #%d: %v", i, editErr)
+		}
+		currID = detail.ID
+	}
+	if err := clientA.hist.SetPinned(ctx, currID, true); err != nil {
+		t.Fatalf("SetPinned true: %v", err)
+	}
+	if err := clientA.hist.SetPinned(ctx, currID, false); err != nil {
+		t.Fatalf("SetPinned false: %v", err)
+	}
+
+	// 等待一次离线失败使引擎可进入离线退避，然后恢复网络
+	time.Sleep(180 * time.Millisecond)
+	clientA.gate.SetOffline(false)
+	if _, err := clientA.engine.TriggerSyncNow(ctx); err != nil {
+		t.Fatalf("clientA TriggerSyncNow after reconnect: %v", err)
+	}
+
+	entityPushDelta := srv.stats.EntityPushCount("dev-a", currID) - pushesBeforeOfflineEdit
+	if entityPushDelta != 1 {
+		t.Fatalf("expected coalesced entity %s to be pushed strictly 1 time, got %d", currID, entityPushDelta)
+	}
+	waitForCondition(t, 5*time.Second, "B receives coalesced offline edit", func() bool {
+		d, err := clientB.hist.GetItemDetail(ctx, currID)
+		return err == nil && d.PlainText == "edited-offline-version-5" && !d.IsPinned
+	})
+
+	// 4. B 再次复制与 A 完全相同的 PNG 图片，断言底层 s3Store.PutRequests() 增量为 0
+	waitForCondition(t, 3*time.Second, "B idle before duplicate PNG copy", func() bool {
+		cnt, _ := clientB.store.CountOutbox(ctx)
+		return cnt == 0
+	})
+	// 即使清除 B 本地 synced_blobs 强制走服务端 presign-upload 秒传校验，s3Store.PutRequests 增量仍必须严格为 0！
+	krProbe, _ := clientB.store.GetSyncBinding(ctx)
+	_ = krProbe
+	s3PutsBefore := srv.s3.PutRequests()
+	if err := clientB.hist.Ingest(ctx, capture.IngestPayload{
+		PrimaryType:   model.TypeImage,
+		RawImageBytes: png1,
+		SourceApp:     sourceApp,
+	}); err != nil {
+		t.Fatalf("clientB ingest identical png1: %v", err)
+	}
+	if _, err := clientB.engine.TriggerSyncNow(ctx); err != nil {
+		t.Fatalf("clientB TriggerSyncNow after identical png: %v", err)
+	}
+	// 同时再验证一次清除本地 synced_blobs 后命中服务端 exists:true 秒传零 S3 PUT
+	if err := clientB.store.ResetForNewVaultEpoch(ctx, 1, time.Now().UnixMilli()); err != nil {
+		t.Fatalf("re-queue B items to verify server exists:true dedup: %v", err)
+	}
+	if _, err := clientB.engine.TriggerSyncNow(ctx); err != nil {
+		t.Fatalf("clientB TriggerSyncNow exists:true check: %v", err)
+	}
+	if putDelta := srv.s3.PutRequests() - s3PutsBefore; putDelta != 0 {
+		t.Fatalf("expected 0 S3 PUT requests for duplicate PNG (exists:true instant dedup), got %d", putDelta)
+	}
+
+	// 5. 设置 AutoPrefetchMaxMB = 0，A 复制新图同步至 B，并发 5 协程按需拉取（首协程 5ms 取消 ctx）
+	if _, err := clientB.cfgMgr.Update(func(c *config.AppConfig) error {
+		c.AutoPrefetchMaxMB = 0
+		return nil
+	}); err != nil {
+		t.Fatalf("disable prefetch on B: %v", err)
+	}
+	clientB.engine.OnConfigChanged()
+
+	pngLazy := makeDeterministicPNG(t, 400, 300, 77)
+	if err := clientA.hist.Ingest(ctx, capture.IngestPayload{
+		PrimaryType:   model.TypeImage,
+		RawImageBytes: pngLazy,
+		SourceApp:     sourceApp,
+	}); err != nil {
+		t.Fatalf("clientA ingest lazy png: %v", err)
+	}
+	// 找出新图 imgLazyHash
+	listA2, err := clientA.hist.ListItems(ctx, model.ListQuery{Filter: model.FilterImage, Limit: 10})
+	if err != nil {
+		t.Fatalf("list images on A: %v", err)
+	}
+	var lazyItemID, lazyBlobHash string
+	for _, it := range listA2.Items {
+		h := extractBlobHashFromMeta(it.PreviewMeta)
+		if h != "" && h != img1BlobHash {
+			lazyItemID = it.ID
+			lazyBlobHash = h
+			break
+		}
+	}
+	if lazyBlobHash == "" {
+		t.Fatalf("failed to find lazy image hash on A")
+	}
+	expectedLazyRaw, err := clientA.blobs.GetBytes(lazyBlobHash)
+	if err != nil {
+		t.Fatalf("read lazy raw bytes on A: %v", err)
+	}
+
+	waitForCondition(t, 5*time.Second, "B receives lazy image metadata & thumb without prefetching raw blob", func() bool {
+		_, _, err := clientB.store.GetItemByID(ctx, lazyItemID)
+		if err != nil {
+			return false
+		}
+		st, statErr := os.Stat(clientB.blobs.ThumbPath(lazyBlobHash))
+		return statErr == nil && st.Size() > 0
+	})
+	if _, statErr := os.Stat(clientB.blobs.BlobPath(lazyBlobHash)); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected raw lazy image blob NOT to be prefetched on B when AutoPrefetchMaxMB=0, statErr=%v", statErr)
+	}
+
+	srv.s3.SetGetDelay(45 * time.Millisecond)
+	getsBeforeLazy := srv.s3.GetRequests()
+
+	const callers = 5
+	type fetchOutcome struct {
+		data []byte
+		err  error
+	}
+	outcomes := make([]fetchOutcome, callers)
+	var wg stdsync.WaitGroup
+	wg.Add(callers)
+
+	ctx0, cancel0 := context.WithCancel(ctx)
+	go func() {
+		defer wg.Done()
+		b, fErr := clientB.blobs.GetBytesContext(ctx0, lazyBlobHash)
+		outcomes[0] = fetchOutcome{data: b, err: fErr}
+	}()
+	time.Sleep(2 * time.Millisecond)
+	for i := 1; i < callers; i++ {
+		idx := i
+		go func() {
+			defer wg.Done()
+			cCtx, cCancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cCancel()
+			b, fErr := clientB.blobs.GetBytesContext(cCtx, lazyBlobHash)
+			outcomes[idx] = fetchOutcome{data: b, err: fErr}
+		}()
+	}
+	time.Sleep(5 * time.Millisecond)
+	cancel0()
+	wg.Wait()
+	srv.s3.SetGetDelay(0)
+
+	if !errors.Is(outcomes[0].err, context.Canceled) {
+		t.Fatalf("expected caller 0 to return context.Canceled, got %v", outcomes[0].err)
+	}
+	for i := 1; i < callers; i++ {
+		if outcomes[i].err != nil {
+			t.Fatalf("caller %d failed unexpectedly due to cancellation contagion: %v", i, outcomes[i].err)
+		}
+		if !bytes.Equal(outcomes[i].data, expectedLazyRaw) {
+			t.Fatalf("caller %d returned mismatched image bytes (got %d, want %d)", i, len(outcomes[i].data), len(expectedLazyRaw))
+		}
+	}
+	if getDelta := srv.s3.GetRequests() - getsBeforeLazy; getDelta != 1 {
+		t.Fatalf("expected strictly 1 S3 GET request for concurrent singleflight fetch, got %d", getDelta)
+	}
+
+	// 6. A 与 B 离线同时复制 "offline-identical-text" 后同时上线完成同步，断言双端最终均存活同一个 min(idA, idB) 记录而非互删
+	clientA.gate.SetOffline(true)
+	clientB.gate.SetOffline(true)
+
+	const dupOfflineText = "offline-identical-text"
+	if err := clientA.hist.Ingest(ctx, capture.IngestPayload{
+		PrimaryType: model.TypeText,
+		PlainText:   dupOfflineText,
+		SourceApp:   sourceApp,
+	}); err != nil {
+		t.Fatalf("offline ingest on A: %v", err)
+	}
+	time.Sleep(5 * time.Millisecond)
+	if err := clientB.hist.Ingest(ctx, capture.IngestPayload{
+		PrimaryType: model.TypeText,
+		PlainText:   dupOfflineText,
+		SourceApp:   sourceApp,
+	}); err != nil {
+		t.Fatalf("offline ingest on B: %v", err)
+	}
+
+	findItemBySnippet := func(c *desktopTestClient, text string) []string {
+		res, err := c.hist.ListItems(ctx, model.ListQuery{Filter: model.FilterAll, Keyword: text, Limit: 20})
+		if err != nil {
+			return nil
+		}
+		var ids []string
+		for _, it := range res.Items {
+			if it.Snippet == text {
+				ids = append(ids, it.ID)
+			}
+		}
+		return ids
+	}
+
+	idsA := findItemBySnippet(clientA, dupOfflineText)
+	idsB := findItemBySnippet(clientB, dupOfflineText)
+	if len(idsA) != 1 || len(idsB) != 1 || idsA[0] == idsB[0] {
+		t.Fatalf("expected distinct local UUIDs before online merge, got A=%v B=%v", idsA, idsB)
+	}
+	expectedWinnerID := min(idsA[0], idsB[0])
+
+	clientA.gate.SetOffline(false)
+	clientB.gate.SetOffline(false)
+
+	var syncWG stdsync.WaitGroup
+	syncWG.Add(2)
+	go func() {
+		defer syncWG.Done()
+		_, _ = clientA.engine.TriggerSyncNow(ctx)
+	}()
+	go func() {
+		defer syncWG.Done()
+		_, _ = clientB.engine.TriggerSyncNow(ctx)
+	}()
+	syncWG.Wait()
+
+	// 允许跨 ID 对称合并生成的败出方墓碑再完成一轮收敛
+	waitForCondition(t, 6*time.Second, "both A and B converge on surviving min(idA, idB)", func() bool {
+		_, _ = clientA.engine.TriggerSyncNow(ctx)
+		_, _ = clientB.engine.TriggerSyncNow(ctx)
+		remA := findItemBySnippet(clientA, dupOfflineText)
+		remB := findItemBySnippet(clientB, dupOfflineText)
+		return len(remA) == 1 && len(remB) == 1 && remA[0] == expectedWinnerID && remB[0] == expectedWinnerID
+	})
+
+	// 7. 模拟服务端清理未引用 sync_blobs 后客户端重推遇到 400 ERR_MISSING_BLOB，验证自动清除本地 synced_blobs 补传自愈成功
+	healText := "{\\rtf1\\ansi " + strings.Repeat("SelfHealMissingBlobPayload-", 800) + "}" // > 20KB 外部 Blob
+	if err := clientA.hist.Ingest(ctx, capture.IngestPayload{
+		PrimaryType: model.TypeRichText,
+		PlainText:   "self-heal-missing-blob-doc",
+		ExtraFormats: []platform.FormatData{
+			{UTI: "public.rtf", Bytes: []byte(healText)},
+		},
+		SourceApp: sourceApp,
+	}); err != nil {
+		t.Fatalf("ingest heal doc on A: %v", err)
+	}
+	if _, err := clientA.engine.TriggerSyncNow(ctx); err != nil {
+		t.Fatalf("sync heal doc on A: %v", err)
+	}
+	healIDs := findItemBySnippet(clientA, "self-heal-missing-blob-doc")
+	if len(healIDs) != 1 {
+		t.Fatalf("expected heal doc on A, got %v", healIDs)
+	}
+	if err := clientA.hist.DeleteItem(ctx, healIDs[0]); err != nil {
+		t.Fatalf("delete heal doc on A: %v", err)
+	}
+	if _, err := clientA.engine.TriggerSyncNow(ctx); err != nil {
+		t.Fatalf("push heal doc tombstone: %v", err)
+	}
+
+	// 服务端执行超 24h 孤儿 Blob 垃圾回收，物理移除未被任何存活实体引用的该 RTF 加密对象（此时 A 的 synced_blobs 仍缓存有它）
+	gcRes, err := srv.repo.RunGarbageCollection(ctx, repo.GCParams{
+		NowMs:                 time.Now().Add(48 * time.Hour).UnixMilli(),
+		OrphanBlobGracePeriod: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("RunGarbageCollection: %v", err)
+	}
+	if gcRes.OrphanBlobCount == 0 {
+		t.Fatalf("expected server GC to reclaim orphan blob, got %+v", gcRes)
+	}
+	_ = srv.s3.RemoveObjects(ctx, gcRes.DeletedS3Keys)
+
+	missingBefore := srv.stats.MissingBlob400Count()
+	// A 重新复制同一份 >20KB 富文本：首次 Push 命中 400 ERR_MISSING_BLOB，客户端自动清除 synced_blobs 补传并重推成功
+	if err := clientA.hist.Ingest(ctx, capture.IngestPayload{
+		PrimaryType: model.TypeRichText,
+		PlainText:   "self-heal-missing-blob-doc",
+		ExtraFormats: []platform.FormatData{
+			{UTI: "public.rtf", Bytes: []byte(healText)},
+		},
+		SourceApp: sourceApp,
+	}); err != nil {
+		t.Fatalf("re-ingest heal doc on A: %v", err)
+	}
+	if _, err := clientA.engine.TriggerSyncNow(ctx); err != nil {
+		t.Fatalf("TriggerSyncNow self-heal on A failed: %v", err)
+	}
+	if srv.stats.MissingBlob400Count() <= missingBefore {
+		t.Fatalf("expected 400 ERR_MISSING_BLOB to be encountered and self-healed")
+	}
+
+	waitForCondition(t, 5*time.Second, "B pulls self-healed item and downloads re-uploaded blob", func() bool {
+		ids := findItemBySnippet(clientB, "self-heal-missing-blob-doc")
+		if len(ids) != 1 {
+			return false
+		}
+		_, fmts, err := clientB.store.GetItemByID(ctx, ids[0])
+		if err != nil {
+			return false
+		}
+		for _, f := range fmts {
+			if f.UTIType == "public.rtf" {
+				raw, rErr := clientB.blobs.GetBytesContext(ctx, f.BlobHash)
+				return rErr == nil && string(raw) == healText
+			}
+		}
+		return false
+	})
+}
+
+func TestSyncE2E_QuotaCircuitBreaker_DeviceRevoke_VaultReset_AccountSwitch_AndAutoRelay(t *testing.T) {
+	srv := newSyncTestServer(t)
+	clientA := newDesktopTestClient(t, "A", "dev-a")
+	clientB := newDesktopTestClient(t, "B", "dev-b")
+	ctx := context.Background()
+	sourceApp := platform.AppInfo{BundleID: "com.apple.Terminal", Name: "Terminal"}
+
+	regA, err := clientA.engine.Register(ctx, model.SyncAuthInput{
+		ServerURL:  srv.httpSrv.URL,
+		Username:   "alice",
+		Password:   "alice-login-pw-123",
+		DeviceName: "Alice Primary",
+	})
+	if err != nil {
+		t.Fatalf("Register alice on A: %v", err)
+	}
+	if _, err := clientA.engine.InitVault(ctx, "vault-pass-v1"); err != nil {
+		t.Fatalf("InitVault on A: %v", err)
+	}
+
+	if _, err := clientB.engine.Login(ctx, model.SyncAuthInput{
+		ServerURL:  srv.httpSrv.URL,
+		Username:   "alice",
+		Password:   "alice-login-pw-123",
+		DeviceName: "Alice Secondary",
+	}); err != nil {
+		t.Fatalf("Login alice on B: %v", err)
+	}
+	if _, err := clientB.engine.UnlockVault(ctx, "vault-pass-v1"); err != nil {
+		t.Fatalf("UnlockVault on B: %v", err)
+	}
+
+	waitForCondition(t, 5*time.Second, "A and B initial sync idle", func() bool {
+		stA, _ := clientA.engine.GetStatus(ctx)
+		stB, _ := clientB.engine.GetStatus(ctx)
+		return srv.wsHub.ActiveDeviceCount(regA.UserID) == 2 &&
+			stA != nil && stA.State == model.SyncStateIdle &&
+			stB != nil && stB.State == model.SyncStateIdle
+	})
+
+	// 1. 开启 B 的 AutoRelayClipboard = true：A 复制 "relay-now"，B 自动带 MarkSelfWrite == true 写剪贴板；A 点置顶时 B 不重复覆写
+	if _, err := clientB.cfgMgr.Update(func(c *config.AppConfig) error {
+		c.AutoRelayClipboard = true
+		return nil
+	}); err != nil {
+		t.Fatalf("enable AutoRelayClipboard on B: %v", err)
+	}
+	clientB.engine.OnConfigChanged()
+
+	if err := clientA.hist.Ingest(ctx, capture.IngestPayload{
+		PrimaryType: model.TypeText,
+		PlainText:   "relay-now",
+		SourceApp:   sourceApp,
+	}); err != nil {
+		t.Fatalf("ingest relay-now on A: %v", err)
+	}
+
+	waitForCondition(t, 5*time.Second, "B auto-relays 'relay-now' to system clipboard", func() bool {
+		return clientB.clipboard.WriteCount() == 1
+	})
+	written, ok := clientB.clipboard.LastWritten()
+	if !ok || !written.MarkSelfWrite {
+		t.Fatalf("expected MarkSelfWrite=true on relayed clipboard write, got %+v", written)
+	}
+	foundRelayText := false
+	for _, f := range written.Formats {
+		if f.UTI == "public.utf8-plain-text" && string(f.Bytes) == "relay-now" {
+			foundRelayText = true
+		}
+	}
+	if !foundRelayText {
+		t.Fatalf("expected relayed plain text 'relay-now', got %+v", written.Formats)
+	}
+
+	listA, err := clientA.hist.ListItems(ctx, model.ListQuery{Filter: model.FilterAll, Limit: 10})
+	if err != nil || len(listA.Items) == 0 {
+		t.Fatalf("list items on A: %v", err)
+	}
+	relayItemID := listA.Items[0].ID
+
+	// A 仅对该记录点 SetPinned(true)，B 同步置顶状态但绝不二次覆写剪贴板
+	if err := clientA.hist.SetPinned(ctx, relayItemID, true); err != nil {
+		t.Fatalf("SetPinned on relay item: %v", err)
+	}
+	waitForCondition(t, 5*time.Second, "B syncs pinned=true on relay item", func() bool {
+		d, err := clientB.hist.GetItemDetail(ctx, relayItemID)
+		return err == nil && d.IsPinned
+	})
+	time.Sleep(120 * time.Millisecond)
+	if got := clientB.clipboard.WriteCount(); got != 1 {
+		t.Fatalf("expected clipboard WriteCount to remain 1 after SetPinned, got %d", got)
+	}
+
+	// 2. 配额调低触发 413 ERR_QUOTA_EXCEEDED 后 A 立即熔断进入 SyncStateQuotaExceeded，零死循环刷接口；调高配额后手动 TriggerSyncNow 恢复
+	if _, err := srv.repo.SetUserQuota(ctx, regA.UserID, 100, time.Now().UnixMilli()); err != nil {
+		t.Fatalf("lower quota: %v", err)
+	}
+	bigBlobText := "{\\rtf1\\ansi " + strings.Repeat("QuotaBreakerPayload-", 1200) + "}" // > 24KB > 100B quota
+	if err := clientA.hist.Ingest(ctx, capture.IngestPayload{
+		PrimaryType: model.TypeRichText,
+		PlainText:   "quota-exceeded-doc",
+		ExtraFormats: []platform.FormatData{
+			{UTI: "public.rtf", Bytes: []byte(bigBlobText)},
+		},
+		SourceApp: sourceApp,
+	}); err != nil {
+		t.Fatalf("ingest quota-exceeded doc: %v", err)
+	}
+
+	waitForCondition(t, 5*time.Second, "A enters SyncStateQuotaExceeded", func() bool {
+		st, err := clientA.engine.GetStatus(ctx)
+		return err == nil && st.State == model.SyncStateQuotaExceeded && st.PendingOutboxCount > 0
+	})
+	q413AfterTrip := srv.stats.Quota413Count()
+	// 即使本地继续编辑，熔断期间也不应后台死循环刷接口
+	_ = clientA.hist.Ingest(ctx, capture.IngestPayload{
+		PrimaryType: model.TypeText,
+		PlainText:   "queued-while-quota-breaker-open",
+		SourceApp:   sourceApp,
+	})
+	time.Sleep(350 * time.Millisecond)
+	if delta413 := srv.stats.Quota413Count() - q413AfterTrip; delta413 != 0 {
+		t.Fatalf("expected 0 repeated 413 calls while circuit breaker is open, got %d", delta413)
+	}
+
+	// 调高配额后手动 TriggerSyncNow 恢复
+	if _, err := srv.repo.SetUserQuota(ctx, regA.UserID, 64*1024*1024, time.Now().UnixMilli()); err != nil {
+		t.Fatalf("restore quota: %v", err)
+	}
+	recoveredSt, err := clientA.engine.TriggerSyncNow(ctx)
+	if err != nil {
+		t.Fatalf("TriggerSyncNow after quota increase: %v", err)
+	}
+	if recoveredSt.State != model.SyncStateIdle || recoveredSt.PendingOutboxCount != 0 {
+		t.Fatalf("expected SyncStateIdle and 0 pending outbox after recovery, got %+v", recoveredSt)
+	}
+
+	// 3. A 踢掉设备 B 后，B 毫秒级进入 SyncStateAuthExpired 停止重连
+	devices, err := clientA.engine.ListDevices(ctx)
+	if err != nil || len(devices) != 2 {
+		t.Fatalf("ListDevices on A: got %+v, err=%v", devices, err)
+	}
+	if err := clientA.engine.RenameDevice(ctx, "dev-b", "Kicked Secondary"); err != nil {
+		t.Fatalf("RenameDevice: %v", err)
+	}
+	revokeStart := time.Now()
+	if err := clientA.engine.RevokeDevice(ctx, "dev-b"); err != nil {
+		t.Fatalf("RevokeDevice dev-b: %v", err)
+	}
+	waitForCondition(t, 1*time.Second, "B enters SyncStateAuthExpired within milliseconds", func() bool {
+		stB, err := clientB.engine.GetStatus(ctx)
+		return err == nil && stB.State == model.SyncStateAuthExpired
+	})
+	if elapsed := time.Since(revokeStart); elapsed > 800*time.Millisecond {
+		t.Fatalf("expected sub-second transition to SyncStateAuthExpired, took %v", elapsed)
+	}
+	// 验证 B 停止重连
+	time.Sleep(300 * time.Millisecond)
+	if srv.wsHub.ActiveDeviceCount(regA.UserID) != 1 {
+		t.Fatalf("expected only device A to remain connected on WS hub, got %d", srv.wsHub.ActiveDeviceCount(regA.UserID))
+	}
+
+	// 4. 先测试同账号重置保险库 ResetVault：递增 vaultEpoch 并将本地存活历史以新密钥完整重新上云
+	resetSt, err := clientA.engine.ResetVault(ctx, "vault-pass-v2-fresh")
+	if err != nil {
+		t.Fatalf("ResetVault on A: %v", err)
+	}
+	if resetSt.VaultEpoch != 2 {
+		t.Fatalf("expected VaultEpoch=2 after ResetVault, got %+v", resetSt)
+	}
+	if _, err := clientA.engine.TriggerSyncNow(ctx); err != nil {
+		t.Fatalf("TriggerSyncNow after ResetVault: %v", err)
+	}
+
+	// 启动新设备 C 登录 alice 并用新主密码解锁，验证本地存活历史全部以 epoch=2 新密钥在云端可读！
+	clientC := newDesktopTestClient(t, "C", "dev-c")
+	if _, err := clientC.engine.Login(ctx, model.SyncAuthInput{
+		ServerURL:  srv.httpSrv.URL,
+		Username:   "alice",
+		Password:   "alice-login-pw-123",
+		DeviceName: "Alice Fresh iMac",
+	}); err != nil {
+		t.Fatalf("clientC Login: %v", err)
+	}
+	if _, err := clientC.engine.UnlockVault(ctx, "vault-pass-v1"); err == nil {
+		t.Fatalf("expected old passphrase to fail after ResetVault")
+	}
+	if _, err := clientC.engine.UnlockVault(ctx, "vault-pass-v2-fresh"); err != nil {
+		t.Fatalf("clientC UnlockVault with v2 passphrase: %v", err)
+	}
+	waitForCondition(t, 5*time.Second, "clientC pulls all re-uploaded alice items under epoch 2", func() bool {
+		resC, err := clientC.hist.ListItems(ctx, model.ListQuery{Filter: model.FilterAll, Limit: 20})
+		return err == nil && len(resC.Items) >= 3
+	})
+
+	// 同时验证免重加密修改主密码 ChangePassphrase
+	if err := clientA.engine.ChangePassphrase(ctx, "vault-pass-v2-fresh", "vault-pass-v2-changed"); err != nil {
+		t.Fatalf("ChangePassphrase on A: %v", err)
+	}
+
+	// 5. A 执行 Logout() 后尝试登录另一账号 bob：
+	//    CheckAccountSwitch 返回 NeedsConfirm: true, BoundUsername: "alice"；
+	//    未传 ClearLocalOnSwitch: true 时 Login 拒绝合并；
+	//    传 ClearLocalOnSwitch: true 时清空本地旧历史与孤儿 Blob 后干净登录 bob。
+	// 先在独立临时设备注册 bob 账号
+	bobSeeder := newDesktopTestClient(t, "BobSeed", "dev-bob-seed")
+	if _, err := bobSeeder.engine.Register(ctx, model.SyncAuthInput{
+		ServerURL:  srv.httpSrv.URL,
+		Username:   "bob",
+		Password:   "bob-login-pw-456",
+		DeviceName: "Bob Seed",
+	}); err != nil {
+		t.Fatalf("seed bob account: %v", err)
+	}
+
+	blobsBeforeSwitch, _, _ := clientA.blobs.DirSizes()
+	if blobsBeforeSwitch == 0 {
+		t.Fatalf("expected non-zero local blob files on A before account switch")
+	}
+
+	logoutSt, err := clientA.engine.Logout(ctx)
+	if err != nil {
+		t.Fatalf("clientA Logout: %v", err)
+	}
+	if logoutSt.State != model.SyncStateDisabled || logoutSt.Enabled {
+		t.Fatalf("expected disabled status after Logout, got %+v", logoutSt)
+	}
+
+	swCheck, err := clientA.engine.CheckAccountSwitch(ctx, srv.httpSrv.URL, "bob")
+	if err != nil {
+		t.Fatalf("CheckAccountSwitch after Logout: %v", err)
+	}
+	if !swCheck.NeedsConfirm || swCheck.BoundUsername != "alice" {
+		t.Fatalf("expected NeedsConfirm=true & BoundUsername='alice', got %+v", swCheck)
+	}
+
+	// 未传 ClearLocalOnSwitch: true 时 Login 拒绝合并
+	if _, err := clientA.engine.Login(ctx, model.SyncAuthInput{
+		ServerURL:          srv.httpSrv.URL,
+		Username:           "bob",
+		Password:           "bob-login-pw-456",
+		ClearLocalOnSwitch: false,
+	}); err == nil {
+		t.Fatalf("expected Login into bob without ClearLocalOnSwitch to be rejected")
+	}
+	// 旧历史仍完好保留
+	preSwitchList, _ := clientA.hist.ListItems(ctx, model.ListQuery{Filter: model.FilterAll, Limit: 20})
+	if len(preSwitchList.Items) == 0 {
+		t.Fatalf("expected alice local history to remain intact after rejected switch")
+	}
+
+	// 传 ClearLocalOnSwitch: true 时清空本地旧历史与孤儿 Blob 后干净登录 bob
+	bobLoginSt, err := clientA.engine.Login(ctx, model.SyncAuthInput{
+		ServerURL:          srv.httpSrv.URL,
+		Username:           "bob",
+		Password:           "bob-login-pw-456",
+		ClearLocalOnSwitch: true,
+	})
+	if err != nil {
+		t.Fatalf("Login into bob with ClearLocalOnSwitch=true: %v", err)
+	}
+	if bobLoginSt.Username != "bob" {
+		t.Fatalf("expected logged-in username 'bob', got %+v", bobLoginSt)
+	}
+
+	postSwitchList, err := clientA.hist.ListItems(ctx, model.ListQuery{Filter: model.FilterAll, Limit: 20})
+	if err != nil || len(postSwitchList.Items) != 0 {
+		t.Fatalf("expected 0 local items after ClearLocalOnSwitch=true, got len=%d err=%v", len(postSwitchList.Items), err)
+	}
+	blobsAfterSwitch, thumbsAfterSwitch, err := clientA.blobs.DirSizes()
+	if err != nil || blobsAfterSwitch != 0 || thumbsAfterSwitch != 0 {
+		t.Fatalf("expected 0 local blobs/thumbs after ClearLocalOnSwitch=true, got blobs=%d thumbs=%d err=%v", blobsAfterSwitch, thumbsAfterSwitch, err)
+	}
+}
+
+func TestSyncE2E_ColdRestart_RefreshSingleflight_WSVaultReset_AndSnapshotReconciliation(t *testing.T) {
+	srv := newSyncTestServer(t)
+	clientA := newDesktopTestClient(t, "A", "dev-a")
+	clientB := newDesktopTestClient(t, "B", "dev-b")
+	ctx := context.Background()
+	sourceApp := platform.AppInfo{BundleID: "com.apple.Safari", Name: "Safari"}
+
+	regA, err := clientA.engine.Register(ctx, model.SyncAuthInput{
+		ServerURL:  srv.httpSrv.URL,
+		Username:   "carol",
+		Password:   "carol-pass-123",
+		DeviceName: "Carol MacBook",
+	})
+	if err != nil {
+		t.Fatalf("Register carol: %v", err)
+	}
+	if _, err := clientA.engine.InitVault(ctx, "carol-vault-v1"); err != nil {
+		t.Fatalf("InitVault carol: %v", err)
+	}
+
+	if _, err := clientB.engine.Login(ctx, model.SyncAuthInput{
+		ServerURL:  srv.httpSrv.URL,
+		Username:   "carol",
+		Password:   "carol-pass-123",
+		DeviceName: "Carol Studio",
+	}); err != nil {
+		t.Fatalf("Login carol on B: %v", err)
+	}
+	if _, err := clientB.engine.UnlockVault(ctx, "carol-vault-v1"); err != nil {
+		t.Fatalf("UnlockVault carol on B: %v", err)
+	}
+
+	if err := clientA.hist.Ingest(ctx, capture.IngestPayload{
+		PrimaryType: model.TypeText,
+		PlainText:   "old-synced-before-long-offline",
+		SourceApp:   sourceApp,
+	}); err != nil {
+		t.Fatalf("ingest old item on A: %v", err)
+	}
+	if err := clientA.hist.Ingest(ctx, capture.IngestPayload{
+		PrimaryType: model.TypeText,
+		PlainText:   "surviving-synced-item",
+		SourceApp:   sourceApp,
+	}); err != nil {
+		t.Fatalf("ingest surviving item on A: %v", err)
+	}
+
+	waitForCondition(t, 5*time.Second, "B syncs both initial items", func() bool {
+		res, err := clientB.hist.ListItems(ctx, model.ListQuery{Filter: model.FilterAll, Limit: 10})
+		return err == nil && len(res.Items) == 2
+	})
+
+	// 1. 模拟客户端 B 进程重启（复用同一配置文件、SQLite 与 Keychain 凭据）：
+	//    内存中无 AccessToken，启动瞬间并发触发 WS 握手 + 5 个 ListDevices 调用，验证 refreshMu 单飞仅刷新 1 次！
+	clientB.cancel()
+	clientB.engine.Wait()
+	clientB.hist.Wait()
+
+	refreshBefore := srv.stats.RefreshRequests()
+	restartedGate := newNetGate()
+	restartedEngine := gosync.NewEngine(
+		clientB.cfgMgr,
+		clientB.store,
+		clientB.blobs,
+		clientB.mockPlat,
+		clientB.clipboard,
+		clientB.bus,
+		gosync.WithKDFParams(crypto.FastTestKDFParams),
+		gosync.WithHTTPClient(restartedGate.newHTTPClient()),
+		gosync.WithDebounce(60*time.Millisecond, 250*time.Millisecond),
+		gosync.WithBackoff(80*time.Millisecond, 400*time.Millisecond),
+	)
+	clientB.blobs.SetRemoteProvider(restartedEngine)
+	clientB.bus.SetController(restartedEngine)
+
+	bCtx2, bCancel2 := context.WithCancel(context.Background())
+	t.Cleanup(func() {
+		bCancel2()
+		restartedEngine.Wait()
+	})
+	restartedEngine.Start(bCtx2)
+
+	var concWG stdsync.WaitGroup
+	concWG.Add(5)
+	for i := 0; i < 5; i++ {
+		go func() {
+			defer concWG.Done()
+			if _, dErr := restartedEngine.ListDevices(ctx); dErr != nil {
+				t.Errorf("concurrent ListDevices on cold start failed: %v", dErr)
+			}
+		}()
+	}
+	concWG.Wait()
+	waitForCondition(t, 5*time.Second, "restarted B reconnects to WS hub", func() bool {
+		return srv.wsHub.ActiveDeviceCount(regA.UserID) == 2
+	})
+	if refreshDelta := srv.stats.RefreshRequests() - refreshBefore; refreshDelta != 1 {
+		t.Fatalf("expected strictly 1 /auth/refresh call via singleflight refreshMu on cold start burst, got %d", refreshDelta)
+	}
+
+	// 2. 验证离线超 60 天墓碑清理触发 resetRequired: true 快照对账（且期间强制抑制 AutoRelayClipboard）
+	if _, err := clientB.cfgMgr.Update(func(c *config.AppConfig) error {
+		c.AutoRelayClipboard = true
+		return nil
+	}); err != nil {
+		t.Fatalf("enable AutoRelayClipboard on restarted B: %v", err)
+	}
+	restartedEngine.OnConfigChanged()
+	restartedGate.SetOffline(true)
+
+	// B 离线期间新复制一条本地记录（应在快照对账中原样保留并随后上传）
+	time.Sleep(15 * time.Millisecond)
+	bHist2 := history.NewService(clientB.cfgMgr, clientB.store, clientB.blobs, clientB.clipboard, clientB.mockPlat, clientB.mockPlat, clientB.bus)
+	if err := bHist2.Ingest(ctx, capture.IngestPayload{
+		PrimaryType: model.TypeText,
+		PlainText:   "b-created-while-offline",
+		SourceApp:   sourceApp,
+	}); err != nil {
+		t.Fatalf("ingest offline item on B: %v", err)
+	}
+
+	// A 删除 "old-synced-before-long-offline" 并新增一条记录推进高水位 server_seq，随后服务端执行超 60 天墓碑物理回收推进 min_retained_seq
+	listA, _ := clientA.hist.ListItems(ctx, model.ListQuery{Filter: model.FilterAll, Limit: 10})
+	for _, it := range listA.Items {
+		if it.Snippet == "old-synced-before-long-offline" {
+			if err := clientA.hist.DeleteItem(ctx, it.ID); err != nil {
+				t.Fatalf("delete old item on A: %v", err)
+			}
+		}
+	}
+	if err := clientA.hist.Ingest(ctx, capture.IngestPayload{
+		PrimaryType: model.TypeText,
+		PlainText:   "a-post-purge-anchor",
+		SourceApp:   sourceApp,
+	}); err != nil {
+		t.Fatalf("ingest anchor on A: %v", err)
+	}
+	if _, err := clientA.engine.TriggerSyncNow(ctx); err != nil {
+		t.Fatalf("TriggerSyncNow on A: %v", err)
+	}
+
+	gcSnap, err := srv.repo.RunGarbageCollection(ctx, repo.GCParams{
+		NowMs:                  time.Now().Add(90 * 24 * time.Hour).UnixMilli(),
+		TombstoneRetentionDays: 60,
+	})
+	if err != nil || gcSnap.PurgedTombstoneCount == 0 {
+		t.Fatalf("expected tombstone purge to advance min_retained_seq, got %+v err=%v", gcSnap, err)
+	}
+
+	writesBeforeSnap := clientB.clipboard.WriteCount()
+	restartedGate.SetOffline(false)
+	if _, err := restartedEngine.TriggerSyncNow(ctx); err != nil {
+		t.Fatalf("restartedEngine TriggerSyncNow snapshot reconciliation: %v", err)
+	}
+
+	// 验证 B 本地已清理过期远端删除项、保留了离线新建项且未触发 AutoRelayClipboard
+	if clientB.clipboard.WriteCount() != writesBeforeSnap {
+		t.Fatalf("expected AutoRelayClipboard to be suppressed during resetRequired snapshot reconciliation")
+	}
+	resB, err := bHist2.ListItems(ctx, model.ListQuery{Filter: model.FilterAll, Limit: 20})
+	if err != nil {
+		t.Fatalf("list items on B after snapshot reconciliation: %v", err)
+	}
+	snippetsB := make(map[string]bool)
+	for _, it := range resB.Items {
+		snippetsB[it.Snippet] = true
+	}
+	if snippetsB["old-synced-before-long-offline"] {
+		t.Fatalf("expected purged item 'old-synced-before-long-offline' to be reconciled away on B")
+	}
+	if !snippetsB["surviving-synced-item"] || !snippetsB["b-created-while-offline"] || !snippetsB["a-post-purge-anchor"] {
+		t.Fatalf("unexpected surviving items on B after snapshot reconciliation: %+v", snippetsB)
+	}
+
+	// 3. 验证 A 调用 ResetVault 时，在线设备 B 通过 WS vault_reset 广播立即切入 SyncStateVaultLocked，解锁新密码后恢复同步
+	waitForCondition(t, 5*time.Second, "restarted B connected to WS before ResetVault", func() bool {
+		return srv.wsHub.ActiveDeviceCount(regA.UserID) == 2
+	})
+	if _, err := clientA.engine.ResetVault(ctx, "carol-vault-v2"); err != nil {
+		t.Fatalf("ResetVault on A: %v", err)
+	}
+	waitForCondition(t, 2*time.Second, "B receives WS vault_reset and transitions to SyncStateVaultLocked", func() bool {
+		st, err := restartedEngine.GetStatus(ctx)
+		return err == nil && st.State == model.SyncStateVaultLocked && st.VaultEpoch == 2
+	})
+	if _, err := restartedEngine.UnlockVault(ctx, "carol-vault-v2"); err != nil {
+		t.Fatalf("restarted B UnlockVault with v2 passphrase: %v", err)
+	}
+	if _, err := clientA.engine.TriggerSyncNow(ctx); err != nil {
+		t.Fatalf("TriggerSyncNow on A after v2 reset: %v", err)
+	}
+	if _, err := restartedEngine.TriggerSyncNow(ctx); err != nil {
+		t.Fatalf("TriggerSyncNow on B after v2 unlock: %v", err)
+	}
+}
