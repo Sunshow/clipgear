@@ -15,11 +15,7 @@
 
 双击打开 `.dmg`，将 **ClipGear.app** 拖入 **Applications** 目录即可。
 
-> **macOS Gatekeeper 提示**：当前安装包采用 Ad-hoc 本地签名（暂未配置 Apple Developer ID 公证）。首次打开若提示「已损坏」或「无法验证开发者」，在终端执行一次以下命令移除隔离属性即可正常启动：
->
-> ```bash
-> xattr -cr /Applications/ClipGear.app
-> ```
+> **签名与升级说明**：自 `v0.1.0` 起，官方安装包已完成 **Apple Developer ID 正式签名与公证（Notarized）**，双击可直接启动，无需任何终端豁免命令。若你曾安装过早期 `v0.0.1`（Ad-hoc 签名版），覆盖升级后只需在 ClipGear 内点击一次「开启自动粘贴权限 / 前往系统设置授权」，客户端会自动清理旧版失效记录并引导重新勾选，后续版本升级将永久保留权限。
 
 ### 方式二：从源码编译安装
 
@@ -215,6 +211,6 @@ go test -v ./internal/... ./pkg/...
 仓库已配置 [.github/workflows/release.yml](.github/workflows/release.yml)，推送 `v*` 标签即可自动运行前后端测试门禁、交叉编译 `arm64` 与 `x64` 两个 `.dmg` 镜像并发布 GitHub Release：
 
 ```bash
-git tag v0.0.1
-git push origin v0.0.1
+git tag v0.1.0
+git push origin v0.1.0
 ```

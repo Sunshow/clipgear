@@ -17,3 +17,10 @@ frontend/dist/
 # Local test/dev data
 .clipgear-dev/
 *.cov
+
+# Code signing secrets & local config
+.env.signing
+*.p12
+*.cer
+*.certSigningRequest
+*.p8

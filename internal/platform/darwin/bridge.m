@@ -444,7 +444,15 @@ void cg_compute_popup_origin(int mode, int win_w, int win_h, int *out_x, int *ou
 int cg_is_accessibility_trusted(int prompt_user) {
     @autoreleasepool {
         NSDictionary *opts = @{(NSString *)kAXTrustedCheckOptionPrompt: @(prompt_user ? YES : NO)};
-        return AXIsProcessTrustedWithOptions((CFDictionaryRef)opts) ? 1 : 0;
+        Boolean trusted = AXIsProcessTrustedWithOptions((CFDictionaryRef)opts);
+        if (!trusted && prompt_user) {
+            NSString *bundlePath = [[NSBundle mainBundle] bundlePath];
+            if (bundlePath && [bundlePath hasSuffix:@".app"]) {
+                // 等待 tccd / UniversalAccessAuthWarn 完成新签名条目的异步入库，随后再唤起系统设置面板
+                usleep(120 * 1000);
+            }
+        }
+        return trusted ? 1 : 0;
     }
 }
 
@@ -454,6 +462,27 @@ void cg_open_accessibility_settings(void) {
         if (url) {
             [[NSWorkspace sharedWorkspace] openURL:url];
         }
+    }
+}
+
+void cg_current_app_bundle(char **out_bundle_id, char **out_bundle_path) {
+    if (out_bundle_id) *out_bundle_id = NULL;
+    if (out_bundle_path) *out_bundle_path = NULL;
+    @autoreleasepool {
+        NSBundle *bundle = [NSBundle mainBundle];
+        if (!bundle) {
+            if (out_bundle_id) *out_bundle_id = strdup("");
+            if (out_bundle_path) *out_bundle_path = strdup("");
+            return;
+        }
+        NSString *path = [bundle bundlePath];
+        if (!path || ![path hasSuffix:@".app"]) {
+            if (out_bundle_id) *out_bundle_id = strdup("");
+            if (out_bundle_path) *out_bundle_path = strdup("");
+            return;
+        }
+        if (out_bundle_id) *out_bundle_id = dup_nsstring([bundle bundleIdentifier]);
+        if (out_bundle_path) *out_bundle_path = dup_nsstring(path);
     }
 }
 

@@ -171,8 +171,11 @@ func TestDarwinAdapter_WatchChangesAndAppIcon(t *testing.T) {
 		t.Fatalf("expected nil, nil for nonexistent bundle ID, got len=%d err=%v", len(noneBytes), err)
 	}
 
-	// 非侵入式辅助检查不崩溃
+	// 非侵入式辅助检查不崩溃（裸测试二进制下 ResetAccessibilityPermission 应安全返回 nil，不触碰宿主 TCC）
 	_ = adapter.IsAccessibilityTrusted(false)
+	if err := adapter.ResetAccessibilityPermission(); err != nil {
+		t.Fatalf("ResetAccessibilityPermission() in bare test binary error = %v", err)
+	}
 	_ = adapter.IsControlPressed()
 	if err := adapter.ConfigureFloatingPanel(0); err != nil {
 		t.Fatalf("ConfigureFloatingPanel(0) error = %v", err)

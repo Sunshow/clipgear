@@ -271,6 +271,7 @@ type launchErrPlatform struct {
 	*platform.MockPlatform
 	launchErr       error
 	openedAXSetting int
+	resetAXCount    int
 }
 
 func (p *launchErrPlatform) SetLaunchAtLogin(_ bool) error {
@@ -279,6 +280,11 @@ func (p *launchErrPlatform) SetLaunchAtLogin(_ bool) error {
 
 func (p *launchErrPlatform) OpenAccessibilitySettings() error {
 	p.openedAXSetting++
+	return nil
+}
+
+func (p *launchErrPlatform) ResetAccessibilityPermission() error {
+	p.resetAXCount++
 	return nil
 }
 
@@ -410,8 +416,12 @@ func TestClipGearBinding_FacadeWorkflows_AndConfigGuards(t *testing.T) {
 	if binding.GetAccessibilityStatus() {
 		t.Fatal("expected accessibility status false")
 	}
-	if binding.RequestAccessibilityPermission() || plat.openedAXSetting != 1 {
-		t.Fatalf("expected RequestAccessibilityPermission false and settings opened once, got %d", plat.openedAXSetting)
+	if binding.RequestAccessibilityPermission() || plat.resetAXCount != 1 || plat.openedAXSetting != 1 {
+		t.Fatalf("expected RequestAccessibilityPermission false with resetAXCount=1 openedAXSetting=1, got reset=%d opened=%d", plat.resetAXCount, plat.openedAXSetting)
+	}
+	plat.SetAccessibilityTrusted(true)
+	if !binding.RequestAccessibilityPermission() || plat.resetAXCount != 1 || plat.openedAXSetting != 1 {
+		t.Fatalf("expected already-trusted RequestAccessibilityPermission to skip reset and settings, got reset=%d opened=%d", plat.resetAXCount, plat.openedAXSetting)
 	}
 
 	// 统计、最近来源应用、压测与清理

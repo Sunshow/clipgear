@@ -1,11 +1,13 @@
 APP_NAME := ClipGear
-VERSION ?= 0.0.1
+VERSION ?= 0.1.0
 CLEAN_VERSION := $(patsubst v%,%,$(VERSION))
 HOST_ARCH := $(shell uname -m)
 BINARY := bin/clipgear
 APP_BUNDLE := build/bin/$(APP_NAME).app
 ICON_CACHE := build/bin/AppIcon.icns
 FRONTEND_STAMP := frontend/node_modules/.modules.yaml
+CODESIGN_IDENTITY ?=
+NOTARY_PROFILE ?=
 
 .PHONY: all deps frontend build build-server app run dmg dmg-all install test test-race clean
 
@@ -37,7 +39,7 @@ app: build
 	@/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $(CLEAN_VERSION)" "$(APP_BUNDLE)/Contents/Info.plist"
 	@/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $(CLEAN_VERSION)" "$(APP_BUNDLE)/Contents/Info.plist"
 	go run build/darwin/gen_icon.go "$(APP_BUNDLE)/Contents/Resources/AppIcon.icns"
-	codesign --force --deep --sign - "$(APP_BUNDLE)"
+	CODESIGN_IDENTITY="$(CODESIGN_IDENTITY)" bash build/darwin/sign_app.sh "$(APP_BUNDLE)"
 
 run: app
 	open "$(APP_BUNDLE)"
@@ -45,14 +47,17 @@ run: app
 dmg: frontend
 	@mkdir -p build/bin
 	go run build/darwin/gen_icon.go "$(ICON_CACHE)"
-	bash build/darwin/package_dmg.sh "$(HOST_ARCH)" "$(CLEAN_VERSION)" "$(ICON_CACHE)"
+	CODESIGN_IDENTITY="$(CODESIGN_IDENTITY)" NOTARY_PROFILE="$(NOTARY_PROFILE)" \
+		bash build/darwin/package_dmg.sh "$(HOST_ARCH)" "$(CLEAN_VERSION)" "$(ICON_CACHE)"
 	@rm -f "$(ICON_CACHE)"
 
 dmg-all: frontend
 	@mkdir -p build/bin
 	go run build/darwin/gen_icon.go "$(ICON_CACHE)"
-	bash build/darwin/package_dmg.sh arm64 "$(CLEAN_VERSION)" "$(ICON_CACHE)"
-	bash build/darwin/package_dmg.sh x64 "$(CLEAN_VERSION)" "$(ICON_CACHE)"
+	CODESIGN_IDENTITY="$(CODESIGN_IDENTITY)" NOTARY_PROFILE="$(NOTARY_PROFILE)" \
+		bash build/darwin/package_dmg.sh arm64 "$(CLEAN_VERSION)" "$(ICON_CACHE)"
+	CODESIGN_IDENTITY="$(CODESIGN_IDENTITY)" NOTARY_PROFILE="$(NOTARY_PROFILE)" \
+		bash build/darwin/package_dmg.sh x64 "$(CLEAN_VERSION)" "$(ICON_CACHE)"
 	@rm -f "$(ICON_CACHE)"
 	cd build/bin && shasum -a 256 \
 		"ClipGear_$(CLEAN_VERSION)_darwin_arm64.dmg" \

@@ -9,10 +9,20 @@ package darwin
 import "C"
 
 import (
+	"context"
 	"errors"
+	"os"
+	"os/exec"
+	"strings"
+	"time"
 	"unsafe"
 
 	"clipgear/internal/platform"
+)
+
+const (
+	lsregisterBin = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+	tccutilBin    = "/usr/bin/tccutil"
 )
 
 func (a *Adapter) SetAccessoryPolicy() {
@@ -64,6 +74,41 @@ func (a *Adapter) IsAccessibilityTrusted(promptUser bool) bool {
 func (a *Adapter) OpenAccessibilitySettings() error {
 	C.cg_open_accessibility_settings()
 	return nil
+}
+
+func (a *Adapter) ResetAccessibilityPermission() error {
+	var cID *C.char
+	var cPath *C.char
+	C.cg_current_app_bundle(&cID, &cPath)
+	if cID != nil {
+		defer C.free(unsafe.Pointer(cID))
+	}
+	if cPath != nil {
+		defer C.free(unsafe.Pointer(cPath))
+	}
+
+	bundleID := strings.TrimSpace(C.GoString(cID))
+	bundlePath := strings.TrimSpace(C.GoString(cPath))
+	if bundleID == "" || bundlePath == "" {
+		return nil
+	}
+
+	// 1. 优先将当前正在运行的 .app 包强制刷新至 LaunchServices（消除旧目录或未卸载 DMG 卷的注册干扰）
+	if _, err := os.Stat(lsregisterBin); err == nil {
+		ctxLS, cancelLS := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = exec.CommandContext(ctxLS, lsregisterBin, "-f", bundlePath).Run()
+		cancelLS()
+	}
+
+	// 2. 清理同 Bundle ID 残留的旧版（如早期 Ad-hoc 签名版）失效 TCC 辅助功能记录
+	ctxTCC, cancelTCC := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancelTCC()
+	err := exec.CommandContext(ctxTCC, tccutilBin, "reset", "Accessibility", bundleID).Run()
+	if err == nil {
+		// 留出短暂窗口让 tccd 向系统设置同步移除旧记录，随后再由 AXIsProcessTrustedWithOptions 注册新签名条目
+		time.Sleep(120 * time.Millisecond)
+	}
+	return err
 }
 
 func (a *Adapter) SetLaunchAtLogin(enabled bool) error {

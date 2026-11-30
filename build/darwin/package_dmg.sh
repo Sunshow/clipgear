@@ -2,8 +2,17 @@
 set -euo pipefail
 
 RAW_ARCH="${1:-}"
-RAW_VERSION="${2:-0.0.1}"
+RAW_VERSION="${2:-0.1.0}"
 ICON_PATH="${3:-}"
+
+_CLI_IDENTITY="${CODESIGN_IDENTITY:-}"
+_CLI_NOTARY_PROFILE="${NOTARY_PROFILE:-}"
+if [[ -f ".env.signing" ]]; then
+  # shellcheck disable=SC1091
+  source ".env.signing"
+fi
+CODESIGN_IDENTITY="${_CLI_IDENTITY:-${CODESIGN_IDENTITY:--}}"
+NOTARY_PROFILE="${_CLI_NOTARY_PROFILE:-${NOTARY_PROFILE:-}}"
 
 if [[ -z "$RAW_ARCH" ]]; then
   echo "Usage: $0 <arm64|x64|amd64> [version] [icon_icns_path]" >&2
@@ -66,9 +75,7 @@ else
   go run build/darwin/gen_icon.go "${APP_BUNDLE}/Contents/Resources/AppIcon.icns"
 fi
 
-echo "==> Signing ClipGear.app (ad-hoc)..."
-codesign --force --deep --sign - "$APP_BUNDLE"
-codesign --verify --deep --strict "$APP_BUNDLE"
+CODESIGN_IDENTITY="$CODESIGN_IDENTITY" bash build/darwin/sign_app.sh "$APP_BUNDLE"
 
 # 创建 /Applications 快捷软链，支持打开 DMG 后直接拖拽安装
 ln -s /Applications "${STAGE_DIR}/Applications"
@@ -85,5 +92,35 @@ for attempt in 1 2 3; do
   fi
   sleep 2
 done
+
+if [[ "$CODESIGN_IDENTITY" != "-" ]]; then
+  echo "==> Signing ${DMG_PATH}..."
+  codesign --force --timestamp --sign "$CODESIGN_IDENTITY" "$DMG_PATH"
+  codesign --verify --verbose=2 "$DMG_PATH"
+
+  if [[ "${SKIP_NOTARIZE:-0}" != "1" ]]; then
+    if [[ -n "$NOTARY_PROFILE" ]]; then
+      echo "==> Submitting ${DMG_NAME} for Apple Notarization (profile: ${NOTARY_PROFILE})..."
+      xcrun notarytool submit "$DMG_PATH" \
+        --keychain-profile "$NOTARY_PROFILE" \
+        --wait
+      echo "==> Stapling notarization ticket to ${DMG_PATH}..."
+      xcrun stapler staple "$DMG_PATH"
+      xcrun stapler validate "$DMG_PATH"
+    elif [[ -n "${APPLE_ID:-}" && -n "${APPLE_TEAM_ID:-}" && -n "${APPLE_APP_PASSWORD:-}" ]]; then
+      echo "==> Submitting ${DMG_NAME} for Apple Notarization (Apple ID: ${APPLE_ID}, Team: ${APPLE_TEAM_ID})..."
+      xcrun notarytool submit "$DMG_PATH" \
+        --apple-id "$APPLE_ID" \
+        --team-id "$APPLE_TEAM_ID" \
+        --password "$APPLE_APP_PASSWORD" \
+        --wait
+      echo "==> Stapling notarization ticket to ${DMG_PATH}..."
+      xcrun stapler staple "$DMG_PATH"
+      xcrun stapler validate "$DMG_PATH"
+    else
+      echo "==> Skipping Apple Notarization (configure NOTARY_PROFILE or APPLE_ID/APPLE_TEAM_ID/APPLE_APP_PASSWORD to enable)"
+    fi
+  fi
+fi
 
 echo "==> Created ${DMG_PATH} ($(du -h "$DMG_PATH" | awk '{print $1}'))"

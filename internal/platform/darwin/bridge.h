@@ -44,6 +44,7 @@ void cg_capture_previous_app(const char *self_bundle_id);
 void cg_compute_popup_origin(int mode, int win_w, int win_h, int *out_x, int *out_y);
 int cg_is_accessibility_trusted(int prompt_user);
 void cg_open_accessibility_settings(void);
+void cg_current_app_bundle(char **out_bundle_id, char **out_bundle_path);
 int cg_set_launch_at_login(int enabled);
 int cg_is_control_pressed(void);
 void cg_restore_focus_and_paste(int simulate_cmd_v);

@@ -333,11 +333,21 @@ func (b *ClipGearBinding) RevokeSyncDevice(deviceID string) error {
 	return ctrl.RevokeDevice(context.Background(), deviceID)
 }
 
+type accessibilityResetter interface {
+	ResetAccessibilityPermission() error
+}
+
 func (b *ClipGearBinding) GetAccessibilityStatus() bool {
 	return b.winInt.IsAccessibilityTrusted(false)
 }
 
 func (b *ClipGearBinding) RequestAccessibilityPermission() bool {
+	if b.winInt.IsAccessibilityTrusted(false) {
+		return true
+	}
+	if resetter, ok := b.winInt.(accessibilityResetter); ok {
+		_ = resetter.ResetAccessibilityPermission()
+	}
 	if b.winInt.IsAccessibilityTrusted(true) {
 		return true
 	}
