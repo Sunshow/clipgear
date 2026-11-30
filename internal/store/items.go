@@ -3,11 +3,14 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 	"unicode/utf8"
 
 	"clipgear/pkg/model"
+	"clipgear/pkg/syncproto"
 )
 
 func insertFormatsTx(ctx context.Context, tx *sql.Tx, itemID string, formats []FormatRecord) error {
@@ -37,21 +40,31 @@ func (s *SQLiteStore) UpsertClipItem(ctx context.Context, rec UpsertRecord) (str
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	bound, boundDeviceID := getSyncBoundDeviceTx(ctx, tx)
+	devID := rec.DeviceID
+	if devID == "" && bound {
+		devID = boundDeviceID
+	}
+
 	var existingID string
+	var prevUpdated int64
 	err = tx.QueryRowContext(ctx,
-		`SELECT id FROM clip_items WHERE content_hash = ? AND deleted_at IS NULL`,
+		`SELECT id, updated_at FROM clip_items WHERE content_hash = ? AND deleted_at IS NULL`,
 		rec.ContentHash,
-	).Scan(&existingID)
+	).Scan(&existingID, &prevUpdated)
 
 	if err == nil {
+		nextTs := monotonicNextTs(rec.NowMs, prevUpdated)
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE clip_items
 			SET primary_type = ?, plain_text = ?, char_count = ?, byte_size = ?, preview_meta = ?,
 			    source_app_id = ?, source_app_name = ?, copy_count = copy_count + 1,
-			    last_copied_at = ?, updated_at = ?
+			    last_copied_at = ?, updated_at = ?,
+			    device_id = CASE WHEN ? != '' THEN ? ELSE device_id END
 			WHERE id = ?`,
 			string(rec.PrimaryType), rec.PlainText, rec.CharCount, rec.ByteSize, rec.PreviewMeta,
-			rec.SourceAppID, rec.SourceAppName, rec.NowMs, rec.NowMs, existingID,
+			rec.SourceAppID, rec.SourceAppName, rec.NowMs, nextTs,
+			devID, devID, existingID,
 		); err != nil {
 			return "", false, err
 		}
@@ -60,6 +73,11 @@ func (s *SQLiteStore) UpsertClipItem(ctx context.Context, rec UpsertRecord) (str
 		}
 		if err := insertFormatsTx(ctx, tx, existingID, rec.Formats); err != nil {
 			return "", false, err
+		}
+		if bound && isSyncableItem(string(rec.PrimaryType), rec.SourceAppID) {
+			if err := enqueueOutboxTx(ctx, tx, syncproto.EntityTypeClipItem, existingID, nextTs); err != nil {
+				return "", false, err
+			}
 		}
 		if err := tx.Commit(); err != nil {
 			return "", false, err
@@ -76,12 +94,17 @@ func (s *SQLiteStore) UpsertClipItem(ctx context.Context, rec UpsertRecord) (str
 			source_app_id, source_app_name, is_pinned, copy_count, last_copied_at, created_at, updated_at, device_id
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?, ?, ?, ?)`,
 		rec.ID, rec.ContentHash, string(rec.PrimaryType), rec.PlainText, rec.CharCount, rec.ByteSize, rec.PreviewMeta,
-		rec.SourceAppID, rec.SourceAppName, rec.NowMs, rec.NowMs, rec.NowMs, rec.DeviceID,
+		rec.SourceAppID, rec.SourceAppName, rec.NowMs, rec.NowMs, rec.NowMs, devID,
 	); err != nil {
 		return "", false, err
 	}
 	if err := insertFormatsTx(ctx, tx, rec.ID, rec.Formats); err != nil {
 		return "", false, err
+	}
+	if bound && isSyncableItem(string(rec.PrimaryType), rec.SourceAppID) {
+		if err := enqueueOutboxTx(ctx, tx, syncproto.EntityTypeClipItem, rec.ID, rec.NowMs); err != nil {
+			return "", false, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return "", false, err
@@ -90,11 +113,79 @@ func (s *SQLiteStore) UpsertClipItem(ctx context.Context, rec UpsertRecord) (str
 }
 
 func (s *SQLiteStore) UpdateThumbReady(ctx context.Context, itemID string, previewMetaJSON string) error {
-	_, err := s.writeDB.ExecContext(ctx,
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var prevUpdated int64
+	var pType, appID string
+	err = tx.QueryRowContext(ctx,
+		`SELECT updated_at, primary_type, source_app_id FROM clip_items WHERE id = ? AND deleted_at IS NULL`,
+		itemID,
+	).Scan(&prevUpdated, &pType, &appID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+
+	nextTs := monotonicNextTs(time.Now().UnixMilli(), prevUpdated)
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE clip_items SET preview_meta = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL`,
+		previewMetaJSON, nextTs, itemID,
+	); err != nil {
+		return err
+	}
+
+	if bound, _ := getSyncBoundDeviceTx(ctx, tx); bound && isSyncableItem(pType, appID) {
+		if err := enqueueOutboxTx(ctx, tx, syncproto.EntityTypeClipItem, itemID, nextTs); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *SQLiteStore) MarkRemoteThumbReady(ctx context.Context, itemID string) error {
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var rawMeta string
+	err = tx.QueryRowContext(ctx,
+		`SELECT preview_meta FROM clip_items WHERE id = ? AND deleted_at IS NULL`,
+		itemID,
+	).Scan(&rawMeta)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+
+	metaMap := make(map[string]any)
+	if rawMeta != "" {
+		if unmarshalErr := json.Unmarshal([]byte(rawMeta), &metaMap); unmarshalErr != nil || metaMap == nil {
+			metaMap = make(map[string]any)
+		}
+	}
+	metaMap["thumbReady"] = true
+	metaBytes, err := json.Marshal(metaMap)
+	if err != nil {
+		return err
+	}
+
+	if _, err := tx.ExecContext(ctx,
 		`UPDATE clip_items SET preview_meta = ? WHERE id = ? AND deleted_at IS NULL`,
-		previewMetaJSON, itemID,
-	)
-	return err
+		string(metaBytes), itemID,
+	); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *SQLiteStore) GetItemByID(ctx context.Context, id string) (*model.ClipItemDetail, []FormatRecord, error) {
@@ -159,26 +250,71 @@ func (s *SQLiteStore) UpdateItemText(
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	// 先校验目标条目存在且处于未软删除活跃态，防止误删撞哈希记录
-	var activeCheck int
+	// 先校验目标条目存在且处于未软删除活跃态，并读取旧 updated_at 与 source_app_id
+	var targetPrevUpdated int64
+	var targetAppID string
 	if err := tx.QueryRowContext(ctx,
-		`SELECT 1 FROM clip_items WHERE id = ? AND deleted_at IS NULL`,
+		`SELECT updated_at, source_app_id FROM clip_items WHERE id = ? AND deleted_at IS NULL`,
 		id,
-	).Scan(&activeCheck); err != nil {
+	).Scan(&targetPrevUpdated, &targetAppID); err != nil {
 		return "", err
 	}
 
+	nextTs := monotonicNextTs(nowMs, targetPrevUpdated)
+
 	var conflictID string
 	var conflictPinned int
+	var conflictPrevUpdated int64
+	var conflictType, conflictAppID string
 	err = tx.QueryRowContext(ctx,
-		`SELECT id, is_pinned FROM clip_items WHERE content_hash = ? AND id != ? AND deleted_at IS NULL`,
+		`SELECT id, is_pinned, updated_at, primary_type, source_app_id
+		 FROM clip_items
+		 WHERE content_hash = ? AND id != ? AND deleted_at IS NULL`,
 		newHash, id,
-	).Scan(&conflictID, &conflictPinned)
+	).Scan(&conflictID, &conflictPinned, &conflictPrevUpdated, &conflictType, &conflictAppID)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return "", err
 	}
 
+	bound, boundDeviceID := getSyncBoundDeviceTx(ctx, tx)
+	idSyncable := isSyncableItem(string(newType), targetAppID)
+
 	if conflictID != "" {
+		if cTs := monotonicNextTs(nowMs, conflictPrevUpdated); cTs > nextTs {
+			nextTs = cTs
+		}
+
+		type migratedCol struct {
+			colID   string
+			addedAt int64
+		}
+		var conflictCols []migratedCol
+		if bound {
+			cRows, qErr := tx.QueryContext(ctx, `
+				SELECT ci.collection_id, ci.added_at
+				FROM collection_items ci
+				JOIN collections c ON c.id = ci.collection_id
+				WHERE ci.item_id = ? AND c.deleted_at IS NULL`,
+				conflictID,
+			)
+			if qErr != nil {
+				return "", qErr
+			}
+			for cRows.Next() {
+				var mc migratedCol
+				if scanErr := cRows.Scan(&mc.colID, &mc.addedAt); scanErr != nil {
+					_ = cRows.Close()
+					return "", scanErr
+				}
+				conflictCols = append(conflictCols, mc)
+			}
+			if rowsErr := cRows.Err(); rowsErr != nil {
+				_ = cRows.Close()
+				return "", rowsErr
+			}
+			_ = cRows.Close()
+		}
+
 		if _, err := tx.ExecContext(ctx, `
 			INSERT OR IGNORE INTO collection_items(collection_id, item_id, added_at)
 			SELECT collection_id, ?, added_at FROM collection_items WHERE item_id = ?`,
@@ -191,9 +327,46 @@ func (s *SQLiteStore) UpdateItemText(
 		}
 		if _, err := tx.ExecContext(ctx,
 			`UPDATE clip_items SET deleted_at = ?, updated_at = ? WHERE id = ?`,
-			nowMs, nowMs, conflictID,
+			nextTs, nextTs, conflictID,
 		); err != nil {
 			return "", err
+		}
+
+		if bound {
+			conflictSyncable := isSyncableItem(conflictType, conflictAppID)
+			if conflictSyncable {
+				if err := enqueueOutboxTx(ctx, tx, syncproto.EntityTypeClipItem, conflictID, nextTs); err != nil {
+					return "", err
+				}
+				for _, mc := range conflictCols {
+					delTs := nextTs
+					linkTs, linkErr := upsertSyncCollectionLinkTx(ctx, tx, mc.colID, conflictID, mc.addedAt, &delTs, nextTs, boundDeviceID)
+					if linkErr != nil {
+						return "", linkErr
+					}
+					if err := enqueueOutboxTx(ctx, tx, syncproto.EntityTypeCollectionItem, syncproto.MakeCollectionItemEntityID(mc.colID, conflictID), linkTs); err != nil {
+						return "", err
+					}
+				}
+			}
+			if idSyncable {
+				for _, mc := range conflictCols {
+					var targetAddedAt int64
+					if scanErr := tx.QueryRowContext(ctx,
+						`SELECT added_at FROM collection_items WHERE collection_id = ? AND item_id = ?`,
+						mc.colID, id,
+					).Scan(&targetAddedAt); scanErr != nil {
+						targetAddedAt = mc.addedAt
+					}
+					linkTs, linkErr := upsertSyncCollectionLinkTx(ctx, tx, mc.colID, id, targetAddedAt, nil, nextTs, boundDeviceID)
+					if linkErr != nil {
+						return "", linkErr
+					}
+					if err := enqueueOutboxTx(ctx, tx, syncproto.EntityTypeCollectionItem, syncproto.MakeCollectionItemEntityID(mc.colID, id), linkTs); err != nil {
+						return "", err
+					}
+				}
+			}
 		}
 	}
 
@@ -205,7 +378,7 @@ func (s *SQLiteStore) UpdateItemText(
 		    updated_at = ?
 		WHERE id = ? AND deleted_at IS NULL`,
 		newText, utf8.RuneCountInString(newText), newFormat.ByteSize, newHash,
-		string(newType), newMeta, conflictPinned, nowMs, id,
+		string(newType), newMeta, conflictPinned, nextTs, id,
 	); err != nil {
 		return "", err
 	}
@@ -215,6 +388,11 @@ func (s *SQLiteStore) UpdateItemText(
 	}
 	if err := insertFormatsTx(ctx, tx, id, []FormatRecord{newFormat}); err != nil {
 		return "", err
+	}
+	if bound && idSyncable {
+		if err := enqueueOutboxTx(ctx, tx, syncproto.EntityTypeClipItem, id, nextTs); err != nil {
+			return "", err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return "", err
@@ -227,25 +405,107 @@ func (s *SQLiteStore) SetPinned(ctx context.Context, id string, pinned bool, now
 	if pinned {
 		val = 1
 	}
-	_, err := s.writeDB.ExecContext(ctx,
+
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var prevUpdated int64
+	var pType, appID string
+	err = tx.QueryRowContext(ctx,
+		`SELECT updated_at, primary_type, source_app_id FROM clip_items WHERE id = ? AND deleted_at IS NULL`,
+		id,
+	).Scan(&prevUpdated, &pType, &appID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+
+	nextTs := monotonicNextTs(nowMs, prevUpdated)
+	if _, err := tx.ExecContext(ctx,
 		`UPDATE clip_items SET is_pinned = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL`,
-		val, nowMs, id,
-	)
-	return err
+		val, nextTs, id,
+	); err != nil {
+		return err
+	}
+	if bound, _ := getSyncBoundDeviceTx(ctx, tx); bound && isSyncableItem(pType, appID) {
+		if err := enqueueOutboxTx(ctx, tx, syncproto.EntityTypeClipItem, id, nextTs); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *SQLiteStore) TouchCopiedAt(ctx context.Context, id string, nowMs int64) error {
-	_, err := s.writeDB.ExecContext(ctx,
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var prevUpdated int64
+	var pType, appID string
+	err = tx.QueryRowContext(ctx,
+		`SELECT updated_at, primary_type, source_app_id FROM clip_items WHERE id = ? AND deleted_at IS NULL`,
+		id,
+	).Scan(&prevUpdated, &pType, &appID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+
+	nextTs := monotonicNextTs(nowMs, prevUpdated)
+	if _, err := tx.ExecContext(ctx,
 		`UPDATE clip_items SET last_copied_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL`,
-		nowMs, nowMs, id,
-	)
-	return err
+		nowMs, nextTs, id,
+	); err != nil {
+		return err
+	}
+	if bound, _ := getSyncBoundDeviceTx(ctx, tx); bound && isSyncableItem(pType, appID) {
+		if err := enqueueOutboxTx(ctx, tx, syncproto.EntityTypeClipItem, id, nextTs); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *SQLiteStore) SoftDeleteItem(ctx context.Context, id string, nowMs int64) error {
-	_, err := s.writeDB.ExecContext(ctx,
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var prevUpdated int64
+	var pType, appID string
+	err = tx.QueryRowContext(ctx,
+		`SELECT updated_at, primary_type, source_app_id FROM clip_items WHERE id = ? AND deleted_at IS NULL`,
+		id,
+	).Scan(&prevUpdated, &pType, &appID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+
+	nextTs := monotonicNextTs(nowMs, prevUpdated)
+	if _, err := tx.ExecContext(ctx,
 		`UPDATE clip_items SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL`,
-		nowMs, nowMs, id,
-	)
-	return err
+		nextTs, nextTs, id,
+	); err != nil {
+		return err
+	}
+	if bound, _ := getSyncBoundDeviceTx(ctx, tx); bound && isSyncableItem(pType, appID) {
+		if err := enqueueOutboxTx(ctx, tx, syncproto.EntityTypeClipItem, id, nextTs); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }

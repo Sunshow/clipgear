@@ -1,0 +1,394 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"strconv"
+	"strings"
+
+	"clipgear/pkg/model"
+	"clipgear/pkg/syncproto"
+)
+
+const (
+	syncMetaBoundServerURL     = "bound_server_url"
+	syncMetaBoundUserID        = "bound_user_id"
+	syncMetaBoundUsername      = "bound_username"
+	syncMetaBoundDeviceID      = "bound_device_id"
+	syncMetaLastBoundServerURL = "last_bound_server_url"
+	syncMetaLastBoundUserID    = "last_bound_user_id"
+	syncMetaLastBoundUsername  = "last_bound_username"
+	syncMetaVaultEpoch         = "vault_epoch"
+	syncMetaLastPulledSeq      = "last_pulled_seq"
+	syncMetaLastSyncAt         = "last_sync_at"
+	syncMetaInitialSyncDone    = "initial_sync_done"
+)
+
+func monotonicNextTs(nowMs, prevUpdated int64) int64 {
+	if prevUpdated+1 > nowMs {
+		return prevUpdated + 1
+	}
+	return nowMs
+}
+
+func putSyncMetaTx(ctx context.Context, tx *sql.Tx, key, value string) error {
+	_, err := tx.ExecContext(ctx,
+		`INSERT INTO sync_meta(key, value) VALUES (?, ?)
+		 ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+		key, value,
+	)
+	return err
+}
+
+func getSyncBoundDeviceTx(ctx context.Context, tx *sql.Tx) (bound bool, deviceID string) {
+	rows, err := tx.QueryContext(ctx,
+		`SELECT key, value FROM sync_meta WHERE key IN (?, ?)`,
+		syncMetaBoundUserID, syncMetaBoundDeviceID,
+	)
+	if err != nil {
+		return false, ""
+	}
+	defer rows.Close()
+
+	var userID string
+	for rows.Next() {
+		var k, v string
+		if err := rows.Scan(&k, &v); err != nil {
+			return false, ""
+		}
+		switch k {
+		case syncMetaBoundUserID:
+			userID = v
+		case syncMetaBoundDeviceID:
+			deviceID = v
+		}
+	}
+	if userID == "" {
+		return false, ""
+	}
+	return true, deviceID
+}
+
+func isSyncableItem(primaryType string, sourceAppID string) bool {
+	if primaryType == "" {
+		return false
+	}
+	if model.PrimaryType(primaryType) == model.TypeFile {
+		return false
+	}
+	if sourceAppID == model.BenchmarkAppBundleID {
+		return false
+	}
+	return true
+}
+
+func isSyncableItemByIDTx(ctx context.Context, tx *sql.Tx, itemID string) (exists bool, syncable bool, err error) {
+	var pType, appID string
+	err = tx.QueryRowContext(ctx,
+		`SELECT primary_type, source_app_id FROM clip_items WHERE id = ? AND deleted_at IS NULL`,
+		itemID,
+	).Scan(&pType, &appID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, false, nil
+	}
+	if err != nil {
+		return false, false, err
+	}
+	return true, isSyncableItem(pType, appID), nil
+}
+
+func enqueueOutboxTx(ctx context.Context, tx *sql.Tx, entityType, entityID string, queuedAt int64) error {
+	_, err := tx.ExecContext(ctx,
+		`INSERT OR REPLACE INTO sync_outbox(entity_type, entity_id, queued_at) VALUES (?, ?, ?)`,
+		entityType, entityID, queuedAt,
+	)
+	return err
+}
+
+func upsertSyncCollectionLinkTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	colID, itemID string,
+	addedAt int64,
+	deletedAt *int64,
+	candidateTs int64,
+	originDeviceID string,
+) (int64, error) {
+	nextTs := candidateTs
+	var prevAdded, prevUpdated int64
+	err := tx.QueryRowContext(ctx,
+		`SELECT added_at, updated_at FROM sync_collection_links WHERE collection_id = ? AND item_id = ?`,
+		colID, itemID,
+	).Scan(&prevAdded, &prevUpdated)
+	if err == nil {
+		nextTs = monotonicNextTs(candidateTs, prevUpdated)
+		if addedAt <= 0 {
+			addedAt = prevAdded
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return 0, err
+	}
+	if addedAt <= 0 {
+		addedAt = nextTs
+	}
+
+	var delVal any
+	if deletedAt != nil {
+		delTs := *deletedAt
+		if nextTs > delTs {
+			delTs = nextTs
+		}
+		delVal = delTs
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO sync_collection_links(collection_id, item_id, added_at, deleted_at, updated_at, origin_device_id)
+		VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT(collection_id, item_id) DO UPDATE SET
+			added_at = excluded.added_at,
+			deleted_at = excluded.deleted_at,
+			updated_at = excluded.updated_at,
+			origin_device_id = excluded.origin_device_id`,
+		colID, itemID, addedAt, delVal, nextTs, originDeviceID,
+	); err != nil {
+		return 0, err
+	}
+	return nextTs, nil
+}
+
+func (s *SQLiteStore) GetSyncBinding(ctx context.Context) (*SyncBinding, error) {
+	rows, err := s.readDB.QueryContext(ctx, `SELECT key, value FROM sync_meta`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	b := &SyncBinding{}
+	for rows.Next() {
+		var k, v string
+		if err := rows.Scan(&k, &v); err != nil {
+			return nil, err
+		}
+		switch k {
+		case syncMetaBoundServerURL:
+			b.BoundServerURL = v
+		case syncMetaBoundUserID:
+			b.BoundUserID = v
+		case syncMetaBoundUsername:
+			b.BoundUsername = v
+		case syncMetaBoundDeviceID:
+			b.BoundDeviceID = v
+		case syncMetaLastBoundServerURL:
+			b.LastBoundServerURL = v
+		case syncMetaLastBoundUserID:
+			b.LastBoundUserID = v
+		case syncMetaLastBoundUsername:
+			b.LastBoundUsername = v
+		case syncMetaVaultEpoch:
+			if n, convErr := strconv.Atoi(v); convErr == nil {
+				b.VaultEpoch = n
+			}
+		case syncMetaLastPulledSeq:
+			if n, convErr := strconv.ParseInt(v, 10, 64); convErr == nil {
+				b.LastPulledSeq = n
+			}
+		case syncMetaLastSyncAt:
+			if n, convErr := strconv.ParseInt(v, 10, 64); convErr == nil {
+				b.LastSyncAt = n
+			}
+		case syncMetaInitialSyncDone:
+			b.InitialSyncDone = v == "1" || strings.EqualFold(v, "true")
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
+func (s *SQLiteStore) BindSyncAccount(
+	ctx context.Context,
+	serverURL, userID, username, deviceID string,
+	epoch int,
+	nowMs int64,
+) error {
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	metaEntries := [][2]string{
+		{syncMetaBoundServerURL, serverURL},
+		{syncMetaBoundUserID, userID},
+		{syncMetaBoundUsername, username},
+		{syncMetaBoundDeviceID, deviceID},
+		{syncMetaLastBoundServerURL, serverURL},
+		{syncMetaLastBoundUserID, userID},
+		{syncMetaLastBoundUsername, username},
+		{syncMetaVaultEpoch, strconv.Itoa(epoch)},
+		{syncMetaLastPulledSeq, "0"},
+		{syncMetaLastSyncAt, "0"},
+		{syncMetaInitialSyncDone, "0"},
+	}
+	for _, kv := range metaEntries {
+		if err := putSyncMetaTx(ctx, tx, kv[0], kv[1]); err != nil {
+			return err
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM sync_outbox`); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM synced_blobs WHERE vault_epoch != ?`, epoch); err != nil {
+		return err
+	}
+
+	if deviceID != "" {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE clip_items SET device_id = ? WHERE deleted_at IS NULL AND device_id = ''`,
+			deviceID,
+		); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE collections SET origin_device_id = ? WHERE deleted_at IS NULL AND origin_device_id = ''`,
+			deviceID,
+		); err != nil {
+			return err
+		}
+	}
+
+	if err := enqueueAllSyncableLocalEntitiesTx(ctx, tx, deviceID, nowMs); err != nil {
+		return err
+	}
+
+	return tx.Commit()
+}
+
+func enqueueAllSyncableLocalEntitiesTx(ctx context.Context, tx *sql.Tx, deviceID string, nowMs int64) error {
+	// 1. 扫描所有存活且可同步的 clip_items
+	itemRows, err := tx.QueryContext(ctx, `
+		SELECT id FROM clip_items
+		WHERE deleted_at IS NULL
+		  AND primary_type != ?
+		  AND source_app_id != ?
+		ORDER BY seq ASC`,
+		string(model.TypeFile), model.BenchmarkAppBundleID,
+	)
+	if err != nil {
+		return err
+	}
+	var itemIDs []string
+	for itemRows.Next() {
+		var id string
+		if err := itemRows.Scan(&id); err != nil {
+			_ = itemRows.Close()
+			return err
+		}
+		itemIDs = append(itemIDs, id)
+	}
+	if err := itemRows.Err(); err != nil {
+		_ = itemRows.Close()
+		return err
+	}
+	_ = itemRows.Close()
+
+	for _, id := range itemIDs {
+		if err := enqueueOutboxTx(ctx, tx, syncproto.EntityTypeClipItem, id, nowMs); err != nil {
+			return err
+		}
+	}
+
+	// 2. 扫描所有存活的 collections
+	colRows, err := tx.QueryContext(ctx, `
+		SELECT id FROM collections
+		WHERE deleted_at IS NULL
+		ORDER BY sort_order ASC, created_at ASC`,
+	)
+	if err != nil {
+		return err
+	}
+	var colIDs []string
+	for colRows.Next() {
+		var id string
+		if err := colRows.Scan(&id); err != nil {
+			_ = colRows.Close()
+			return err
+		}
+		colIDs = append(colIDs, id)
+	}
+	if err := colRows.Err(); err != nil {
+		_ = colRows.Close()
+		return err
+	}
+	_ = colRows.Close()
+
+	for _, cid := range colIDs {
+		if err := enqueueOutboxTx(ctx, tx, syncproto.EntityTypeCollection, cid, nowMs); err != nil {
+			return err
+		}
+	}
+
+	// 3. 扫描所有双端均存活且条目可同步的 collection_items，镜像写入 sync_collection_links 并入队
+	type activeLink struct {
+		colID   string
+		itemID  string
+		addedAt int64
+	}
+	linkRows, err := tx.QueryContext(ctx, `
+		SELECT ci.collection_id, ci.item_id, ci.added_at
+		FROM collection_items ci
+		JOIN collections c ON c.id = ci.collection_id AND c.deleted_at IS NULL
+		JOIN clip_items i ON i.id = ci.item_id AND i.deleted_at IS NULL
+		WHERE i.primary_type != ?
+		  AND i.source_app_id != ?`,
+		string(model.TypeFile), model.BenchmarkAppBundleID,
+	)
+	if err != nil {
+		return err
+	}
+	var links []activeLink
+	for linkRows.Next() {
+		var l activeLink
+		if err := linkRows.Scan(&l.colID, &l.itemID, &l.addedAt); err != nil {
+			_ = linkRows.Close()
+			return err
+		}
+		links = append(links, l)
+	}
+	if err := linkRows.Err(); err != nil {
+		_ = linkRows.Close()
+		return err
+	}
+	_ = linkRows.Close()
+
+	for _, l := range links {
+		linkTs := l.addedAt
+		if nowMs > linkTs {
+			linkTs = nowMs
+		}
+		if _, err := upsertSyncCollectionLinkTx(ctx, tx, l.colID, l.itemID, l.addedAt, nil, linkTs, deviceID); err != nil {
+			return err
+		}
+		if err := enqueueOutboxTx(ctx, tx, syncproto.EntityTypeCollectionItem, syncproto.MakeCollectionItemEntityID(l.colID, l.itemID), nowMs); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *SQLiteStore) CountOutbox(ctx context.Context) (int64, error) {
+	var count int64
+	err := s.readDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM sync_outbox`).Scan(&count)
+	return count, err
+}
+
+func (s *SQLiteStore) AckOutboxItem(ctx context.Context, seq int64, entityType, entityID string) error {
+	_, err := s.writeDB.ExecContext(ctx,
+		`DELETE FROM sync_outbox WHERE seq = ? AND entity_type = ? AND entity_id = ?`,
+		seq, entityType, entityID,
+	)
+	return err
+}

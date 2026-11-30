@@ -6,6 +6,7 @@ import (
 	"os"
 
 	"clipgear/pkg/model"
+	"clipgear/pkg/syncproto"
 )
 
 var _ Store = (*SQLiteStore)(nil)
@@ -19,14 +20,74 @@ AND NOT EXISTS (
 )`
 
 func (s *SQLiteStore) ClearUnprotectedHistory(ctx context.Context, nowMs int64) (int64, error) {
-	res, err := s.writeDB.ExecContext(ctx,
-		`UPDATE clip_items SET deleted_at = ?, updated_at = ? WHERE deleted_at IS NULL AND `+unprotectedFilterSQL,
-		nowMs, nowMs,
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	type clearCandidate struct {
+		id          string
+		prevUpdated int64
+		primaryType string
+		sourceAppID string
+	}
+	rows, err := tx.QueryContext(ctx,
+		`SELECT id, updated_at, primary_type, source_app_id
+		 FROM clip_items
+		 WHERE deleted_at IS NULL AND `+unprotectedFilterSQL,
 	)
 	if err != nil {
 		return 0, err
 	}
-	return res.RowsAffected()
+	var candidates []clearCandidate
+	for rows.Next() {
+		var c clearCandidate
+		if scanErr := rows.Scan(&c.id, &c.prevUpdated, &c.primaryType, &c.sourceAppID); scanErr != nil {
+			_ = rows.Close()
+			return 0, scanErr
+		}
+		candidates = append(candidates, c)
+	}
+	if rowsErr := rows.Err(); rowsErr != nil {
+		_ = rows.Close()
+		return 0, rowsErr
+	}
+	_ = rows.Close()
+
+	if len(candidates) == 0 {
+		if err := tx.Commit(); err != nil {
+			return 0, err
+		}
+		return 0, nil
+	}
+
+	bound, _ := getSyncBoundDeviceTx(ctx, tx)
+	stmtUpdate, err := tx.PrepareContext(ctx,
+		`UPDATE clip_items SET deleted_at = ?, updated_at = ? WHERE id = ?`,
+	)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = stmtUpdate.Close() }()
+
+	for _, c := range candidates {
+		nextTs := monotonicNextTs(nowMs, c.prevUpdated)
+		if _, err := stmtUpdate.ExecContext(ctx, nextTs, nextTs, c.id); err != nil {
+			return 0, err
+		}
+		if bound && isSyncableItem(c.primaryType, c.sourceAppID) {
+			if err := enqueueOutboxTx(ctx, tx, syncproto.EntityTypeClipItem, c.id, nextTs); err != nil {
+				return 0, err
+			}
+		}
+	}
+	_ = stmtUpdate.Close()
+
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return int64(len(candidates)), nil
 }
 
 func (s *SQLiteStore) RunRetentionAndPurge(
@@ -42,10 +103,11 @@ func (s *SQLiteStore) RunRetentionAndPurge(
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	// 本地自动过期淘汰仅释放当前设备空间，绝不入队 sync_outbox
 	if retentionDays > 0 {
 		cutoffMs := nowMs - int64(retentionDays)*24*3600*1000
 		if _, err := tx.ExecContext(ctx,
-			`UPDATE clip_items SET deleted_at = ?, updated_at = ?
+			`UPDATE clip_items SET deleted_at = ?, updated_at = MAX(?, updated_at + 1)
 			 WHERE deleted_at IS NULL AND last_copied_at < ? AND `+unprotectedFilterSQL,
 			nowMs, nowMs, cutoffMs,
 		); err != nil {
@@ -55,7 +117,7 @@ func (s *SQLiteStore) RunRetentionAndPurge(
 
 	if maxItems > 0 {
 		if _, err := tx.ExecContext(ctx, `
-			UPDATE clip_items SET deleted_at = ?, updated_at = ?
+			UPDATE clip_items SET deleted_at = ?, updated_at = MAX(?, updated_at + 1)
 			WHERE id IN (
 				SELECT id FROM clip_items
 				WHERE deleted_at IS NULL AND `+unprotectedFilterSQL+`
@@ -68,11 +130,18 @@ func (s *SQLiteStore) RunRetentionAndPurge(
 		}
 	}
 
+	// 物理清理墓碑时保留仍在 sync_outbox 待推送的墓碑行
 	if tombstoneTTLms > 0 {
 		purgeCutoff := nowMs - tombstoneTTLms
-		if _, err := tx.ExecContext(ctx,
-			`DELETE FROM clip_items WHERE deleted_at IS NOT NULL AND deleted_at < ?`,
-			purgeCutoff,
+		if _, err := tx.ExecContext(ctx, `
+			DELETE FROM clip_items
+			WHERE deleted_at IS NOT NULL
+			  AND deleted_at < ?
+			  AND NOT EXISTS (
+			      SELECT 1 FROM sync_outbox o
+			      WHERE o.entity_type = ? AND o.entity_id = clip_items.id
+			  )`,
+			purgeCutoff, syncproto.EntityTypeClipItem,
 		); err != nil {
 			return nil, err
 		}

@@ -35,9 +35,24 @@ type UpsertRecord struct {
 	Formats       []FormatRecord
 }
 
+type SyncBinding struct {
+	BoundServerURL     string
+	BoundUserID        string
+	BoundUsername      string
+	BoundDeviceID      string
+	LastBoundServerURL string
+	LastBoundUserID    string
+	LastBoundUsername  string
+	VaultEpoch         int
+	LastPulledSeq      int64
+	LastSyncAt         int64
+	InitialSyncDone    bool
+}
+
 type Store interface {
 	UpsertClipItem(ctx context.Context, rec UpsertRecord) (itemID string, isDuplicate bool, err error)
 	UpdateThumbReady(ctx context.Context, itemID string, previewMetaJSON string) error
+	MarkRemoteThumbReady(ctx context.Context, itemID string) error
 	ListItems(ctx context.Context, q model.ListQuery, todayStartMs int64) (*model.ListResult, error)
 	GetItemByID(ctx context.Context, id string) (*model.ClipItemDetail, []FormatRecord, error)
 	UpdateItemText(ctx context.Context, id string, newText string, newHash string, newType model.PrimaryType, newMeta string, newFormat FormatRecord, nowMs int64) (survivingID string, err error)
@@ -51,6 +66,11 @@ type Store interface {
 	RenameCollection(ctx context.Context, id, name string, nowMs int64) error
 	DeleteCollection(ctx context.Context, id string, nowMs int64) error
 	SetItemCollections(ctx context.Context, itemID string, collectionIDs []string, nowMs int64) error
+
+	BindSyncAccount(ctx context.Context, serverURL, userID, username, deviceID string, epoch int, nowMs int64) error
+	GetSyncBinding(ctx context.Context) (*SyncBinding, error)
+	CountOutbox(ctx context.Context) (int64, error)
+	AckOutboxItem(ctx context.Context, seq int64, entityType, entityID string) error
 
 	ListRecentSourceApps(ctx context.Context, limit int) ([]model.SourceAppSummary, error)
 	GetStorageStats(ctx context.Context) (*model.StorageStats, error)
@@ -104,6 +124,10 @@ func OpenSQLiteStore(dbPath string) (*SQLiteStore, error) {
 	if _, err := writeDB.Exec(schemaDDL); err != nil {
 		_ = writeDB.Close()
 		return nil, fmt.Errorf("apply schema DDL: %w", err)
+	}
+	if err := ensureSchemaMigrations(writeDB); err != nil {
+		_ = writeDB.Close()
+		return nil, fmt.Errorf("apply schema migrations: %w", err)
 	}
 
 	readDB, err := sql.Open("sqlite", buildDSN(dbPath, true))
