@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"sort"
 	"strings"
@@ -1093,6 +1094,106 @@ func runRepoComplianceSuite(t *testing.T, newRepo func(t *testing.T) repo.Reposi
 		close(errCh)
 		for err := range errCh {
 			t.Fatalf("mixed concurrent stress error: %v", err)
+		}
+	})
+
+	t.Run("QuotaOverflowProtection_And_StrictBlobIDValidation", func(t *testing.T) {
+		ctx := context.Background()
+		r := newRepo(t)
+		nowMs := int64(1_700_000_700_000)
+
+		user, err := r.CreateUser(ctx, repo.CreateUserParams{
+			ID:           uuid.NewString(),
+			Username:     "overflow-guard-user",
+			PasswordHash: "hash",
+			QuotaBytes:   10_000,
+			NowMs:        nowMs,
+		})
+		if err != nil {
+			t.Fatalf("CreateUser: %v", err)
+		}
+		initTestVault(t, ctx, r, user.ID, nowMs)
+
+		// 1. Invalid blobId formats ("..", single char, multi-byte UTF-8, slash, >128 chars) must return ErrInvalidInput.
+		invalidIDs := []string{
+			"..",
+			".",
+			"a",
+			"中文blob",
+			"ab/cd",
+			"ab\\cd",
+			"ab.cd",
+			strings.Repeat("a", 129),
+		}
+		for _, badID := range invalidIDs {
+			if _, err := r.PrepareBlobUploads(ctx, user.ID, 1, []syncproto.PresignUploadItem{
+				{BlobID: badID, Kind: syncproto.BlobKindBlob, CipherBytes: 100},
+			}, nowMs); !errors.Is(err, repo.ErrInvalidInput) {
+				t.Fatalf("expected ErrInvalidInput for blobId=%q in PrepareBlobUploads, got %v", badID, err)
+			}
+			if _, err := r.PushEntities(ctx, user.ID, "dev-1", 1, []syncproto.PushEntityItem{
+				{
+					EntityType:      syncproto.EntityTypeClipItem,
+					EntityID:        "bad-blob-ref",
+					Ciphertext:      []byte("enc"),
+					BlobIDs:         []string{badID},
+					ClientUpdatedAt: nowMs,
+				},
+			}); !errors.Is(err, repo.ErrInvalidInput) {
+				t.Fatalf("expected ErrInvalidInput for blobId=%q in PushEntities, got %v", badID, err)
+			}
+		}
+
+		// Seed 500 bytes of UsedBytes so UsedBytes > 0 when testing math.MaxInt64 wraparound.
+		bSeed := makeBlobID("seed-500")
+		if _, err := r.PrepareBlobUploads(ctx, user.ID, 1, []syncproto.PresignUploadItem{
+			{BlobID: bSeed, Kind: syncproto.BlobKindBlob, CipherBytes: 500},
+		}, nowMs); err != nil {
+			t.Fatalf("PrepareBlobUploads seed: %v", err)
+		}
+		if _, err := r.ConfirmBlobUploads(ctx, user.ID, 1, []string{bSeed}, nowMs+10); err != nil {
+			t.Fatalf("ConfirmBlobUploads seed: %v", err)
+		}
+
+		// 2. Single item CipherBytes = math.MaxInt64 when UsedBytes = 500 must NOT wrap negative to bypass quota!
+		bHuge1 := makeBlobID("huge-maxint64")
+		if _, err := r.PrepareBlobUploads(ctx, user.ID, 1, []syncproto.PresignUploadItem{
+			{BlobID: bHuge1, Kind: syncproto.BlobKindBlob, CipherBytes: math.MaxInt64},
+		}, nowMs+20); !errors.Is(err, repo.ErrQuotaExceeded) {
+			t.Fatalf("expected ErrQuotaExceeded on CipherBytes=MaxInt64, got %v", err)
+		}
+
+		// 3. Even when QuotaBytes = math.MaxInt64, two items summing past MaxInt64 or UsedBytes + item > MaxInt64 must return ErrQuotaExceeded!
+		if _, err := r.SetUserQuota(ctx, user.ID, math.MaxInt64, nowMs+30); err != nil {
+			t.Fatalf("SetUserQuota MaxInt64: %v", err)
+		}
+		if _, err := r.PrepareBlobUploads(ctx, user.ID, 1, []syncproto.PresignUploadItem{
+			{BlobID: bHuge1, Kind: syncproto.BlobKindBlob, CipherBytes: math.MaxInt64},
+		}, nowMs+40); !errors.Is(err, repo.ErrQuotaExceeded) {
+			t.Fatalf("expected ErrQuotaExceeded when UsedBytes(500) + MaxInt64 overflows, got %v", err)
+		}
+
+		bHuge2 := makeBlobID("huge-part-a")
+		bHuge3 := makeBlobID("huge-part-b")
+		if _, err := r.PrepareBlobUploads(ctx, user.ID, 1, []syncproto.PresignUploadItem{
+			{BlobID: bHuge2, Kind: syncproto.BlobKindBlob, CipherBytes: math.MaxInt64 - 100},
+			{BlobID: bHuge3, Kind: syncproto.BlobKindBlob, CipherBytes: 200},
+		}, nowMs+50); !errors.Is(err, repo.ErrQuotaExceeded) {
+			t.Fatalf("expected ErrQuotaExceeded when multi-item batch sum overflows int64, got %v", err)
+		}
+
+		// 4. ConfirmBlobUploads overflow / quota guard when quota was lowered after PrepareBlobUploads.
+		bPending := makeBlobID("pending-before-quota-cut")
+		if _, err := r.PrepareBlobUploads(ctx, user.ID, 1, []syncproto.PresignUploadItem{
+			{BlobID: bPending, Kind: syncproto.BlobKindBlob, CipherBytes: math.MaxInt64 - 1000},
+		}, nowMs+60); err != nil {
+			t.Fatalf("PrepareBlobUploads before quota cut: %v", err)
+		}
+		if _, err := r.SetUserQuota(ctx, user.ID, 1000, nowMs+70); err != nil {
+			t.Fatalf("SetUserQuota 1000: %v", err)
+		}
+		if _, err := r.ConfirmBlobUploads(ctx, user.ID, 1, []string{bPending}, nowMs+80); !errors.Is(err, repo.ErrQuotaExceeded) {
+			t.Fatalf("expected ErrQuotaExceeded in ConfirmBlobUploads after quota reduction, got %v", err)
 		}
 	})
 }

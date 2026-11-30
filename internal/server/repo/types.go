@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -335,7 +336,44 @@ func isValidBlobKind(k string) bool {
 }
 
 func isValidBlobID(id string) bool {
-	return len(id) >= 2 && !strings.ContainsAny(id, "/\\ \t\r\n")
+	if len(id) < 2 || len(id) > 128 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		ch := id[i]
+		isDigit := ch >= '0' && ch <= '9'
+		isLower := ch >= 'a' && ch <= 'z'
+		isUpper := ch >= 'A' && ch <= 'Z'
+		if !isDigit && !isLower && !isUpper && ch != '_' && ch != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func addInt64Checked(a, b int64) (int64, bool) {
+	if a < 0 || b < 0 {
+		return 0, false
+	}
+	if a > math.MaxInt64-b {
+		return 0, false
+	}
+	return a + b, true
+}
+
+func exceedsQuota(quotaBytes, effectiveUsed, otherActivePending, batchUpload int64) bool {
+	if quotaBytes < 0 || effectiveUsed < 0 || otherActivePending < 0 || batchUpload < 0 {
+		return true
+	}
+	sum1, ok := addInt64Checked(effectiveUsed, otherActivePending)
+	if !ok {
+		return true
+	}
+	total, ok := addInt64Checked(sum1, batchUpload)
+	if !ok {
+		return true
+	}
+	return total > quotaBytes
 }
 
 func buildUploadS3Key(userID string, vaultEpoch int, kind, blobID string) string {

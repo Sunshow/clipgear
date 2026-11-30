@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -228,9 +229,9 @@ func (r *PostgresRepo) ConsumeInviteCode(ctx context.Context, code string, nowMs
 	tag, err := r.pool.Exec(ctx, `
 		UPDATE invite_codes
 		SET used_count = used_count + 1
-		WHERE code = $1
+		WHERE code = $1::text
 		  AND used_count < max_uses
-		  AND (expires_at IS NULL OR expires_at > $2)
+		  AND (expires_at IS NULL OR expires_at > $2::bigint)
 	`, trimmed, nowMs)
 	if err != nil {
 		return fmt.Errorf("consume invite code: %w", err)
@@ -331,9 +332,9 @@ func (r *PostgresRepo) RegisterUser(ctx context.Context, p RegisterUserParams) (
 		tag, err := tx.Exec(ctx, `
 			UPDATE invite_codes
 			SET used_count = used_count + 1
-			WHERE code = $1
+			WHERE code = $1::text
 			  AND used_count < max_uses
-			  AND (expires_at IS NULL OR expires_at > $2)
+			  AND (expires_at IS NULL OR expires_at > $2::bigint)
 		`, code, nowMs)
 		if err != nil {
 			return nil, nil, fmt.Errorf("consume invite in register tx: %w", err)
@@ -561,8 +562,8 @@ func (r *PostgresRepo) UpsertDeviceSession(ctx context.Context, p UpsertDevicePa
 			$8, $8, NULL
 		)
 		ON CONFLICT (user_id, device_id) DO UPDATE SET
-			device_name        = CASE WHEN $9 <> '' THEN $9 ELSE user_devices.device_name END,
-			platform           = CASE WHEN $10 <> '' THEN $10 ELSE user_devices.platform END,
+			device_name        = CASE WHEN $9::text <> '' THEN $9::text ELSE user_devices.device_name END,
+			platform           = CASE WHEN $10::text <> '' THEN $10::text ELSE user_devices.platform END,
 			refresh_token_hash = EXCLUDED.refresh_token_hash,
 			refresh_expires_at = EXCLUDED.refresh_expires_at,
 			last_ip            = EXCLUDED.last_ip,
@@ -645,11 +646,11 @@ func (r *PostgresRepo) RotateRefreshToken(ctx context.Context, p RotateRefreshPa
 
 	err = tx.QueryRow(ctx, `
 		UPDATE user_devices
-		SET refresh_token_hash = $3,
-		    refresh_expires_at = $4,
-		    last_seen_at       = $5,
-		    last_ip            = CASE WHEN $6 <> '' THEN $6 ELSE last_ip END
-		WHERE user_id = $1::uuid AND device_id = $2
+		SET refresh_token_hash = $3::text,
+		    refresh_expires_at = $4::bigint,
+		    last_seen_at       = $5::bigint,
+		    last_ip            = CASE WHEN $6::text <> '' THEN $6::text ELSE last_ip END
+		WHERE user_id = $1::uuid AND device_id = $2::text
 		RETURNING last_ip, last_seen_at
 	`, uid, devID, p.NewTokenHash, p.NewExpiresAt, nowMs, p.LastIP).Scan(&dev.LastIP, &dev.LastSeenAt)
 	if err != nil {
@@ -752,10 +753,10 @@ func (r *PostgresRepo) RevokeDevice(ctx context.Context, userID, deviceID string
 
 	tag, err := r.pool.Exec(ctx, `
 		UPDATE user_devices
-		SET revoked_at = COALESCE(revoked_at, $3),
+		SET revoked_at = COALESCE(revoked_at, $3::bigint),
 		    refresh_token_hash = '',
 		    refresh_expires_at = 0
-		WHERE user_id = $1::uuid AND device_id = $2
+		WHERE user_id = $1::uuid AND device_id = $2::text
 	`, uid, devID, nowMs)
 	if err != nil {
 		return fmt.Errorf("revoke device: %w", err)
@@ -1067,13 +1068,14 @@ func (r *PostgresRepo) PrepareBlobUploads(
 		SELECT blob_id, vault_epoch, kind, cipher_bytes, s3_key, status, created_at, updated_at
 		FROM sync_blobs
 		WHERE user_id = $1::uuid
-		  AND (blob_id = ANY($2) OR (status = 'pending' AND updated_at > $3))
+		  AND (blob_id = ANY($2::text[]) OR (status = 'pending' AND updated_at > $3::bigint))
 	`, uid, uniqueOrder, activePendingCutoff)
 	if err != nil {
 		return nil, fmt.Errorf("query existing blobs for prepare: %w", err)
 	}
 	existingByID := make(map[string]SyncBlob)
 	var otherActivePendingBytes int64
+	pendingOverflow := false
 	for rows.Next() {
 		var b SyncBlob
 		b.UserID = uid
@@ -1084,7 +1086,11 @@ func (r *PostgresRepo) PrepareBlobUploads(
 		if _, inReq := seenInReq[b.BlobID]; inReq {
 			existingByID[b.BlobID] = b
 		} else if b.Status == BlobStatusPending && b.UpdatedAt > activePendingCutoff {
-			otherActivePendingBytes += b.CipherBytes
+			if nextPending, ok := addInt64Checked(otherActivePendingBytes, b.CipherBytes); ok {
+				otherActivePendingBytes = nextPending
+			} else {
+				pendingOverflow = true
+			}
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -1092,6 +1098,9 @@ func (r *PostgresRepo) PrepareBlobUploads(
 		return nil, fmt.Errorf("iterate existing blobs: %w", err)
 	}
 	rows.Close()
+	if pendingOverflow {
+		return nil, ErrQuotaExceeded
+	}
 
 	var batchUploadBytes int64
 	var staleReadyReclaim int64
@@ -1102,13 +1111,24 @@ func (r *PostgresRepo) PrepareBlobUploads(
 			continue
 		}
 		if found && existing.Status == BlobStatusReady && existing.VaultEpoch != vaultEpoch {
-			staleReadyReclaim += existing.CipherBytes
+			if nextReclaim, ok := addInt64Checked(staleReadyReclaim, existing.CipherBytes); ok {
+				staleReadyReclaim = nextReclaim
+			} else {
+				staleReadyReclaim = math.MaxInt64
+			}
 		}
-		batchUploadBytes += reqItem.CipherBytes
+		if reqItem.CipherBytes > quotaBytes {
+			return nil, ErrQuotaExceeded
+		}
+		nextBatch, ok := addInt64Checked(batchUploadBytes, reqItem.CipherBytes)
+		if !ok {
+			return nil, ErrQuotaExceeded
+		}
+		batchUploadBytes = nextBatch
 	}
 
 	effectiveUsed := max(0, usedBytes-staleReadyReclaim)
-	if effectiveUsed+otherActivePendingBytes+batchUploadBytes > quotaBytes {
+	if exceedsQuota(quotaBytes, effectiveUsed, otherActivePendingBytes, batchUploadBytes) {
 		return nil, ErrQuotaExceeded
 	}
 
@@ -1240,7 +1260,7 @@ func (r *PostgresRepo) GetBlobsByIDs(ctx context.Context, userID string, vaultEp
 	rows, err := r.pool.Query(ctx, `
 		SELECT user_id::text, blob_id, vault_epoch, kind, cipher_bytes, s3_key, status, created_at, updated_at
 		FROM sync_blobs
-		WHERE user_id = $1::uuid AND vault_epoch = $2 AND blob_id = ANY($3)
+		WHERE user_id = $1::uuid AND vault_epoch = $2::int AND blob_id = ANY($3::text[])
 	`, uid, vaultEpoch, deduped)
 	if err != nil {
 		return nil, fmt.Errorf("query blobs by ids: %w", err)
@@ -1327,7 +1347,7 @@ func (r *PostgresRepo) ConfirmBlobUploads(
 	rows, err := tx.Query(ctx, `
 		SELECT blob_id, cipher_bytes, status
 		FROM sync_blobs
-		WHERE user_id = $1::uuid AND vault_epoch = $2 AND blob_id = ANY($3)
+		WHERE user_id = $1::uuid AND vault_epoch = $2::int AND blob_id = ANY($3::text[])
 		FOR UPDATE
 	`, uid, vaultEpoch, deduped)
 	if err != nil {
@@ -1335,6 +1355,7 @@ func (r *PostgresRepo) ConfirmBlobUploads(
 	}
 	foundSet := make(map[string]struct{}, len(deduped))
 	var addedBytes int64
+	addedOverflow := false
 	var pendingIDs []string
 	for rows.Next() {
 		var bid, status string
@@ -1345,7 +1366,13 @@ func (r *PostgresRepo) ConfirmBlobUploads(
 		}
 		foundSet[bid] = struct{}{}
 		if status == BlobStatusPending {
-			addedBytes += sz
+			if sz > quotaBytes {
+				addedOverflow = true
+			} else if nextAdded, ok := addInt64Checked(addedBytes, sz); ok {
+				addedBytes = nextAdded
+			} else {
+				addedOverflow = true
+			}
 			pendingIDs = append(pendingIDs, bid)
 		}
 	}
@@ -1365,22 +1392,30 @@ func (r *PostgresRepo) ConfirmBlobUploads(
 		return nil, &MissingBlobsError{MissingBlobIDs: sortedKeys(missing)}
 	}
 
-	if addedBytes > 0 && usedBytes+addedBytes > quotaBytes {
+	if addedOverflow {
 		return nil, ErrQuotaExceeded
+	}
+	var newUsedBytes int64
+	if addedBytes > 0 {
+		sumUsed, ok := addInt64Checked(usedBytes, addedBytes)
+		if !ok || sumUsed > quotaBytes {
+			return nil, ErrQuotaExceeded
+		}
+		newUsedBytes = sumUsed
 	}
 
 	if len(pendingIDs) > 0 {
 		if _, err := tx.Exec(ctx, `
 			UPDATE sync_blobs
-			SET status = 'ready', updated_at = $3
-			WHERE user_id = $1::uuid AND blob_id = ANY($2) AND status = 'pending'
+			SET status = 'ready', updated_at = $3::bigint
+			WHERE user_id = $1::uuid AND blob_id = ANY($2::text[]) AND status = 'pending'
 		`, uid, pendingIDs, nowMs); err != nil {
 			return nil, fmt.Errorf("transition pending blobs to ready: %w", err)
 		}
-		usedBytes += addedBytes
+		usedBytes = newUsedBytes
 		if _, err := tx.Exec(ctx, `
 			UPDATE users
-			SET used_bytes = $2, updated_at = $3
+			SET used_bytes = $2::bigint, updated_at = $3::bigint
 			WHERE id = $1::uuid
 		`, uid, usedBytes, nowMs); err != nil {
 			return nil, fmt.Errorf("increment user used_bytes: %w", err)
@@ -1428,7 +1463,7 @@ func (r *PostgresRepo) GetDownloadBlobs(ctx context.Context, userID string, vaul
 	rows, err := r.pool.Query(ctx, `
 		SELECT blob_id, s3_key
 		FROM sync_blobs
-		WHERE user_id = $1::uuid AND vault_epoch = $2 AND status = 'ready' AND blob_id = ANY($3)
+		WHERE user_id = $1::uuid AND vault_epoch = $2::int AND status = 'ready' AND blob_id = ANY($3::text[])
 	`, uid, vaultEpoch, deduped)
 	if err != nil {
 		return nil, fmt.Errorf("query ready download blobs: %w", err)
@@ -1480,8 +1515,8 @@ func (r *PostgresRepo) PushEntities(
 		}
 		if it.DeletedAt == nil {
 			for _, bid := range it.BlobIDs {
-				if bid == "" {
-					return nil, fmt.Errorf("%w: empty blobId in entity %q", ErrInvalidInput, it.EntityID)
+				if !isValidBlobID(bid) {
+					return nil, fmt.Errorf("%w: invalid blobId %q in entity %q", ErrInvalidInput, bid, it.EntityID)
 				}
 				requiredBlobsMap[bid] = struct{}{}
 			}
@@ -1518,7 +1553,7 @@ func (r *PostgresRepo) PushEntities(
 		rows, err := tx.Query(ctx, `
 			SELECT blob_id
 			FROM sync_blobs
-			WHERE user_id = $1::uuid AND vault_epoch = $2 AND status = 'ready' AND blob_id = ANY($3)
+			WHERE user_id = $1::uuid AND vault_epoch = $2::int AND status = 'ready' AND blob_id = ANY($3::text[])
 		`, uid, vaultEpoch, reqBlobSlice)
 		if err != nil {
 			return nil, fmt.Errorf("verify ready blobs for push: %w", err)
@@ -1609,7 +1644,7 @@ func (r *PostgresRepo) PushEntities(
 	var seqs []int64
 	if winCount > 0 {
 		seqs = make([]int64, 0, winCount)
-		seqRows, err := tx.Query(ctx, `SELECT nextval('sync_global_seq') FROM generate_series(1, $1)`, winCount)
+		seqRows, err := tx.Query(ctx, `SELECT nextval('sync_global_seq') FROM generate_series(1, $1::int)`, winCount)
 		if err != nil {
 			return nil, fmt.Errorf("allocate global seq batch: %w", err)
 		}
@@ -1789,11 +1824,11 @@ func (r *PostgresRepo) PullChanges(
 			       client_updated_at, deleted_at, origin_device_id, server_seq
 			FROM sync_entities
 			WHERE user_id = $1::uuid
-			  AND server_seq > $2
-			  AND server_seq <= $3
-			  AND origin_device_id <> $4
+			  AND server_seq > $2::bigint
+			  AND server_seq <= $3::bigint
+			  AND origin_device_id <> $4::text
 			ORDER BY server_seq ASC
-			LIMIT $5
+			LIMIT $5::int
 		`, uid, afterSeq, highSeq, excludeDev, limit+1)
 	} else {
 		rows, err = tx.Query(ctx, `
@@ -1801,10 +1836,10 @@ func (r *PostgresRepo) PullChanges(
 			       client_updated_at, deleted_at, origin_device_id, server_seq
 			FROM sync_entities
 			WHERE user_id = $1::uuid
-			  AND server_seq > $2
-			  AND server_seq <= $3
+			  AND server_seq > $2::bigint
+			  AND server_seq <= $3::bigint
 			ORDER BY server_seq ASC
-			LIMIT $4
+			LIMIT $4::int
 		`, uid, afterSeq, highSeq, limit+1)
 	}
 	if err != nil {
@@ -1884,144 +1919,46 @@ func (r *PostgresRepo) RunGarbageCollection(ctx context.Context, p GCParams) (*G
 	nowMs, pendingCutoff, readyCutoff, tombstoneCutoff := normalizeGCParams(p)
 	res := &GCResult{}
 
-	// 1. 清理超过 2h 的 pending 上传记录
-	pendRows, err := r.pool.Query(ctx, `
-		DELETE FROM sync_blobs
-		WHERE status = 'pending' AND updated_at < $1
-		RETURNING s3_key
-	`, pendingCutoff)
-	if err != nil {
-		return nil, fmt.Errorf("gc expired pending blobs: %w", err)
-	}
-	for pendRows.Next() {
-		var s3Key string
-		if err := pendRows.Scan(&s3Key); err != nil {
-			pendRows.Close()
-			return nil, fmt.Errorf("scan expired pending s3_key: %w", err)
-		}
-		res.ExpiredPendingCount++
-		if s3Key != "" {
-			res.DeletedS3Keys = append(res.DeletedS3Keys, s3Key)
-		}
-	}
-	if err := pendRows.Err(); err != nil {
-		pendRows.Close()
-		return nil, fmt.Errorf("iterate expired pending s3_keys: %w", err)
-	}
-	pendRows.Close()
-
-	// 2. 清理超期墓碑与孤儿 collection_item 并单调推进 min_retained_seq
-	entTx, err := r.pool.Begin(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("begin entity gc tx: %w", err)
-	}
-
-	var maxPurgedSeq int64
-	tombRows, err := entTx.Query(ctx, `
-		DELETE FROM sync_entities
-		WHERE deleted_at IS NOT NULL AND deleted_at < $1
-		RETURNING server_seq
-	`, tombstoneCutoff)
-	if err != nil {
-		_ = entTx.Rollback(ctx)
-		return nil, fmt.Errorf("gc expired tombstones: %w", err)
-	}
-	for tombRows.Next() {
-		var seq int64
-		if err := tombRows.Scan(&seq); err != nil {
-			tombRows.Close()
-			_ = entTx.Rollback(ctx)
-			return nil, fmt.Errorf("scan purged tombstone seq: %w", err)
-		}
-		res.PurgedTombstoneCount++
-		if seq > maxPurgedSeq {
-			maxPurgedSeq = seq
-		}
-	}
-	if err := tombRows.Err(); err != nil {
-		tombRows.Close()
-		_ = entTx.Rollback(ctx)
-		return nil, fmt.Errorf("iterate purged tombstone seqs: %w", err)
-	}
-	tombRows.Close()
-
-	orphanLinkRows, err := entTx.Query(ctx, `
-		DELETE FROM sync_entities ci
-		WHERE ci.entity_type = 'collection_item'
-		  AND ci.deleted_at IS NULL
-		  AND (
-		      strpos(ci.entity_id, ':') <= 1
-		      OR substring(ci.entity_id FROM strpos(ci.entity_id, ':') + 1) = ''
-		      OR NOT EXISTS (
-		          SELECT 1 FROM sync_entities col
-		          WHERE col.user_id = ci.user_id
-		            AND col.entity_type = 'collection'
-		            AND col.entity_id = left(ci.entity_id, strpos(ci.entity_id, ':') - 1)
-		            AND col.deleted_at IS NULL
-		      )
-		      OR NOT EXISTS (
-		          SELECT 1 FROM sync_entities itm
-		          WHERE itm.user_id = ci.user_id
-		            AND itm.entity_type = 'clip_item'
-		            AND itm.entity_id = substring(ci.entity_id FROM strpos(ci.entity_id, ':') + 1)
-		            AND itm.deleted_at IS NULL
-		      )
-		  )
-		RETURNING ci.server_seq
-	`)
-	if err != nil {
-		_ = entTx.Rollback(ctx)
-		return nil, fmt.Errorf("gc orphan collection_items: %w", err)
-	}
-	for orphanLinkRows.Next() {
-		var seq int64
-		if err := orphanLinkRows.Scan(&seq); err != nil {
-			orphanLinkRows.Close()
-			_ = entTx.Rollback(ctx)
-			return nil, fmt.Errorf("scan orphan link seq: %w", err)
-		}
-		res.OrphanLinkCount++
-		if seq > maxPurgedSeq {
-			maxPurgedSeq = seq
-		}
-	}
-	if err := orphanLinkRows.Err(); err != nil {
-		orphanLinkRows.Close()
-		_ = entTx.Rollback(ctx)
-		return nil, fmt.Errorf("iterate orphan link seqs: %w", err)
-	}
-	orphanLinkRows.Close()
-
-	if maxPurgedSeq > 0 {
-		if _, err := entTx.Exec(ctx, `
-			INSERT INTO server_meta (key, value)
-			VALUES ('min_retained_seq', $1)
-			ON CONFLICT (key) DO UPDATE
-			SET value = GREATEST(server_meta.value::bigint, EXCLUDED.value::bigint)::text
-		`, strconv.FormatInt(maxPurgedSeq, 10)); err != nil {
-			_ = entTx.Rollback(ctx)
-			return nil, fmt.Errorf("advance min_retained_seq: %w", err)
-		}
-	}
-
-	if err := entTx.QueryRow(ctx, `
-		SELECT COALESCE((SELECT value::bigint FROM server_meta WHERE key = 'min_retained_seq'), 0)
-	`).Scan(&res.MinRetainedSeq); err != nil {
-		_ = entTx.Rollback(ctx)
-		return nil, fmt.Errorf("read min_retained_seq: %w", err)
-	}
-	if err := entTx.Commit(ctx); err != nil {
-		return nil, fmt.Errorf("commit entity gc tx: %w", err)
-	}
-
-	// 3. 按候选用户逐个加 users FOR UPDATE 行锁，回收超过 24h 未被引用的 ready Blob 并归还 used_bytes
+	// 先筛选存在待清理记录的候选用户集合，再逐个在 users FOR UPDATE 行级排他锁保护下串行清理，
+	// 严格防止并发 PushEntities / ResetVault 下的过期快照误删存活关联或 40P01 锁顺序死锁。
 	candRows, err := r.pool.Query(ctx, `
-		SELECT DISTINCT user_id::text
-		FROM sync_blobs
-		WHERE status = 'ready' AND updated_at < $1
-	`, readyCutoff)
+		SELECT DISTINCT uid FROM (
+			SELECT user_id::text AS uid
+			FROM sync_blobs
+			WHERE (status = 'pending' AND updated_at < $1::bigint)
+			   OR (status = 'ready' AND updated_at < $2::bigint)
+			UNION
+			SELECT user_id::text AS uid
+			FROM sync_entities
+			WHERE deleted_at IS NOT NULL AND deleted_at < $3::bigint
+			UNION
+			SELECT ci.user_id::text AS uid
+			FROM sync_entities ci
+			WHERE ci.entity_type = 'collection_item'
+			  AND ci.deleted_at IS NULL
+			  AND (
+			      strpos(ci.entity_id, ':') <= 1
+			      OR substring(ci.entity_id FROM strpos(ci.entity_id, ':') + 1) = ''
+			      OR NOT EXISTS (
+			          SELECT 1 FROM sync_entities col
+			          WHERE col.user_id = ci.user_id
+			            AND col.entity_type = 'collection'
+			            AND col.entity_id = left(ci.entity_id, strpos(ci.entity_id, ':') - 1)
+			            AND col.deleted_at IS NULL
+			      )
+			      OR NOT EXISTS (
+			          SELECT 1 FROM sync_entities itm
+			          WHERE itm.user_id = ci.user_id
+			            AND itm.entity_type = 'clip_item'
+			            AND itm.entity_id = substring(ci.entity_id FROM strpos(ci.entity_id, ':') + 1)
+			            AND itm.deleted_at IS NULL
+			      )
+			  )
+		) cand
+		ORDER BY uid ASC
+	`, pendingCutoff, readyCutoff, tombstoneCutoff)
 	if err != nil {
-		return nil, fmt.Errorf("query candidate users for orphan blob gc: %w", err)
+		return nil, fmt.Errorf("query candidate users for gc: %w", err)
 	}
 	var candidateUsers []string
 	for candRows.Next() {
@@ -2042,83 +1979,221 @@ func (r *PostgresRepo) RunGarbageCollection(ctx context.Context, p GCParams) (*G
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		uTx, err := r.pool.Begin(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("begin user orphan blob gc tx: %w", err)
+		if err := r.gcSingleUser(ctx, uid, nowMs, pendingCutoff, readyCutoff, tombstoneCutoff, res); err != nil {
+			return nil, err
 		}
-
-		var curUsed int64
-		if err := uTx.QueryRow(ctx, `SELECT used_bytes FROM users WHERE id = $1::uuid FOR UPDATE`, uid).Scan(&curUsed); err != nil {
-			_ = uTx.Rollback(ctx)
-			if errors.Is(err, pgx.ErrNoRows) {
-				continue
-			}
-			return nil, fmt.Errorf("lock user %s for orphan blob gc: %w", uid, err)
-		}
-
-		delRows, err := uTx.Query(ctx, `
-			DELETE FROM sync_blobs b
-			WHERE b.user_id = $1::uuid
-			  AND b.status = 'ready'
-			  AND b.updated_at < $2
-			  AND NOT EXISTS (
-			      SELECT 1 FROM sync_entities e
-			      WHERE e.user_id = b.user_id
-			        AND e.deleted_at IS NULL
-			        AND b.blob_id = ANY(e.blob_ids)
-			  )
-			RETURNING b.cipher_bytes, b.s3_key
-		`, uid, readyCutoff)
-		if err != nil {
-			_ = uTx.Rollback(ctx)
-			return nil, fmt.Errorf("delete orphan ready blobs for user %s: %w", uid, err)
-		}
-
-		var userReclaimed int64
-		var userKeys []string
-		userCount := 0
-		for delRows.Next() {
-			var sz int64
-			var s3Key string
-			if err := delRows.Scan(&sz, &s3Key); err != nil {
-				delRows.Close()
-				_ = uTx.Rollback(ctx)
-				return nil, fmt.Errorf("scan deleted orphan blob: %w", err)
-			}
-			userCount++
-			userReclaimed += sz
-			if s3Key != "" {
-				userKeys = append(userKeys, s3Key)
-			}
-		}
-		if err := delRows.Err(); err != nil {
-			delRows.Close()
-			_ = uTx.Rollback(ctx)
-			return nil, fmt.Errorf("iterate deleted orphan blobs: %w", err)
-		}
-		delRows.Close()
-
-		if userReclaimed > 0 {
-			if _, err := uTx.Exec(ctx, `
-				UPDATE users
-				SET used_bytes = GREATEST(0, used_bytes - $2), updated_at = $3
-				WHERE id = $1::uuid
-			`, uid, userReclaimed, nowMs); err != nil {
-				_ = uTx.Rollback(ctx)
-				return nil, fmt.Errorf("refund user %s used_bytes: %w", uid, err)
-			}
-		}
-
-		if err := uTx.Commit(ctx); err != nil {
-			return nil, fmt.Errorf("commit user %s orphan blob gc tx: %w", uid, err)
-		}
-
-		res.OrphanBlobCount += userCount
-		res.ReclaimedBytes += userReclaimed
-		res.DeletedS3Keys = append(res.DeletedS3Keys, userKeys...)
 	}
 
+	minSeq, err := r.GetMinRetainedSeq(ctx)
+	if err != nil {
+		return nil, err
+	}
+	res.MinRetainedSeq = minSeq
 	return res, nil
+}
+
+func (r *PostgresRepo) gcSingleUser(
+	ctx context.Context,
+	uid string,
+	nowMs, pendingCutoff, readyCutoff, tombstoneCutoff int64,
+	res *GCResult,
+) error {
+	uTx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin user %s gc tx: %w", uid, err)
+	}
+	defer func() { _ = uTx.Rollback(ctx) }()
+
+	var curUsed int64
+	if err := uTx.QueryRow(ctx, `SELECT used_bytes FROM users WHERE id = $1::uuid FOR UPDATE`, uid).Scan(&curUsed); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		return fmt.Errorf("lock user %s for gc: %w", uid, err)
+	}
+
+	var maxPurgedSeq int64
+	tombCount := 0
+	tombRows, err := uTx.Query(ctx, `
+		DELETE FROM sync_entities
+		WHERE user_id = $1::uuid
+		  AND deleted_at IS NOT NULL
+		  AND deleted_at < $2::bigint
+		RETURNING server_seq
+	`, uid, tombstoneCutoff)
+	if err != nil {
+		return fmt.Errorf("gc expired tombstones for user %s: %w", uid, err)
+	}
+	for tombRows.Next() {
+		var seq int64
+		if err := tombRows.Scan(&seq); err != nil {
+			tombRows.Close()
+			return fmt.Errorf("scan purged tombstone seq: %w", err)
+		}
+		tombCount++
+		if seq > maxPurgedSeq {
+			maxPurgedSeq = seq
+		}
+	}
+	if err := tombRows.Err(); err != nil {
+		tombRows.Close()
+		return fmt.Errorf("iterate purged tombstone seqs: %w", err)
+	}
+	tombRows.Close()
+
+	orphanLinkCount := 0
+	orphanLinkRows, err := uTx.Query(ctx, `
+		DELETE FROM sync_entities ci
+		WHERE ci.user_id = $1::uuid
+		  AND ci.entity_type = 'collection_item'
+		  AND ci.deleted_at IS NULL
+		  AND (
+		      strpos(ci.entity_id, ':') <= 1
+		      OR substring(ci.entity_id FROM strpos(ci.entity_id, ':') + 1) = ''
+		      OR NOT EXISTS (
+		          SELECT 1 FROM sync_entities col
+		          WHERE col.user_id = ci.user_id
+		            AND col.entity_type = 'collection'
+		            AND col.entity_id = left(ci.entity_id, strpos(ci.entity_id, ':') - 1)
+		            AND col.deleted_at IS NULL
+		      )
+		      OR NOT EXISTS (
+		          SELECT 1 FROM sync_entities itm
+		          WHERE itm.user_id = ci.user_id
+		            AND itm.entity_type = 'clip_item'
+		            AND itm.entity_id = substring(ci.entity_id FROM strpos(ci.entity_id, ':') + 1)
+		            AND itm.deleted_at IS NULL
+		      )
+		  )
+		RETURNING ci.server_seq
+	`, uid)
+	if err != nil {
+		return fmt.Errorf("gc orphan collection_items for user %s: %w", uid, err)
+	}
+	for orphanLinkRows.Next() {
+		var seq int64
+		if err := orphanLinkRows.Scan(&seq); err != nil {
+			orphanLinkRows.Close()
+			return fmt.Errorf("scan orphan link seq: %w", err)
+		}
+		orphanLinkCount++
+		if seq > maxPurgedSeq {
+			maxPurgedSeq = seq
+		}
+	}
+	if err := orphanLinkRows.Err(); err != nil {
+		orphanLinkRows.Close()
+		return fmt.Errorf("iterate orphan link seqs: %w", err)
+	}
+	orphanLinkRows.Close()
+
+	if maxPurgedSeq > 0 {
+		if _, err := uTx.Exec(ctx, `
+			INSERT INTO server_meta (key, value)
+			VALUES ('min_retained_seq', $1::text)
+			ON CONFLICT (key) DO UPDATE
+			SET value = GREATEST(server_meta.value::bigint, EXCLUDED.value::bigint)::text
+		`, strconv.FormatInt(maxPurgedSeq, 10)); err != nil {
+			return fmt.Errorf("advance min_retained_seq: %w", err)
+		}
+	}
+
+	pendingCount := 0
+	var userKeys []string
+	pendRows, err := uTx.Query(ctx, `
+		DELETE FROM sync_blobs
+		WHERE user_id = $1::uuid
+		  AND status = 'pending'
+		  AND updated_at < $2::bigint
+		RETURNING s3_key
+	`, uid, pendingCutoff)
+	if err != nil {
+		return fmt.Errorf("gc expired pending blobs for user %s: %w", uid, err)
+	}
+	for pendRows.Next() {
+		var s3Key string
+		if err := pendRows.Scan(&s3Key); err != nil {
+			pendRows.Close()
+			return fmt.Errorf("scan expired pending s3_key: %w", err)
+		}
+		pendingCount++
+		if s3Key != "" {
+			userKeys = append(userKeys, s3Key)
+		}
+	}
+	if err := pendRows.Err(); err != nil {
+		pendRows.Close()
+		return fmt.Errorf("iterate expired pending s3_keys: %w", err)
+	}
+	pendRows.Close()
+
+	delRows, err := uTx.Query(ctx, `
+		DELETE FROM sync_blobs b
+		WHERE b.user_id = $1::uuid
+		  AND b.status = 'ready'
+		  AND b.updated_at < $2::bigint
+		  AND NOT EXISTS (
+		      SELECT 1 FROM sync_entities e
+		      WHERE e.user_id = b.user_id
+		        AND e.deleted_at IS NULL
+		        AND b.blob_id = ANY(e.blob_ids)
+		  )
+		RETURNING b.cipher_bytes, b.s3_key
+	`, uid, readyCutoff)
+	if err != nil {
+		return fmt.Errorf("delete orphan ready blobs for user %s: %w", uid, err)
+	}
+
+	var userReclaimed int64
+	orphanBlobCount := 0
+	for delRows.Next() {
+		var sz int64
+		var s3Key string
+		if err := delRows.Scan(&sz, &s3Key); err != nil {
+			delRows.Close()
+			return fmt.Errorf("scan deleted orphan blob: %w", err)
+		}
+		orphanBlobCount++
+		if nextReclaimed, ok := addInt64Checked(userReclaimed, sz); ok {
+			userReclaimed = nextReclaimed
+		} else {
+			userReclaimed = math.MaxInt64
+		}
+		if s3Key != "" {
+			userKeys = append(userKeys, s3Key)
+		}
+	}
+	if err := delRows.Err(); err != nil {
+		delRows.Close()
+		return fmt.Errorf("iterate deleted orphan blobs: %w", err)
+	}
+	delRows.Close()
+
+	if userReclaimed > 0 {
+		if _, err := uTx.Exec(ctx, `
+			UPDATE users
+			SET used_bytes = GREATEST(0, used_bytes - $2::bigint), updated_at = $3::bigint
+			WHERE id = $1::uuid
+		`, uid, userReclaimed, nowMs); err != nil {
+			return fmt.Errorf("refund user %s used_bytes: %w", uid, err)
+		}
+	}
+
+	if err := uTx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit user %s gc tx: %w", uid, err)
+	}
+
+	res.PurgedTombstoneCount += tombCount
+	res.OrphanLinkCount += orphanLinkCount
+	res.ExpiredPendingCount += pendingCount
+	res.OrphanBlobCount += orphanBlobCount
+	if nextTotalReclaimed, ok := addInt64Checked(res.ReclaimedBytes, userReclaimed); ok {
+		res.ReclaimedBytes = nextTotalReclaimed
+	} else {
+		res.ReclaimedBytes = math.MaxInt64
+	}
+	res.DeletedS3Keys = append(res.DeletedS3Keys, userKeys...)
+	return nil
 }
 
 func (r *PostgresRepo) GetMinRetainedSeq(ctx context.Context) (int64, error) {

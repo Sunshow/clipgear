@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"sync"
@@ -885,7 +886,11 @@ func (r *MemoryRepo) PrepareBlobUploads(
 	for bid, b := range blobMap {
 		if b.Status == BlobStatusPending && b.UpdatedAt > activePendingCutoff {
 			if _, inReq := seenInReq[bid]; !inReq {
-				otherActivePendingBytes += b.CipherBytes
+				nextPending, ok := addInt64Checked(otherActivePendingBytes, b.CipherBytes)
+				if !ok {
+					return nil, ErrQuotaExceeded
+				}
+				otherActivePendingBytes = nextPending
 			}
 		}
 	}
@@ -899,13 +904,24 @@ func (r *MemoryRepo) PrepareBlobUploads(
 			continue
 		}
 		if found && existing.Status == BlobStatusReady && existing.VaultEpoch != vaultEpoch {
-			staleReadyReclaim += existing.CipherBytes
+			if nextReclaim, ok := addInt64Checked(staleReadyReclaim, existing.CipherBytes); ok {
+				staleReadyReclaim = nextReclaim
+			} else {
+				staleReadyReclaim = math.MaxInt64
+			}
 		}
-		batchUploadBytes += reqItem.CipherBytes
+		if reqItem.CipherBytes > u.QuotaBytes {
+			return nil, ErrQuotaExceeded
+		}
+		nextBatch, ok := addInt64Checked(batchUploadBytes, reqItem.CipherBytes)
+		if !ok {
+			return nil, ErrQuotaExceeded
+		}
+		batchUploadBytes = nextBatch
 	}
 
 	effectiveUsed := max(0, u.UsedBytes-staleReadyReclaim)
-	if effectiveUsed+otherActivePendingBytes+batchUploadBytes > u.QuotaBytes {
+	if exceedsQuota(u.QuotaBytes, effectiveUsed, otherActivePendingBytes, batchUploadBytes) {
 		return nil, ErrQuotaExceeded
 	}
 
@@ -1086,6 +1102,7 @@ func (r *MemoryRepo) ConfirmBlobUploads(
 	blobMap := r.blobs[uid]
 	missing := make(map[string]struct{})
 	var addedBytes int64
+	addedOverflow := false
 	for _, bid := range deduped {
 		b, found := blobMap[bid]
 		if !found || b.VaultEpoch != vaultEpoch {
@@ -1093,14 +1110,28 @@ func (r *MemoryRepo) ConfirmBlobUploads(
 			continue
 		}
 		if b.Status == BlobStatusPending {
-			addedBytes += b.CipherBytes
+			if b.CipherBytes > u.QuotaBytes {
+				addedOverflow = true
+			} else if nextAdded, ok := addInt64Checked(addedBytes, b.CipherBytes); ok {
+				addedBytes = nextAdded
+			} else {
+				addedOverflow = true
+			}
 		}
 	}
 	if len(missing) > 0 {
 		return nil, &MissingBlobsError{MissingBlobIDs: sortedKeys(missing)}
 	}
-	if addedBytes > 0 && u.UsedBytes+addedBytes > u.QuotaBytes {
+	if addedOverflow {
 		return nil, ErrQuotaExceeded
+	}
+	var newUsedBytes int64
+	if addedBytes > 0 {
+		sumUsed, ok := addInt64Checked(u.UsedBytes, addedBytes)
+		if !ok || sumUsed > u.QuotaBytes {
+			return nil, ErrQuotaExceeded
+		}
+		newUsedBytes = sumUsed
 	}
 
 	for _, bid := range deduped {
@@ -1111,7 +1142,7 @@ func (r *MemoryRepo) ConfirmBlobUploads(
 		}
 	}
 	if addedBytes > 0 {
-		u.UsedBytes += addedBytes
+		u.UsedBytes = newUsedBytes
 		u.UpdatedAt = nowMs
 	}
 
@@ -1177,8 +1208,8 @@ func (r *MemoryRepo) PushEntities(
 		}
 		if it.DeletedAt == nil {
 			for _, bid := range it.BlobIDs {
-				if bid == "" {
-					return nil, fmt.Errorf("%w: empty blobId in entity %q", ErrInvalidInput, it.EntityID)
+				if !isValidBlobID(bid) {
+					return nil, fmt.Errorf("%w: invalid blobId %q in entity %q", ErrInvalidInput, bid, it.EntityID)
 				}
 				requiredBlobs[bid] = struct{}{}
 			}
@@ -1466,7 +1497,11 @@ func (r *MemoryRepo) RunGarbageCollection(ctx context.Context, p GCParams) (*GCR
 						if b.S3Key != "" {
 							res.DeletedS3Keys = append(res.DeletedS3Keys, b.S3Key)
 						}
-						userReclaimed += b.CipherBytes
+						if nextReclaimed, ok := addInt64Checked(userReclaimed, b.CipherBytes); ok {
+							userReclaimed = nextReclaimed
+						} else {
+							userReclaimed = math.MaxInt64
+						}
 						delete(blobMap, bid)
 						res.OrphanBlobCount++
 					}
@@ -1477,7 +1512,11 @@ func (r *MemoryRepo) RunGarbageCollection(ctx context.Context, p GCParams) (*GCR
 		if userReclaimed > 0 {
 			u.UsedBytes = max(0, u.UsedBytes-userReclaimed)
 			u.UpdatedAt = nowMs
-			res.ReclaimedBytes += userReclaimed
+			if nextTotal, ok := addInt64Checked(res.ReclaimedBytes, userReclaimed); ok {
+				res.ReclaimedBytes = nextTotal
+			} else {
+				res.ReclaimedBytes = math.MaxInt64
+			}
 		}
 
 		r.mu.Unlock()
