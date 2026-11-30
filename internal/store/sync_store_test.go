@@ -296,8 +296,8 @@ func TestOutbox_GatedWhenUnbound_AndEnabledWhenBound(t *testing.T) {
 		t.Fatalf("expected only 1 syncable link in sync_collection_links, got %+v", links)
 	}
 	textLink, ok := links[syncproto.MakeCollectionItemEntityID(colID, textID)]
-	if !ok || textLink.deletedAt.Valid || textLink.originDeviceID != "dev-a" {
-		t.Fatalf("unexpected text link state: %+v", textLink)
+	if !ok || textLink.deletedAt.Valid || textLink.originDeviceID != "dev-a" || textLink.addedAt != 1410 || textLink.updatedAt != 1410 {
+		t.Fatalf("unexpected text link state (expected addedAt=1410, updatedAt=1410): %+v", textLink)
 	}
 
 	// 3. 绑定态下继续写入/操作 TypeFile 与 benchmark 条目（含 SetItemCollections），验证绝不入队
@@ -892,5 +892,182 @@ func TestOutbox_CollectionLinkDiff_ClearHistory_SeqGuard_AndLegacyMigration(t *t
 	}
 	if _, updClear, delClear := getClipItemTimestamps(t, rawDB, item1); !delClear.Valid || updClear <= 2200 {
 		t.Fatalf("expected item1 monotonic updated_at > 2200 on ClearUnprotectedHistory rollback, got upd=%d del=%+v", updClear, delClear)
+	}
+}
+
+func TestBindSyncAccount_PreservesLinkTimestamps_OfflineTombstones_InPlaceRelogin_AndClearsBlobsOnSwitch(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "clipgear.db")
+	st, err := store.OpenSQLiteStore(dbPath)
+	if err != nil {
+		t.Fatalf("OpenSQLiteStore() error = %v", err)
+	}
+
+	q := url.Values{}
+	q.Add("_pragma", "journal_mode(WAL)")
+	q.Add("_pragma", "busy_timeout(5000)")
+	u := url.URL{
+		Scheme:   "file",
+		OmitHost: true,
+		Path:     filepath.ToSlash(dbPath),
+		RawQuery: q.Encode(),
+	}
+	adminDB, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		_ = st.Close()
+		t.Fatalf("open adminDB error = %v", err)
+	}
+	adminDB.SetMaxOpenConns(1)
+	t.Cleanup(func() {
+		_ = adminDB.Close()
+		_ = st.Close()
+	})
+
+	// 场景 A：SyncRegister(epoch=0) -> 删除条目 -> SyncInitVault(epoch=1) 保留待推墓碑且不抬高关联 updated_at
+	keepID, _ := model.NewID()
+	if _, _, err := st.UpsertClipItem(ctx, store.UpsertRecord{
+		ID:          keepID,
+		ContentHash: model.HashText("keep-item"),
+		PrimaryType: model.TypeText,
+		PlainText:   "keep-item",
+		CharCount:   9,
+		ByteSize:    9,
+		PreviewMeta: "{}",
+		DeviceID:    "dev-a",
+		NowMs:       1000,
+		Formats:     []store.FormatRecord{{UTIType: "public.utf8-plain-text", ByteSize: 9, InlineData: []byte("keep-item")}},
+	}); err != nil {
+		t.Fatalf("UpsertClipItem(keepID) error = %v", err)
+	}
+
+	toDeleteID, _ := model.NewID()
+	if _, _, err := st.UpsertClipItem(ctx, store.UpsertRecord{
+		ID:          toDeleteID,
+		ContentHash: model.HashText("delete-between-bind-and-init"),
+		PrimaryType: model.TypeText,
+		PlainText:   "delete-between-bind-and-init",
+		CharCount:   28,
+		ByteSize:    28,
+		PreviewMeta: "{}",
+		DeviceID:    "dev-a",
+		NowMs:       1100,
+		Formats:     []store.FormatRecord{{UTIType: "public.utf8-plain-text", ByteSize: 28, InlineData: []byte("delete-between-bind-and-init")}},
+	}); err != nil {
+		t.Fatalf("UpsertClipItem(toDeleteID) error = %v", err)
+	}
+
+	colID := "col-preserve"
+	if _, err := st.CreateCollection(ctx, colID, "保持时间戳", "folder", 1200); err != nil {
+		t.Fatalf("CreateCollection() error = %v", err)
+	}
+	if err := st.SetItemCollections(ctx, keepID, []string{colID}, 1300); err != nil {
+		t.Fatalf("SetItemCollections() error = %v", err)
+	}
+
+	if err := st.BindSyncAccount(ctx, "https://s1.example.com", "u1", "alice", "dev-a", 0, 2000); err != nil {
+		t.Fatalf("BindSyncAccount(epoch=0) error = %v", err)
+	}
+	linkKey := syncproto.MakeCollectionItemEntityID(colID, keepID)
+	linkAfterEpoch0 := dumpSyncCollectionLinks(t, adminDB)[linkKey]
+	if linkAfterEpoch0.updatedAt != 1300 {
+		t.Fatalf("expected link updatedAt=1300 after epoch=0 bind, got %d", linkAfterEpoch0.updatedAt)
+	}
+
+	// 在初始化保险库前删除 toDeleteID
+	if err := st.SoftDeleteItem(ctx, toDeleteID, 2100); err != nil {
+		t.Fatalf("SoftDeleteItem(toDeleteID) error = %v", err)
+	}
+
+	// 初始化保险库升级至 epoch=1：验证 toDeleteID 的墓碑仍在 sync_outbox 中，且关联 updated_at 仍为 1300
+	if err := st.BindSyncAccount(ctx, "https://s1.example.com", "u1", "alice", "dev-a", 1, 2500); err != nil {
+		t.Fatalf("BindSyncAccount(epoch=1) error = %v", err)
+	}
+	obAfterEpoch1 := dumpOutbox(t, adminDB)
+	if _, ok := obAfterEpoch1[syncproto.EntityTypeClipItem+"|"+toDeleteID]; !ok {
+		t.Fatalf("expected offline tombstone %s preserved across same-account BindSyncAccount(epoch=1), got %+v", toDeleteID, obAfterEpoch1)
+	}
+	if len(obAfterEpoch1) != 4 {
+		t.Fatalf("expected 4 outbox items (keepID, toDeleteID tombstone, colID, linkKey), got %d: %+v", len(obAfterEpoch1), obAfterEpoch1)
+	}
+	linkAfterEpoch1 := dumpSyncCollectionLinks(t, adminDB)[linkKey]
+	if linkAfterEpoch1.updatedAt != 1300 {
+		t.Fatalf("expected link updatedAt unchanged at 1300 after epoch=1 bind, got %d", linkAfterEpoch1.updatedAt)
+	}
+
+	// 场景 B：同一账号已完成首次同步 (initial_sync_done=1, epoch=1) 时 auth_expired 原地重登，保留游标、Outbox 与 synced_blobs
+	for _, r := range obAfterEpoch1 {
+		if err := st.AckOutboxItem(ctx, r.seq, r.entityType, r.entityID); err != nil {
+			t.Fatalf("AckOutboxItem() error = %v", err)
+		}
+	}
+	if _, err := adminDB.Exec(`
+		INSERT INTO sync_meta(key, value) VALUES
+			('last_pulled_seq', '88'),
+			('last_sync_at', '3000'),
+			('initial_sync_done', '1')
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value;
+		INSERT INTO synced_blobs(blob_id, vault_epoch, synced_at) VALUES ('blob-u1', 1, 3000);
+	`); err != nil {
+		t.Fatalf("seed completed sync state error = %v", err)
+	}
+	if err := st.SetPinned(ctx, keepID, true, 3100); err != nil {
+		t.Fatalf("SetPinned(keepID) error = %v", err)
+	}
+	if cnt, _ := st.CountOutbox(ctx); cnt != 1 {
+		t.Fatalf("expected 1 pending outbox item before relogin, got %d", cnt)
+	}
+
+	if err := st.BindSyncAccount(ctx, "https://s1.example.com", "u1", "alice-renamed", "dev-a", 1, 4000); err != nil {
+		t.Fatalf("BindSyncAccount(in-place relogin) error = %v", err)
+	}
+	bRelogin, err := st.GetSyncBinding(ctx)
+	if err != nil {
+		t.Fatalf("GetSyncBinding(relogin) error = %v", err)
+	}
+	if !bRelogin.InitialSyncDone || bRelogin.LastPulledSeq != 88 || bRelogin.LastSyncAt != 3000 || bRelogin.BoundUsername != "alice-renamed" {
+		t.Fatalf("expected in-place relogin to preserve cursor/initial_sync_done, got %+v", bRelogin)
+	}
+	if cnt, _ := st.CountOutbox(ctx); cnt != 1 {
+		t.Fatalf("expected in-place relogin NOT to wipe or re-enqueue all entities (expected count=1), got %d", cnt)
+	}
+	var blobCount int
+	if err := adminDB.QueryRow(`SELECT COUNT(*) FROM synced_blobs WHERE blob_id = 'blob-u1'`).Scan(&blobCount); err != nil || blobCount != 1 {
+		t.Fatalf("expected synced_blobs preserved on same-account relogin, count=%d err=%v", blobCount, err)
+	}
+
+	// 场景 C：绑定态删除收藏关联 -> 退登期间本地重新添加该关联 -> 重新绑定同一账号时关联 updated_at 必须单调递增越过旧删除墓碑
+	if err := st.SetItemCollections(ctx, keepID, nil, 4100); err != nil {
+		t.Fatalf("SetItemCollections(remove) error = %v", err)
+	}
+	if _, err := adminDB.Exec(`
+		UPDATE sync_meta SET value = '' WHERE key = 'bound_user_id';
+		DELETE FROM sync_outbox;
+	`); err != nil {
+		t.Fatalf("simulate logout error = %v", err)
+	}
+	if err := st.SetItemCollections(ctx, keepID, []string{colID}, 3500); err != nil {
+		t.Fatalf("SetItemCollections(re-add while logged out) error = %v", err)
+	}
+	if err := st.BindSyncAccount(ctx, "https://s1.example.com", "u1", "alice", "dev-a", 1, 5000); err != nil {
+		t.Fatalf("BindSyncAccount(after logout) error = %v", err)
+	}
+	linkReadded := dumpSyncCollectionLinks(t, adminDB)[linkKey]
+	if linkReadded.deletedAt.Valid || linkReadded.updatedAt != 4101 {
+		t.Fatalf("expected re-added link after logout to clear deletedAt and set updatedAt=4101, got %+v", linkReadded)
+	}
+
+	// 场景 D：切换到不同账号 u2（即使新旧账号同为 vault_epoch=1）必须清空旧账号的 synced_blobs 与旧墓碑队列
+	if err := st.SoftDeleteItem(ctx, keepID, 5100); err != nil {
+		t.Fatalf("SoftDeleteItem(keepID) error = %v", err)
+	}
+	if err := st.BindSyncAccount(ctx, "https://s1.example.com", "u2", "bob", "dev-a", 1, 6000); err != nil {
+		t.Fatalf("BindSyncAccount(switch to u2) error = %v", err)
+	}
+	if err := adminDB.QueryRow(`SELECT COUNT(*) FROM synced_blobs`).Scan(&blobCount); err != nil || blobCount != 0 {
+		t.Fatalf("expected synced_blobs wiped when switching account even with same epoch=1, got count=%d err=%v", blobCount, err)
+	}
+	obU2 := dumpOutbox(t, adminDB)
+	if _, leaked := obU2[syncproto.EntityTypeClipItem+"|"+keepID]; leaked {
+		t.Fatalf("expected old account deleted tombstone NOT retained when switching to u2, got %+v", obU2)
 	}
 }

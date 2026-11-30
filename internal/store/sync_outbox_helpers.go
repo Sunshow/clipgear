@@ -157,11 +157,70 @@ func upsertSyncCollectionLinkTx(
 	return nextTs, nil
 }
 
-func (s *SQLiteStore) GetSyncBinding(ctx context.Context) (*SyncBinding, error) {
-	rows, err := s.readDB.QueryContext(ctx, `SELECT key, value FROM sync_meta`)
-	if err != nil {
-		return nil, err
+func mirrorExistingCollectionLinkTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	colID, itemID string,
+	addedAt int64,
+	deviceID string,
+	nowMs int64,
+) error {
+	baseAdded := addedAt
+	if baseAdded <= 0 {
+		baseAdded = nowMs
 	}
+
+	var prevDeletedAt sql.NullInt64
+	var prevUpdated int64
+	var prevOrigin string
+	err := tx.QueryRowContext(ctx,
+		`SELECT deleted_at, updated_at, origin_device_id
+		 FROM sync_collection_links
+		 WHERE collection_id = ? AND item_id = ?`,
+		colID, itemID,
+	).Scan(&prevDeletedAt, &prevUpdated, &prevOrigin)
+	if errors.Is(err, sql.ErrNoRows) {
+		_, insErr := tx.ExecContext(ctx, `
+			INSERT INTO sync_collection_links(collection_id, item_id, added_at, deleted_at, updated_at, origin_device_id)
+			VALUES (?, ?, ?, NULL, ?, ?)`,
+			colID, itemID, baseAdded, baseAdded, deviceID,
+		)
+		return insErr
+	}
+	if err != nil {
+		return err
+	}
+
+	newOrigin := prevOrigin
+	if deviceID != "" {
+		newOrigin = deviceID
+	}
+
+	if prevDeletedAt.Valid {
+		nextUpdated := monotonicNextTs(baseAdded, prevUpdated)
+		_, updErr := tx.ExecContext(ctx, `
+			UPDATE sync_collection_links
+			SET added_at = ?, deleted_at = NULL, updated_at = ?, origin_device_id = ?
+			WHERE collection_id = ? AND item_id = ?`,
+			baseAdded, nextUpdated, newOrigin, colID, itemID,
+		)
+		return updErr
+	}
+
+	newUpdated := prevUpdated
+	if baseAdded > newUpdated {
+		newUpdated = baseAdded
+	}
+	_, updErr := tx.ExecContext(ctx, `
+		UPDATE sync_collection_links
+		SET added_at = ?, deleted_at = NULL, updated_at = ?, origin_device_id = ?
+		WHERE collection_id = ? AND item_id = ?`,
+		baseAdded, newUpdated, newOrigin, colID, itemID,
+	)
+	return updErr
+}
+
+func scanSyncBindingRows(rows *sql.Rows) (*SyncBinding, error) {
 	defer rows.Close()
 
 	b := &SyncBinding{}
@@ -207,6 +266,22 @@ func (s *SQLiteStore) GetSyncBinding(ctx context.Context) (*SyncBinding, error) 
 	return b, nil
 }
 
+func getSyncBindingTx(ctx context.Context, tx *sql.Tx) (*SyncBinding, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT key, value FROM sync_meta`)
+	if err != nil {
+		return nil, err
+	}
+	return scanSyncBindingRows(rows)
+}
+
+func (s *SQLiteStore) GetSyncBinding(ctx context.Context) (*SyncBinding, error) {
+	rows, err := s.readDB.QueryContext(ctx, `SELECT key, value FROM sync_meta`)
+	if err != nil {
+		return nil, err
+	}
+	return scanSyncBindingRows(rows)
+}
+
 func (s *SQLiteStore) BindSyncAccount(
 	ctx context.Context,
 	serverURL, userID, username, deviceID string,
@@ -219,7 +294,27 @@ func (s *SQLiteStore) BindSyncAccount(
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	metaEntries := [][2]string{
+	prev, err := getSyncBindingTx(ctx, tx)
+	if err != nil {
+		return err
+	}
+
+	switchedAccount := false
+	if prev.BoundUserID != "" && (prev.BoundServerURL != serverURL || prev.BoundUserID != userID) {
+		switchedAccount = true
+	}
+	if prev.LastBoundUserID != "" && (prev.LastBoundServerURL != serverURL || prev.LastBoundUserID != userID) {
+		switchedAccount = true
+	}
+
+	sameActiveCompletedVault := !switchedAccount &&
+		prev.BoundUserID == userID &&
+		prev.BoundServerURL == serverURL &&
+		epoch > 0 &&
+		prev.VaultEpoch == epoch &&
+		prev.InitialSyncDone
+
+	baseMeta := [][2]string{
 		{syncMetaBoundServerURL, serverURL},
 		{syncMetaBoundUserID, userID},
 		{syncMetaBoundUsername, username},
@@ -228,21 +323,11 @@ func (s *SQLiteStore) BindSyncAccount(
 		{syncMetaLastBoundUserID, userID},
 		{syncMetaLastBoundUsername, username},
 		{syncMetaVaultEpoch, strconv.Itoa(epoch)},
-		{syncMetaLastPulledSeq, "0"},
-		{syncMetaLastSyncAt, "0"},
-		{syncMetaInitialSyncDone, "0"},
 	}
-	for _, kv := range metaEntries {
+	for _, kv := range baseMeta {
 		if err := putSyncMetaTx(ctx, tx, kv[0], kv[1]); err != nil {
 			return err
 		}
-	}
-
-	if _, err := tx.ExecContext(ctx, `DELETE FROM sync_outbox`); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM synced_blobs WHERE vault_epoch != ?`, epoch); err != nil {
-		return err
 	}
 
 	if deviceID != "" {
@@ -257,6 +342,44 @@ func (s *SQLiteStore) BindSyncAccount(
 			deviceID,
 		); err != nil {
 			return err
+		}
+	}
+
+	if sameActiveCompletedVault {
+		// 同一活跃已同步账号在相同有效 epoch 下重登恢复：保留游标、initial_sync_done、synced_blobs 与现有 sync_outbox
+		return tx.Commit()
+	}
+
+	resetCursorMeta := [][2]string{
+		{syncMetaLastPulledSeq, "0"},
+		{syncMetaLastSyncAt, "0"},
+		{syncMetaInitialSyncDone, "0"},
+	}
+	for _, kv := range resetCursorMeta {
+		if err := putSyncMetaTx(ctx, tx, kv[0], kv[1]); err != nil {
+			return err
+		}
+	}
+
+	if switchedAccount {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM sync_outbox`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM synced_blobs`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM sync_collection_links`); err != nil {
+			return err
+		}
+	} else {
+		if epoch <= 0 {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM synced_blobs`); err != nil {
+				return err
+			}
+		} else {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM synced_blobs WHERE vault_epoch != ?`, epoch); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -331,7 +454,7 @@ func enqueueAllSyncableLocalEntitiesTx(ctx context.Context, tx *sql.Tx, deviceID
 		}
 	}
 
-	// 3. 扫描所有双端均存活且条目可同步的 collection_items，镜像写入 sync_collection_links 并入队
+	// 3. 扫描所有双端均存活且条目可同步的 collection_items，保留历史 added_at/updated_at 镜像写入 sync_collection_links 并入队
 	type activeLink struct {
 		colID   string
 		itemID  string
@@ -365,11 +488,7 @@ func enqueueAllSyncableLocalEntitiesTx(ctx context.Context, tx *sql.Tx, deviceID
 	_ = linkRows.Close()
 
 	for _, l := range links {
-		linkTs := l.addedAt
-		if nowMs > linkTs {
-			linkTs = nowMs
-		}
-		if _, err := upsertSyncCollectionLinkTx(ctx, tx, l.colID, l.itemID, l.addedAt, nil, linkTs, deviceID); err != nil {
+		if err := mirrorExistingCollectionLinkTx(ctx, tx, l.colID, l.itemID, l.addedAt, deviceID, nowMs); err != nil {
 			return err
 		}
 		if err := enqueueOutboxTx(ctx, tx, syncproto.EntityTypeCollectionItem, syncproto.MakeCollectionItemEntityID(l.colID, l.itemID), nowMs); err != nil {
