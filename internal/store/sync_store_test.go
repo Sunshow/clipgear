@@ -1208,3 +1208,773 @@ func TestGetSyncBoundDeviceTx_PropagatesErrorAndRollsBack(t *testing.T) {
 		t.Fatalf("expected ClearUnprotectedHistory to return error when sync_meta query fails")
 	}
 }
+
+func TestApplyRemoteBatch_SymmetricHashCollision_NoMutualAnnihilation(t *testing.T) {
+	ctx := context.Background()
+	storeA, rawA := newSyncTestStore(t)
+	storeB, rawB := newSyncTestStore(t)
+
+	if err := storeA.BindSyncAccount(ctx, "https://s1.example.com", "u1", "alice", "dev-a", 1, 1000); err != nil {
+		t.Fatalf("storeA.BindSyncAccount() error = %v", err)
+	}
+	if err := storeB.BindSyncAccount(ctx, "https://s1.example.com", "u1", "alice", "dev-b", 1, 1000); err != nil {
+		t.Fatalf("storeB.BindSyncAccount() error = %v", err)
+	}
+
+	const (
+		idA        = "01900000-0000-7000-8000-000000000001"
+		idB        = "01900000-0000-7000-8000-000000000002"
+		sharedText = "shared-secret"
+		col1       = "col-shared-1"
+	)
+	sharedHash := model.HashText(sharedText)
+
+	// storeA 离线插入 idA（未置顶、无收藏夹）
+	if _, _, err := storeA.UpsertClipItem(ctx, store.UpsertRecord{
+		ID:            idA,
+		ContentHash:   sharedHash,
+		PrimaryType:   model.TypeText,
+		PlainText:     sharedText,
+		CharCount:     len(sharedText),
+		ByteSize:      int64(len(sharedText)),
+		PreviewMeta:   "{}",
+		SourceAppID:   "com.apple.Terminal",
+		SourceAppName: "Terminal",
+		DeviceID:      "dev-a",
+		NowMs:         2000,
+		Formats:       []store.FormatRecord{{UTIType: "public.utf8-plain-text", ByteSize: int64(len(sharedText)), InlineData: []byte(sharedText)}},
+	}); err != nil {
+		t.Fatalf("storeA.UpsertClipItem(idA) error = %v", err)
+	}
+
+	// storeB 离线插入相同内容 idB（idA < idB），并将 idB 置顶且加入收藏夹 col1
+	if _, err := storeB.CreateCollection(ctx, col1, "核心机密", "star", 2050); err != nil {
+		t.Fatalf("storeB.CreateCollection(col1) error = %v", err)
+	}
+	if _, _, err := storeB.UpsertClipItem(ctx, store.UpsertRecord{
+		ID:            idB,
+		ContentHash:   sharedHash,
+		PrimaryType:   model.TypeText,
+		PlainText:     sharedText,
+		CharCount:     len(sharedText),
+		ByteSize:      int64(len(sharedText)),
+		PreviewMeta:   "{}",
+		SourceAppID:   "com.apple.Notes",
+		SourceAppName: "Notes",
+		DeviceID:      "dev-b",
+		NowMs:         2100,
+		Formats:       []store.FormatRecord{{UTIType: "public.utf8-plain-text", ByteSize: int64(len(sharedText)), InlineData: []byte(sharedText)}},
+	}); err != nil {
+		t.Fatalf("storeB.UpsertClipItem(idB) error = %v", err)
+	}
+	if err := storeB.SetPinned(ctx, idB, true, 2200); err != nil {
+		t.Fatalf("storeB.SetPinned(idB) error = %v", err)
+	}
+	if err := storeB.SetItemCollections(ctx, idB, []string{col1}, 2300); err != nil {
+		t.Fatalf("storeB.SetItemCollections(idB) error = %v", err)
+	}
+
+	// 提取两侧待推送候选（模拟两侧均已先把各自离线变更推上云端后互相拉取）
+	candsA, err := storeA.ListOutboxCandidates(ctx, 100, 2500)
+	if err != nil {
+		t.Fatalf("storeA.ListOutboxCandidates() error = %v", err)
+	}
+	for _, c := range candsA {
+		if err := storeA.AckOutboxItem(ctx, c.Seq, c.EntityType, c.EntityID); err != nil {
+			t.Fatalf("storeA.AckOutboxItem() error = %v", err)
+		}
+	}
+
+	candsB, err := storeB.ListOutboxCandidates(ctx, 100, 2500)
+	if err != nil {
+		t.Fatalf("storeB.ListOutboxCandidates() error = %v", err)
+	}
+	for _, c := range candsB {
+		if err := storeB.AckOutboxItem(ctx, c.Seq, c.EntityType, c.EntityID); err != nil {
+			t.Fatalf("storeB.AckOutboxItem() error = %v", err)
+		}
+	}
+
+	var remoteFromB []store.RemoteDecodedEntity
+	for i, c := range candsB {
+		remoteFromB = append(remoteFromB, store.RemoteDecodedEntity{
+			ServerSeq:       int64(10 + i),
+			EntityType:      c.EntityType,
+			EntityID:        c.EntityID,
+			ClientUpdatedAt: c.UpdatedAt,
+			DeletedAt:       c.DeletedAt,
+			OriginDeviceID:  "dev-b",
+			Clip:            c.ClipPayload,
+			Col:             c.ColPayload,
+			Link:            c.LinkPayload,
+		})
+	}
+
+	var remoteFromA []store.RemoteDecodedEntity
+	for i, c := range candsA {
+		remoteFromA = append(remoteFromA, store.RemoteDecodedEntity{
+			ServerSeq:       int64(20 + i),
+			EntityType:      c.EntityType,
+			EntityID:        c.EntityID,
+			ClientUpdatedAt: c.UpdatedAt,
+			DeletedAt:       c.DeletedAt,
+			OriginDeviceID:  "dev-a",
+			Clip:            c.ClipPayload,
+			Col:             c.ColPayload,
+			Link:            c.LinkPayload,
+		})
+	}
+
+	// storeA 合入远端 B 的变更（含 col1, idB, col1:idB）
+	resA, err := storeA.ApplyRemoteBatch(ctx, store.RemoteBatchInput{
+		LocalDeviceID: "dev-a",
+		VaultEpoch:    1,
+		NowMs:         3000,
+		Entities:      remoteFromB,
+	})
+	if err != nil {
+		t.Fatalf("storeA.ApplyRemoteBatch() error = %v", err)
+	}
+	if !resA.Changed {
+		t.Fatalf("expected storeA.ApplyRemoteBatch().Changed == true")
+	}
+
+	// storeB 合入远端 A 的变更（含 idA）
+	resB, err := storeB.ApplyRemoteBatch(ctx, store.RemoteBatchInput{
+		LocalDeviceID: "dev-b",
+		VaultEpoch:    1,
+		NowMs:         3000,
+		Entities:      remoteFromA,
+	})
+	if err != nil {
+		t.Fatalf("storeB.ApplyRemoteBatch() error = %v", err)
+	}
+	if !resB.Changed {
+		t.Fatalf("expected storeB.ApplyRemoteBatch().Changed == true")
+	}
+
+	// 验证双端均唯一存活 idA，且 IsPinned == true、col1 关联完整迁移保留在 idA 上
+	for name, st := range map[string]*store.SQLiteStore{"storeA": storeA, "storeB": storeB} {
+		listRes, err := st.ListItems(ctx, model.ListQuery{Filter: model.FilterAll, Limit: 50, IncludeTotal: true}, 0)
+		if err != nil {
+			t.Fatalf("%s.ListItems() error = %v", name, err)
+		}
+		if len(listRes.Items) != 1 || listRes.Items[0].ID != idA {
+			t.Fatalf("%s expected sole surviving item %s, got %+v", name, idA, listRes.Items)
+		}
+		detailA, _, err := st.GetItemByID(ctx, idA)
+		if err != nil {
+			t.Fatalf("%s.GetItemByID(idA) error = %v", name, err)
+		}
+		if !detailA.IsPinned {
+			t.Fatalf("%s expected idA.IsPinned == true after symmetric merge", name)
+		}
+		if len(detailA.CollectionIDs) != 1 || detailA.CollectionIDs[0] != col1 {
+			t.Fatalf("%s expected idA.CollectionIDs == [%s], got %+v", name, col1, detailA.CollectionIDs)
+		}
+		if _, _, err := st.GetItemByID(ctx, idB); err == nil {
+			t.Fatalf("%s expected loser idB to be soft-deleted, but GetItemByID succeeded", name)
+		}
+	}
+
+	// 验证 storeA（原本无 idB 行）在 clip_items 中补插了 idB 的软删除墓碑行，且 ListOutboxCandidates 可读出完整墓碑候选
+	existsTombA, updTombA, delTombA := getClipItemTimestamps(t, rawA, idB)
+	if !existsTombA || !delTombA.Valid || updTombA < 3000 {
+		t.Fatalf("expected storeA clip_items to contain soft-deleted tombstone row for idB, exists=%v upd=%d del=%+v", existsTombA, updTombA, delTombA)
+	}
+	existsTombB, _, delTombB := getClipItemTimestamps(t, rawB, idB)
+	if !existsTombB || !delTombB.Valid {
+		t.Fatalf("expected storeB clip_items to have soft-deleted idB, exists=%v del=%+v", existsTombB, delTombB)
+	}
+
+	outA, err := storeA.ListOutboxCandidates(ctx, 100, 3100)
+	if err != nil {
+		t.Fatalf("storeA.ListOutboxCandidates(after merge) error = %v", err)
+	}
+	var foundIDBTombstone bool
+	for _, c := range outA {
+		if c.EntityType == syncproto.EntityTypeClipItem && c.EntityID == idB {
+			if c.DeletedAt == nil || *c.DeletedAt <= 0 || c.ClipPayload != nil {
+				t.Fatalf("expected idB outbox candidate to be a pure tombstone (DeletedAt != nil, ClipPayload == nil), got %+v", c)
+			}
+			foundIDBTombstone = true
+		}
+	}
+	if !foundIDBTombstone {
+		t.Fatalf("expected storeA.ListOutboxCandidates to include idB tombstone, got %+v", outA)
+	}
+}
+
+func TestApplyRemoteBatch_DeferredCollectionLinks_OutOfOrderPages(t *testing.T) {
+	ctx := context.Background()
+	st, _ := newSyncTestStore(t)
+
+	if err := st.BindSyncAccount(ctx, "https://s1.example.com", "u1", "alice", "dev-local", 1, 1000); err != nil {
+		t.Fatalf("BindSyncAccount() error = %v", err)
+	}
+
+	const (
+		colX    = "col-deferred-x"
+		colDup  = "col-deferred-dup"
+		colDup3 = "col-deferred-dup-3"
+		itemY   = "01900000-0000-7000-8000-000000000099"
+		imgItem = "01900000-0000-7000-8000-000000000100"
+	)
+
+	// 第 1 页：先传入 collection_item(colX, itemY) 以及最晚创建的同名收藏夹 colDup3(CreatedAt=1800)，验证不报外键错误
+	if _, err := st.ApplyRemoteBatch(ctx, store.RemoteBatchInput{
+		LocalDeviceID: "dev-local",
+		VaultEpoch:    1,
+		NowMs:         2000,
+		Entities: []store.RemoteDecodedEntity{
+			{
+				ServerSeq:       1,
+				EntityType:      syncproto.EntityTypeCollectionItem,
+				EntityID:        syncproto.MakeCollectionItemEntityID(colX, itemY),
+				ClientUpdatedAt: 1500,
+				OriginDeviceID:  "dev-remote",
+				Link: &syncproto.CollectionItemPayload{
+					CollectionID: colX,
+					ItemID:       itemY,
+					AddedAt:      1500,
+				},
+			},
+			{
+				ServerSeq:       2,
+				EntityType:      syncproto.EntityTypeCollection,
+				EntityID:        colDup3,
+				ClientUpdatedAt: 1800,
+				OriginDeviceID:  "dev-remote-3",
+				Col: &syncproto.CollectionPayload{
+					ID:        colDup3,
+					Name:      "常用命令",
+					Icon:      "code",
+					SortOrder: 3,
+					CreatedAt: 1800,
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("Page 1 ApplyRemoteBatch(collection_item before parents) error = %v", err)
+	}
+
+	colsPage1, err := st.ListCollections(ctx)
+	if err != nil {
+		t.Fatalf("ListCollections(after page 1) error = %v", err)
+	}
+	if len(colsPage1) != 1 || colsPage1[0].ItemCount != 0 {
+		t.Fatalf("expected 1 empty collection after page 1, got %+v", colsPage1)
+	}
+
+	// 第 2 页：传入 collection(colDup, CreatedAt=1600, Name="常用命令") 与 collection(colX, CreatedAt=1400, Name="常用命令")
+	if _, err := st.ApplyRemoteBatch(ctx, store.RemoteBatchInput{
+		LocalDeviceID: "dev-local",
+		VaultEpoch:    1,
+		NowMs:         2100,
+		Entities: []store.RemoteDecodedEntity{
+			{
+				ServerSeq:       3,
+				EntityType:      syncproto.EntityTypeCollection,
+				EntityID:        colDup,
+				ClientUpdatedAt: 1600,
+				OriginDeviceID:  "dev-remote-2",
+				Col: &syncproto.CollectionPayload{
+					ID:        colDup,
+					Name:      "常用命令",
+					Icon:      "terminal",
+					SortOrder: 2,
+					CreatedAt: 1600,
+				},
+			},
+			{
+				ServerSeq:       4,
+				EntityType:      syncproto.EntityTypeCollection,
+				EntityID:        colX,
+				ClientUpdatedAt: 1400,
+				OriginDeviceID:  "dev-remote",
+				Col: &syncproto.CollectionPayload{
+					ID:        colX,
+					Name:      "常用命令",
+					Icon:      "folder",
+					SortOrder: 1,
+					CreatedAt: 1400,
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("Page 2 ApplyRemoteBatch(collections) error = %v", err)
+	}
+
+	// 第 3 页：传入 clip_item(itemY) 与远端图片 clip_item(imgItem)，验证延迟关联自动物化、同名收藏夹对称重命名与缩略图/预取返回
+	const (
+		remoteImgSHA   = "4444444444444444444444444444444444444444444444444444444444444444"
+		remoteThumbSHA = "5555555555555555555555555555555555555555555555555555555555555555"
+	)
+	resPage3, err := st.ApplyRemoteBatch(ctx, store.RemoteBatchInput{
+		LocalDeviceID: "dev-local",
+		VaultEpoch:    1,
+		NowMs:         2200,
+		Entities: []store.RemoteDecodedEntity{
+			{
+				ServerSeq:       5,
+				EntityType:      syncproto.EntityTypeClipItem,
+				EntityID:        itemY,
+				ClientUpdatedAt: 1450,
+				OriginDeviceID:  "dev-remote",
+				Clip: &syncproto.ClipItemPayload{
+					ID:           itemY,
+					ContentHash:  model.HashText("kubectl get pods"),
+					PrimaryType:  model.TypeText,
+					PlainText:    "kubectl get pods",
+					CharCount:    16,
+					ByteSize:     16,
+					PreviewMeta:  "{}",
+					LastCopiedAt: 1450,
+					CreatedAt:    1450,
+					CopyCount:    1,
+					Formats: []syncproto.FormatPayload{
+						{UTIType: "public.utf8-plain-text", ByteSize: 16, InlineData: []byte("kubectl get pods")},
+					},
+				},
+			},
+			{
+				ServerSeq:       6,
+				EntityType:      syncproto.EntityTypeClipItem,
+				EntityID:        imgItem,
+				ClientUpdatedAt: 1460,
+				OriginDeviceID:  "dev-remote",
+				Clip: &syncproto.ClipItemPayload{
+					ID:            imgItem,
+					ContentHash:   model.HashImage([]byte("remote-diagram")),
+					PrimaryType:   model.TypeImage,
+					ByteSize:      40960,
+					PreviewMeta:   `{"blobHash":"` + remoteImgSHA + `","thumbReady":true,"width":800,"height":600}`,
+					LastCopiedAt:  1460,
+					CreatedAt:     1460,
+					CopyCount:     1,
+					ThumbPlainSHA: remoteThumbSHA,
+					ThumbBlobID:   "blind-thumb-id-1",
+					Formats: []syncproto.FormatPayload{
+						{UTIType: "public.png", ByteSize: 40960, PlainBlobSHA: remoteImgSHA, RemoteBlobID: "blind-blob-id-1"},
+					},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Page 3 ApplyRemoteBatch(clip_item) error = %v", err)
+	}
+	if !resPage3.Changed {
+		t.Fatalf("expected Page 3 ApplyRemoteBatch().Changed == true")
+	}
+	if resPage3.LatestRelay == nil || resPage3.LatestRelay.ItemID != imgItem || resPage3.LatestRelay.OriginDeviceID != "dev-remote" {
+		t.Fatalf("expected LatestRelay for newest remote imgItem, got %+v", resPage3.LatestRelay)
+	}
+	if len(resPage3.Thumbs) != 1 || resPage3.Thumbs[0].ItemID != imgItem || resPage3.Thumbs[0].ImageBlobHash != remoteImgSHA {
+		t.Fatalf("expected 1 PendingThumbDownload for remote image missing on disk, got %+v", resPage3.Thumbs)
+	}
+	if len(resPage3.Prefetches) != 1 || resPage3.Prefetches[0].PlainBlobSHA != remoteImgSHA || resPage3.Prefetches[0].RemoteBlobID != "blind-blob-id-1" {
+		t.Fatalf("expected 1 PendingBlobPrefetch for remote image missing on disk, got %+v", resPage3.Prefetches)
+	}
+	unsyncedRemoteBlobs, err := st.FilterUnsyncedBlobs(ctx, 1, []string{"blind-thumb-id-1", "blind-blob-id-1"})
+	if err != nil || len(unsyncedRemoteBlobs) != 0 {
+		t.Fatalf("expected remote ThumbBlobID and RemoteBlobID recorded in synced_blobs, got unsynced=%+v err=%v", unsyncedRemoteBlobs, err)
+	}
+
+	cols, err := st.ListCollections(ctx)
+	if err != nil {
+		t.Fatalf("ListCollections(after page 3) error = %v", err)
+	}
+	if len(cols) != 3 {
+		t.Fatalf("expected 3 collections, got %+v", cols)
+	}
+	byID := make(map[string]model.Collection, len(cols))
+	for _, c := range cols {
+		byID[c.ID] = c
+	}
+	if byID[colX].ItemCount != 1 {
+		t.Fatalf("expected colX.ItemCount == 1 after deferred materialization, got %+v", byID[colX])
+	}
+	if byID[colX].Name != "常用命令" || byID[colDup].Name != "常用命令 (2)" || byID[colDup3].Name != "常用命令 (3)" {
+		t.Fatalf("expected symmetric collection names '常用命令', '常用命令 (2)', '常用命令 (3)', got colX=%q colDup=%q colDup3=%q",
+			byID[colX].Name, byID[colDup].Name, byID[colDup3].Name)
+	}
+
+	detailY, _, err := st.GetItemByID(ctx, itemY)
+	if err != nil {
+		t.Fatalf("GetItemByID(itemY) error = %v", err)
+	}
+	if len(detailY.CollectionIDs) != 1 || detailY.CollectionIDs[0] != colX {
+		t.Fatalf("expected itemY.CollectionIDs == [%s], got %+v", colX, detailY.CollectionIDs)
+	}
+
+	// 验证 ApplyRemoteBatch 默认不产生回环 Outbox 入队
+	if cnt, err := st.CountOutbox(ctx); err != nil || cnt != 0 {
+		t.Fatalf("expected CountOutbox == 0 after clean remote batch, got cnt=%d err=%v", cnt, err)
+	}
+}
+
+func TestReconcileFullSnapshot_ResetRequired(t *testing.T) {
+	ctx := context.Background()
+	st, rawDB := newSyncTestStore(t)
+
+	if err := st.BindSyncAccount(ctx, "https://s1.example.com", "u1", "alice", "dev-a", 1, 500); err != nil {
+		t.Fatalf("BindSyncAccount() error = %v", err)
+	}
+
+	colKeep := "col-keep"
+	if _, err := st.CreateCollection(ctx, colKeep, "保留收藏夹", "folder", 1000); err != nil {
+		t.Fatalf("CreateCollection(colKeep) error = %v", err)
+	}
+
+	aliveRemotelyID, _ := model.NewID()
+	if _, _, err := st.UpsertClipItem(ctx, store.UpsertRecord{
+		ID:          aliveRemotelyID,
+		ContentHash: model.HashText("still-on-server"),
+		PrimaryType: model.TypeText,
+		PlainText:   "still-on-server",
+		CharCount:   15,
+		ByteSize:    15,
+		PreviewMeta: "{}",
+		DeviceID:    "dev-a",
+		NowMs:       1100,
+		Formats:     []store.FormatRecord{{UTIType: "public.utf8-plain-text", ByteSize: 15, InlineData: []byte("still-on-server")}},
+	}); err != nil {
+		t.Fatalf("UpsertClipItem(aliveRemotelyID) error = %v", err)
+	}
+
+	// 旧孤儿关联 (added_at = 1150 < lastSyncAt = 2000)：远端已在离线 60 天期间解除该关联且墓碑过期
+	if err := st.SetItemCollections(ctx, aliveRemotelyID, []string{colKeep}, 1150); err != nil {
+		t.Fatalf("SetItemCollections(orphan link) error = %v", err)
+	}
+
+	// 旧已同步记录 (created_at = 1200 < lastSyncAt = 2000 且不在 Outbox)：远端已删除且墓碑过期
+	oldDeletedRemotely, _ := model.NewID()
+	if _, _, err := st.UpsertClipItem(ctx, store.UpsertRecord{
+		ID:          oldDeletedRemotely,
+		ContentHash: model.HashText("deleted-60d-ago"),
+		PrimaryType: model.TypeText,
+		PlainText:   "deleted-60d-ago",
+		CharCount:   15,
+		ByteSize:    15,
+		PreviewMeta: "{}",
+		DeviceID:    "dev-a",
+		NowMs:       1200,
+		Formats:     []store.FormatRecord{{UTIType: "public.utf8-plain-text", ByteSize: 15, InlineData: []byte("deleted-60d-ago")}},
+	}); err != nil {
+		t.Fatalf("UpsertClipItem(oldDeletedRemotely) error = %v", err)
+	}
+
+	// 本地专属 TypeFile 记录 (created_at = 1300 < lastSyncAt = 2000)
+	localFile, _ := model.NewID()
+	if _, _, err := st.UpsertClipItem(ctx, store.UpsertRecord{
+		ID:          localFile,
+		ContentHash: model.HashFiles([]string{"/tmp/keep-local.pdf"}),
+		PrimaryType: model.TypeFile,
+		PlainText:   "/tmp/keep-local.pdf",
+		CharCount:   19,
+		ByteSize:    23,
+		PreviewMeta: `{"count":1}`,
+		DeviceID:    "dev-a",
+		NowMs:       1300,
+		Formats:     []store.FormatRecord{{UTIType: "public.file-url", ByteSize: 23, InlineData: []byte(`["/tmp/keep-local.pdf"]`)}},
+	}); err != nil {
+		t.Fatalf("UpsertClipItem(localFile) error = %v", err)
+	}
+	if err := st.SetItemCollections(ctx, localFile, []string{colKeep}, 1350); err != nil {
+		t.Fatalf("SetItemCollections(localFile) error = %v", err)
+	}
+
+	// 确认上述旧数据均已在 t=2000 完成同步（清空 Outbox 并推进游标）
+	for _, r := range dumpOutbox(t, rawDB) {
+		if err := st.AckOutboxItem(ctx, r.seq, r.entityType, r.entityID); err != nil {
+			t.Fatalf("AckOutboxItem() error = %v", err)
+		}
+	}
+	const prevLastSyncAt = int64(2000)
+	if err := st.SetSyncCursor(ctx, 50, prevLastSyncAt, true); err != nil {
+		t.Fatalf("SetSyncCursor() error = %v", err)
+	}
+
+	// 本地离线期间新建待推记录 offlineNew（仍在 Outbox 中）
+	offlineNew, _ := model.NewID()
+	if _, _, err := st.UpsertClipItem(ctx, store.UpsertRecord{
+		ID:          offlineNew,
+		ContentHash: model.HashText("created-while-offline"),
+		PrimaryType: model.TypeText,
+		PlainText:   "created-while-offline",
+		CharCount:   21,
+		ByteSize:    21,
+		PreviewMeta: "{}",
+		DeviceID:    "dev-a",
+		NowMs:       2500,
+		Formats:     []store.FormatRecord{{UTIType: "public.utf8-plain-text", ByteSize: 21, InlineData: []byte("created-while-offline")}},
+	}); err != nil {
+		t.Fatalf("UpsertClipItem(offlineNew) error = %v", err)
+	}
+
+	// 执行全量快照对账：远端仅存活 aliveRemotelyID 与 colKeep，无活跃关联
+	changed, err := st.FinalizeSnapshotReconciliation(
+		ctx,
+		prevLastSyncAt,
+		map[string]struct{}{aliveRemotelyID: {}},
+		map[string]struct{}{colKeep: {}},
+		map[string]struct{}{},
+		3000,
+	)
+	if err != nil {
+		t.Fatalf("FinalizeSnapshotReconciliation() error = %v", err)
+	}
+	if !changed {
+		t.Fatalf("expected FinalizeSnapshotReconciliation() changed == true")
+	}
+
+	// 1) oldDeletedRemotely 被本地软删清理
+	if _, _, err := st.GetItemByID(ctx, oldDeletedRemotely); err == nil {
+		t.Fatalf("expected oldDeletedRemotely to be cleaned up locally")
+	}
+	// 2) 旧孤儿关联 (colKeep, aliveRemotelyID) 在 sync_collection_links 与物化表 collection_items 中均已清理
+	aliveDetail, _, err := st.GetItemByID(ctx, aliveRemotelyID)
+	if err != nil {
+		t.Fatalf("GetItemByID(aliveRemotelyID) error = %v", err)
+	}
+	if len(aliveDetail.CollectionIDs) != 0 {
+		t.Fatalf("expected orphan collection link removed from aliveRemotelyID, got %+v", aliveDetail.CollectionIDs)
+	}
+	orphanKey := syncproto.MakeCollectionItemEntityID(colKeep, aliveRemotelyID)
+	if linkRow, ok := dumpSyncCollectionLinks(t, rawDB)[orphanKey]; !ok || !linkRow.deletedAt.Valid {
+		t.Fatalf("expected orphan link %s marked deleted in sync_collection_links, got ok=%v row=%+v", orphanKey, ok, linkRow)
+	}
+
+	// 3) offlineNew 与 localFile（含 localFile 的本地收藏关联）完好保留
+	if _, _, err := st.GetItemByID(ctx, offlineNew); err != nil {
+		t.Fatalf("expected offlineNew preserved, got error = %v", err)
+	}
+	fileDetail, _, err := st.GetItemByID(ctx, localFile)
+	if err != nil {
+		t.Fatalf("expected localFile preserved, got error = %v", err)
+	}
+	if len(fileDetail.CollectionIDs) != 1 || fileDetail.CollectionIDs[0] != colKeep {
+		t.Fatalf("expected localFile local collection membership preserved, got %+v", fileDetail.CollectionIDs)
+	}
+
+	// 4) 对账清理绝不入队 Outbox：Outbox 中仅剩 offlineNew 1 条记录
+	outbox := dumpOutbox(t, rawDB)
+	if len(outbox) != 1 {
+		t.Fatalf("expected only offlineNew in sync_outbox, got %+v", outbox)
+	}
+	if _, ok := outbox[syncproto.EntityTypeClipItem+"|"+offlineNew]; !ok {
+		t.Fatalf("expected offlineNew in sync_outbox, got %+v", outbox)
+	}
+}
+
+func TestLogoutRetainsLastBoundAccount_EpochMigration_AndAccountSwitchReset(t *testing.T) {
+	ctx := context.Background()
+	st, rawDB := newSyncTestStore(t)
+
+	if err := st.BindSyncAccount(ctx, "https://s1.example.com", "u1", "alice", "dev-a", 1, 1000); err != nil {
+		t.Fatalf("BindSyncAccount() error = %v", err)
+	}
+
+	colID := "col-epoch"
+	if _, err := st.CreateCollection(ctx, colID, "常用片段", "folder", 1100); err != nil {
+		t.Fatalf("CreateCollection() error = %v", err)
+	}
+	itemID, _ := model.NewID()
+	if _, _, err := st.UpsertClipItem(ctx, store.UpsertRecord{
+		ID:          itemID,
+		ContentHash: model.HashText("epoch-text"),
+		PrimaryType: model.TypeText,
+		PlainText:   "epoch-text",
+		CharCount:   10,
+		ByteSize:    10,
+		PreviewMeta: "{}",
+		DeviceID:    "dev-a",
+		NowMs:       1200,
+		Formats:     []store.FormatRecord{{UTIType: "public.utf8-plain-text", ByteSize: 10, InlineData: []byte("epoch-text")}},
+	}); err != nil {
+		t.Fatalf("UpsertClipItem(itemID) error = %v", err)
+	}
+	if err := st.SetItemCollections(ctx, itemID, []string{colID}, 1250); err != nil {
+		t.Fatalf("SetItemCollections() error = %v", err)
+	}
+
+	// 验证新采集图片 thumbReady=false 在 < 3000ms 窗口内被 ListOutboxCandidates 暂缓跳过，超时后放行
+	pendingImgHash := "3333333333333333333333333333333333333333333333333333333333333333"
+	pendingImgID, _ := model.NewID()
+	if _, _, err := st.UpsertClipItem(ctx, store.UpsertRecord{
+		ID:          pendingImgID,
+		ContentHash: model.HashImage([]byte("pending-thumb-img")),
+		PrimaryType: model.TypeImage,
+		ByteSize:    1024,
+		PreviewMeta: `{"blobHash":"` + pendingImgHash + `","thumbReady":false}`,
+		DeviceID:    "dev-a",
+		NowMs:       2000,
+		Formats:     []store.FormatRecord{{UTIType: "public.png", ByteSize: 1024, BlobHash: pendingImgHash}},
+	}); err != nil {
+		t.Fatalf("UpsertClipItem(pendingImgID) error = %v", err)
+	}
+
+	candsEarly, err := st.ListOutboxCandidates(ctx, 100, 3500) // 3500 - 2000 = 1500 < 3000
+	if err != nil {
+		t.Fatalf("ListOutboxCandidates(early) error = %v", err)
+	}
+	for _, c := range candsEarly {
+		if c.EntityID == pendingImgID {
+			t.Fatalf("expected pending-thumb image skipped when nowMs-createdAt < 3000")
+		}
+	}
+	candsAfterTimeout, err := st.ListOutboxCandidates(ctx, 100, 5100) // 5100 - 2000 = 3100 >= 3000
+	if err != nil {
+		t.Fatalf("ListOutboxCandidates(timeout) error = %v", err)
+	}
+	var sawPendingImg bool
+	for _, c := range candsAfterTimeout {
+		if c.EntityID == pendingImgID {
+			sawPendingImg = true
+		}
+	}
+	if !sawPendingImg {
+		t.Fatalf("expected pending-thumb image released once nowMs-createdAt >= 3000")
+	}
+
+	// 验证 MaxLocalDeviceCopiedAt 与 synced_blobs 增删过滤
+	maxCopied, err := st.MaxLocalDeviceCopiedAt(ctx, "dev-a")
+	if err != nil || maxCopied != 2000 {
+		t.Fatalf("expected MaxLocalDeviceCopiedAt('dev-a') == 2000, got %d (err=%v)", maxCopied, err)
+	}
+	if err := st.MarkBlobsSynced(ctx, 1, []string{"b1", "b2"}, 2100); err != nil {
+		t.Fatalf("MarkBlobsSynced() error = %v", err)
+	}
+	unsynced, err := st.FilterUnsyncedBlobs(ctx, 1, []string{"b1", "b2", "b3"})
+	if err != nil || len(unsynced) != 1 || unsynced[0] != "b3" {
+		t.Fatalf("expected FilterUnsyncedBlobs == [b3], got %+v (err=%v)", unsynced, err)
+	}
+	if err := st.UnmarkBlobsSynced(ctx, []string{"b2"}); err != nil {
+		t.Fatalf("UnmarkBlobsSynced() error = %v", err)
+	}
+	unsynced2, err := st.FilterUnsyncedBlobs(ctx, 1, []string{"b1", "b2"})
+	if err != nil || len(unsynced2) != 1 || unsynced2[0] != "b2" {
+		t.Fatalf("expected FilterUnsyncedBlobs after Unmark == [b2], got %+v (err=%v)", unsynced2, err)
+	}
+
+	// 1. 退出登录 ClearSyncBinding：清空 BoundUserID 与 sync_outbox，保留 LastBound* 供账号切换拦截
+	if err := st.ClearSyncBinding(ctx); err != nil {
+		t.Fatalf("ClearSyncBinding() error = %v", err)
+	}
+	afterLogout, err := st.GetSyncBinding(ctx)
+	if err != nil {
+		t.Fatalf("GetSyncBinding(after logout) error = %v", err)
+	}
+	if afterLogout.BoundUserID != "" || afterLogout.BoundServerURL != "" || afterLogout.BoundUsername != "" {
+		t.Fatalf("expected active Bound* fields cleared after ClearSyncBinding, got %+v", afterLogout)
+	}
+	if afterLogout.LastBoundServerURL != "https://s1.example.com" ||
+		afterLogout.LastBoundUserID != "u1" ||
+		afterLogout.LastBoundUsername != "alice" {
+		t.Fatalf("expected LastBound* fields retained after ClearSyncBinding, got %+v", afterLogout)
+	}
+	if cnt, _ := st.CountOutbox(ctx); cnt != 0 {
+		t.Fatalf("expected CountOutbox == 0 after ClearSyncBinding, got %d", cnt)
+	}
+
+	// 退登后继续写入不应进入 sync_outbox
+	loggedOutID, _ := model.NewID()
+	if _, _, err := st.UpsertClipItem(ctx, store.UpsertRecord{
+		ID:          loggedOutID,
+		ContentHash: model.HashText("while-logged-out"),
+		PrimaryType: model.TypeText,
+		PlainText:   "while-logged-out",
+		CharCount:   16,
+		ByteSize:    16,
+		PreviewMeta: "{}",
+		DeviceID:    "dev-a",
+		NowMs:       3000,
+		Formats:     []store.FormatRecord{{UTIType: "public.utf8-plain-text", ByteSize: 16, InlineData: []byte("while-logged-out")}},
+	}); err != nil {
+		t.Fatalf("UpsertClipItem(while logged out) error = %v", err)
+	}
+	if cnt, _ := st.CountOutbox(ctx); cnt != 0 {
+		t.Fatalf("expected CountOutbox == 0 for writes after ClearSyncBinding, got %d", cnt)
+	}
+
+	// 2. 重新绑定并测试 ResetForNewVaultEpoch：清空 synced_blobs、归零 last_pulled_seq 并重新入队全部存活可同步实体
+	if err := st.BindSyncAccount(ctx, "https://s1.example.com", "u1", "alice", "dev-a", 1, 3500); err != nil {
+		t.Fatalf("BindSyncAccount(rebind) error = %v", err)
+	}
+	if err := st.MarkBlobsSynced(ctx, 1, []string{"b-epoch1"}, 3600); err != nil {
+		t.Fatalf("MarkBlobsSynced(epoch1) error = %v", err)
+	}
+	if err := st.SetSyncCursor(ctx, 88, 3700, true); err != nil {
+		t.Fatalf("SetSyncCursor() error = %v", err)
+	}
+	for _, r := range dumpOutbox(t, rawDB) {
+		_ = st.AckOutboxItem(ctx, r.seq, r.entityType, r.entityID)
+	}
+	// 软删 pendingImgID 产生旧 epoch 墓碑，验证 ResetForNewVaultEpoch 会清除旧墓碑并仅重新入队存活可同步实体
+	if err := st.SoftDeleteItem(ctx, pendingImgID, 3800); err != nil {
+		t.Fatalf("SoftDeleteItem(pendingImgID) error = %v", err)
+	}
+
+	if err := st.ResetForNewVaultEpoch(ctx, 2, 4000); err != nil {
+		t.Fatalf("ResetForNewVaultEpoch() error = %v", err)
+	}
+	afterEpochReset, err := st.GetSyncBinding(ctx)
+	if err != nil {
+		t.Fatalf("GetSyncBinding(after ResetForNewVaultEpoch) error = %v", err)
+	}
+	if afterEpochReset.VaultEpoch != 2 || afterEpochReset.LastPulledSeq != 0 || afterEpochReset.InitialSyncDone {
+		t.Fatalf("unexpected SyncBinding after ResetForNewVaultEpoch: %+v", afterEpochReset)
+	}
+	unsyncedAfterEpoch, err := st.FilterUnsyncedBlobs(ctx, 1, []string{"b-epoch1"})
+	if err != nil || len(unsyncedAfterEpoch) != 1 {
+		t.Fatalf("expected synced_blobs cleared on ResetForNewVaultEpoch, got %+v (err=%v)", unsyncedAfterEpoch, err)
+	}
+	obEpoch2 := dumpOutbox(t, rawDB)
+	expectedEpoch2 := []string{
+		syncproto.EntityTypeClipItem + "|" + itemID,
+		syncproto.EntityTypeClipItem + "|" + loggedOutID,
+		syncproto.EntityTypeCollection + "|" + colID,
+		syncproto.EntityTypeCollectionItem + "|" + syncproto.MakeCollectionItemEntityID(colID, itemID),
+	}
+	if len(obEpoch2) != len(expectedEpoch2) {
+		t.Fatalf("expected %d alive syncable entities in outbox after ResetForNewVaultEpoch, got %d: %+v", len(expectedEpoch2), len(obEpoch2), obEpoch2)
+	}
+	for _, k := range expectedEpoch2 {
+		if _, ok := obEpoch2[k]; !ok {
+			t.Fatalf("missing expected key %q in outbox after ResetForNewVaultEpoch: %+v", k, obEpoch2)
+		}
+	}
+
+	// 3. 验证 ResetLocalDataForAccountSwitch 彻底清空本地旧账号数据与同步表
+	if err := st.ResetLocalDataForAccountSwitch(ctx); err != nil {
+		t.Fatalf("ResetLocalDataForAccountSwitch() error = %v", err)
+	}
+	listAfterReset, err := st.ListItems(ctx, model.ListQuery{Filter: model.FilterAll, Limit: 50}, 0)
+	if err != nil || len(listAfterReset.Items) != 0 {
+		t.Fatalf("expected 0 clip_items after ResetLocalDataForAccountSwitch, got %+v (err=%v)", listAfterReset, err)
+	}
+	colsAfterReset, err := st.ListCollections(ctx)
+	if err != nil || len(colsAfterReset) != 0 {
+		t.Fatalf("expected 0 collections after ResetLocalDataForAccountSwitch, got %+v (err=%v)", colsAfterReset, err)
+	}
+	if cnt, _ := st.CountOutbox(ctx); cnt != 0 {
+		t.Fatalf("expected 0 outbox items after ResetLocalDataForAccountSwitch, got %d", cnt)
+	}
+	if len(dumpSyncCollectionLinks(t, rawDB)) != 0 {
+		t.Fatalf("expected 0 sync_collection_links after ResetLocalDataForAccountSwitch")
+	}
+	bindingAfterReset, err := st.GetSyncBinding(ctx)
+	if err != nil {
+		t.Fatalf("GetSyncBinding(after account switch reset) error = %v", err)
+	}
+	if bindingAfterReset.BoundUserID != "" || bindingAfterReset.LastBoundUserID != "" {
+		t.Fatalf("expected sync_meta cleared after ResetLocalDataForAccountSwitch, got %+v", bindingAfterReset)
+	}
+	for _, tbl := range []string{"clip_items", "collections", "collection_items", "synced_blobs"} {
+		var c int
+		if err := rawDB.QueryRow("SELECT COUNT(*) FROM " + tbl).Scan(&c); err != nil || c != 0 {
+			t.Fatalf("expected table %s empty after ResetLocalDataForAccountSwitch, got count=%d err=%v", tbl, c, err)
+		}
+	}
+}

@@ -11,6 +11,7 @@ import (
 	_ "modernc.org/sqlite"
 
 	"clipgear/pkg/model"
+	"clipgear/pkg/syncproto"
 )
 
 type FormatRecord struct {
@@ -49,6 +50,63 @@ type SyncBinding struct {
 	InitialSyncDone    bool
 }
 
+type OutboxCandidate struct {
+	Seq         int64
+	EntityType  string
+	EntityID    string
+	UpdatedAt   int64
+	DeletedAt   *int64
+	ClipPayload *syncproto.ClipItemPayload
+	ColPayload  *syncproto.CollectionPayload
+	LinkPayload *syncproto.CollectionItemPayload
+}
+
+type RemoteDecodedEntity struct {
+	ServerSeq       int64
+	EntityType      string
+	EntityID        string
+	ClientUpdatedAt int64
+	DeletedAt       *int64
+	OriginDeviceID  string
+	Clip            *syncproto.ClipItemPayload
+	Col             *syncproto.CollectionPayload
+	Link            *syncproto.CollectionItemPayload
+}
+
+type RemoteBatchInput struct {
+	LocalDeviceID string
+	VaultEpoch    int
+	NowMs         int64
+	Entities      []RemoteDecodedEntity
+}
+
+type PendingThumbDownload struct {
+	ItemID        string
+	ImageBlobHash string
+	ThumbPlainSHA string
+	ThumbBlobID   string
+}
+
+type PendingBlobPrefetch struct {
+	PlainBlobSHA string
+	RemoteBlobID string
+	ByteSize     int64
+}
+
+type RelayCandidate struct {
+	ItemID            string
+	OriginDeviceID    string
+	PrevLocalCopiedAt int64
+	RemoteCopiedAt    int64
+}
+
+type ApplyRemoteResult struct {
+	Changed     bool
+	Thumbs      []PendingThumbDownload
+	Prefetches  []PendingBlobPrefetch
+	LatestRelay *RelayCandidate
+}
+
 type Store interface {
 	UpsertClipItem(ctx context.Context, rec UpsertRecord) (itemID string, isDuplicate bool, err error)
 	UpdateThumbReady(ctx context.Context, itemID string, previewMetaJSON string) error
@@ -69,8 +127,19 @@ type Store interface {
 
 	BindSyncAccount(ctx context.Context, serverURL, userID, username, deviceID string, epoch int, nowMs int64) error
 	GetSyncBinding(ctx context.Context) (*SyncBinding, error)
+	ClearSyncBinding(ctx context.Context) error
+	ResetLocalDataForAccountSwitch(ctx context.Context) error
+	ResetForNewVaultEpoch(ctx context.Context, newEpoch int, nowMs int64) error
+	SetSyncCursor(ctx context.Context, pulledSeq int64, syncAtMs int64, initialDone bool) error
+	MaxLocalDeviceCopiedAt(ctx context.Context, localDeviceID string) (int64, error)
 	CountOutbox(ctx context.Context) (int64, error)
+	ListOutboxCandidates(ctx context.Context, limit int, nowMs int64) ([]OutboxCandidate, error)
 	AckOutboxItem(ctx context.Context, seq int64, entityType, entityID string) error
+	FilterUnsyncedBlobs(ctx context.Context, vaultEpoch int, blobIDs []string) ([]string, error)
+	MarkBlobsSynced(ctx context.Context, vaultEpoch int, blobIDs []string, nowMs int64) error
+	UnmarkBlobsSynced(ctx context.Context, blobIDs []string) error
+	ApplyRemoteBatch(ctx context.Context, input RemoteBatchInput) (*ApplyRemoteResult, error)
+	FinalizeSnapshotReconciliation(ctx context.Context, prevLastSyncAt int64, aliveClipIDs, aliveColIDs, aliveLinkIDs map[string]struct{}, nowMs int64) (changed bool, err error)
 
 	ListRecentSourceApps(ctx context.Context, limit int) ([]model.SourceAppSummary, error)
 	GetStorageStats(ctx context.Context) (*model.StorageStats, error)
