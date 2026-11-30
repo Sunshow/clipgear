@@ -2,7 +2,10 @@ package history
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -28,6 +31,7 @@ type Service interface {
 	ListItems(ctx context.Context, q model.ListQuery) (*model.ListResult, error)
 	GetItemDetail(ctx context.Context, id string) (*model.ClipItemDetail, error)
 	UpdateItemText(ctx context.Context, id string, newText string) (*model.ClipItemDetail, error)
+	EnsureItemBlobs(ctx context.Context, id string, mode model.PasteMode) error
 	PasteItem(ctx context.Context, id string, mode model.PasteMode) error
 	SetPinned(ctx context.Context, id string, pinned bool) error
 	DeleteItem(ctx context.Context, id string) error
@@ -117,9 +121,24 @@ func (s *DefaultService) makeFormatRecord(uti string, data []byte) (store.Format
 	}, nil
 }
 
-func (s *DefaultService) readFormatBytes(f store.FormatRecord) ([]byte, error) {
+func hashFileSHA256(path string) (string, error) {
+	if path == "" {
+		return "", os.ErrNotExist
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	if len(data) == 0 {
+		return "", errors.New("empty file")
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+func (s *DefaultService) readFormatBytes(ctx context.Context, f store.FormatRecord) ([]byte, error) {
 	if f.BlobHash != "" {
-		return s.blobs.GetBytes(f.BlobHash)
+		return s.blobs.GetBytesContext(ctx, f.BlobHash)
 	}
 	return f.InlineData, nil
 }
@@ -182,14 +201,17 @@ func (s *DefaultService) Ingest(ctx context.Context, p capture.IngestPayload) er
 			if imgErr != nil {
 				return fmt.Errorf("normalize image: %w", imgErr)
 			}
-			_, thumbStatErr := os.Stat(s.blobs.ThumbPath(imgMeta.BlobHash))
-			thumbExists := thumbStatErr == nil
+			thumbHash, thumbErr := hashFileSHA256(s.blobs.ThumbPath(imgMeta.BlobHash))
+			thumbExists := thumbErr == nil
 			needsThumb = !thumbExists
 
 			contentHash = imgMeta.ContentHash
 			byteSize = imgMeta.ByteSize
 			metaMap["blobHash"] = imgMeta.BlobHash
 			metaMap["thumbReady"] = thumbExists
+			if thumbExists {
+				metaMap["thumbHash"] = thumbHash
+			}
 			metaMap["width"] = imgMeta.Width
 			metaMap["height"] = imgMeta.Height
 			metaMap["format"] = "png"
@@ -339,7 +361,7 @@ func (s *DefaultService) GetItemDetail(ctx context.Context, id string) (*model.C
 		var paths []string
 		for _, f := range formats {
 			if f.UTIType == "public.file-url" {
-				if raw, err := s.readFormatBytes(f); err == nil {
+				if raw, err := s.readFormatBytes(ctx, f); err == nil {
 					_ = json.Unmarshal(raw, &paths)
 				}
 			}
@@ -396,6 +418,33 @@ func (s *DefaultService) UpdateItemText(ctx context.Context, id string, newText 
 	return s.GetItemDetail(ctx, survivingID)
 }
 
+func (s *DefaultService) EnsureItemBlobs(ctx context.Context, id string, mode model.PasteMode) error {
+	detail, formats, err := s.store.GetItemByID(ctx, id)
+	if err != nil {
+		return err
+	}
+	if mode == model.PastePlainText {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(formats))
+	for _, f := range formats {
+		if detail.PrimaryType == model.TypeFile && f.UTIType != "public.file-url" {
+			continue
+		}
+		if f.BlobHash == "" {
+			continue
+		}
+		if _, ok := seen[f.BlobHash]; ok {
+			continue
+		}
+		seen[f.BlobHash] = struct{}{}
+		if err := s.blobs.EnsureBlob(ctx, f.BlobHash); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *DefaultService) PasteItem(ctx context.Context, id string, mode model.PasteMode) error {
 	detail, formats, err := s.store.GetItemByID(ctx, id)
 	if err != nil {
@@ -410,7 +459,7 @@ func (s *DefaultService) PasteItem(ctx context.Context, id string, mode model.Pa
 		var fileURLs []string
 		for _, f := range formats {
 			if f.UTIType == "public.file-url" {
-				raw, readErr := s.readFormatBytes(f)
+				raw, readErr := s.readFormatBytes(ctx, f)
 				if readErr != nil {
 					return readErr
 				}
@@ -423,7 +472,7 @@ func (s *DefaultService) PasteItem(ctx context.Context, id string, mode model.Pa
 	} else {
 		outFormats := make([]platform.FormatData, 0, len(formats))
 		for _, f := range formats {
-			raw, readErr := s.readFormatBytes(f)
+			raw, readErr := s.readFormatBytes(ctx, f)
 			if readErr != nil {
 				return readErr
 			}

@@ -1,6 +1,15 @@
 package platform
 
-import "context"
+import (
+	"context"
+	"errors"
+	"net/url"
+	"strings"
+)
+
+const SyncKeychainService = "com.sunshow.clipgear.sync"
+
+var ErrSecretNotFound = errors.New("secret not found")
 
 type FormatData struct {
 	UTI   string
@@ -47,4 +56,32 @@ type WindowIntegration interface {
 	OpenAccessibilitySettings() error
 	SetLaunchAtLogin(enabled bool) error
 	RestoreFocusAndPaste(simulateCmdV bool) error
+}
+
+type CredentialStore interface {
+	SetSecret(account string, secret []byte) error
+	GetSecret(account string) ([]byte, error)
+	DeleteSecret(account string) error
+}
+
+func NormalizeServerURL(serverURL string) string {
+	s := strings.TrimSpace(serverURL)
+	if s == "" {
+		return ""
+	}
+	u, err := url.Parse(s)
+	if err == nil && u.Scheme != "" && u.Host != "" {
+		u.Scheme = strings.ToLower(u.Scheme)
+		u.Host = strings.ToLower(u.Host)
+		u.Path = strings.TrimRight(u.Path, "/")
+		u.RawPath = ""
+		u.RawQuery = ""
+		u.Fragment = ""
+		return u.String()
+	}
+	return strings.TrimRight(strings.ToLower(s), "/")
+}
+
+func FormatCredentialAccount(serverURL, userID string) string {
+	return NormalizeServerURL(serverURL) + "|" + strings.TrimSpace(userID)
 }

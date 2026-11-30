@@ -7,7 +7,7 @@ import SearchBar from '../components/SearchBar.vue'
 import FilterTabs from '../components/FilterTabs.vue'
 import VirtualClipList from '../components/VirtualClipList.vue'
 import QuickPreviewModal from '../components/QuickPreviewModal.vue'
-import type { ClipItemSummary, PasteMode } from '../types/models'
+import type { ClipItemSummary, PasteMode, SyncStatus } from '../types/models'
 
 const props = withDefaults(defineProps<{ api?: BackendAPI }>(), {
   api: () => defaultBackendAPI,
@@ -16,8 +16,10 @@ const props = withDefaults(defineProps<{ api?: BackendAPI }>(), {
 const state = useClipboardPopup(props.api)
 const searchBarRef = ref<InstanceType<typeof SearchBar> | null>(null)
 const contextMenu = ref<{ item: ClipItemSummary; x: number; y: number } | null>(null)
+const syncStatus = ref<SyncStatus | null>(null)
 
 let toastTimer: ReturnType<typeof setTimeout> | null = null
+let syncStatusSeq = 0
 let unmounted = false
 
 const themeMode = computed(() => state.config.value?.theme ?? 'system')
@@ -30,6 +32,66 @@ const statusCountLabel = computed(() => {
   const n = state.totalCount.value >= 0 ? state.totalCount.value : state.items.value.length
   return `${n.toLocaleString()} 条记录`
 })
+
+const syncBadgeInfo = computed(() => {
+  switch (syncStatus.value?.state) {
+    case 'syncing':
+      return {
+        label: '同步中...',
+        colorClass: 'text-blue-600 dark:text-blue-400',
+        kind: 'syncing' as const,
+      }
+    case 'idle':
+      return {
+        label: '已同步',
+        colorClass: 'text-emerald-600 dark:text-emerald-400',
+        kind: 'idle' as const,
+      }
+    case 'vault_locked':
+      return {
+        label: '待解锁',
+        colorClass: 'text-amber-600 dark:text-amber-400',
+        kind: 'locked' as const,
+      }
+    case 'quota_exceeded':
+      return {
+        label: '空间已满',
+        colorClass: 'text-red-600 dark:text-red-400',
+        kind: 'warn' as const,
+      }
+    case 'auth_expired':
+      return {
+        label: '登录已过期',
+        colorClass: 'text-red-600 dark:text-red-400',
+        kind: 'warn' as const,
+      }
+    case 'offline':
+      return {
+        label: '离线',
+        colorClass: 'text-amber-600 dark:text-amber-400',
+        kind: 'offline' as const,
+      }
+    case 'disabled':
+    default:
+      return {
+        label: '未开启同步',
+        colorClass: 'text-neutral-500 hover:text-neutral-700 dark:hover:text-neutral-300',
+        kind: 'disabled' as const,
+      }
+  }
+})
+
+async function refreshSyncStatus() {
+  const seq = ++syncStatusSeq
+  try {
+    const latest = await props.api.getSyncStatus()
+    if (!unmounted && seq === syncStatusSeq && latest) {
+      syncStatus.value = latest
+    }
+  } catch {
+    // 非阻塞忽略同步状态查询错误，不干扰主弹窗列表渲染
+  }
+}
 
 function showToast(msg: string) {
   if (toastTimer) {
@@ -230,6 +292,10 @@ function onOpenSettings() {
   void props.api.openSettingsWindow().catch(reportError)
 }
 
+function onOpenSyncSettings() {
+  void props.api.openSettingsTab('sync').catch(reportError)
+}
+
 function pasteFromPreview(mode: PasteMode) {
   const detail = state.previewDetail.value
   if (!detail) return
@@ -420,6 +486,12 @@ onMounted(async () => {
       if (!state.activeCollectionId.value && state.activeFilter.value === 'today') {
         state.refreshFirstPageSafe()
       }
+      void refreshSyncStatus()
+    }),
+    props.api.onEvent('sync:status', (next: SyncStatus) => {
+      if (unmounted || !next) return
+      ++syncStatusSeq
+      syncStatus.value = next
     }),
     props.api.onEvent('config:changed', (cfg: any) => {
       if (unmounted) return
@@ -430,6 +502,8 @@ onMounted(async () => {
       showToast(t?.message || '')
     }),
   )
+
+  void refreshSyncStatus()
 
   try {
     const cfg = await props.api.getConfig()
@@ -501,12 +575,91 @@ onUnmounted(() => {
       {{ state.toastMessage.value }}
     </div>
 
-    <div class="px-3 py-1.5 border-t border-black/8 dark:border-white/10 flex items-center justify-between text-[11px] text-neutral-500">
-      <span>{{ statusCountLabel }}</span>
+    <div class="px-3 py-1.5 border-t border-black/8 dark:border-white/10 flex items-center justify-between gap-2 text-[11px] text-neutral-500">
+      <div class="flex items-center gap-1.5 min-w-0">
+        <span class="shrink-0">{{ statusCountLabel }}</span>
+        <span class="text-neutral-300 dark:text-neutral-700">·</span>
+        <button
+          type="button"
+          data-testid="popup-sync-status"
+          :title="syncStatus?.lastError || syncBadgeInfo.label"
+          class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md transition-colors hover:bg-black/5 dark:hover:bg-white/10 truncate"
+          :class="syncBadgeInfo.colorClass"
+          @click="onOpenSyncSettings"
+        >
+          <!-- 旋转同步指示 -->
+          <svg
+            v-if="syncBadgeInfo.kind === 'syncing'"
+            class="w-3 h-3 animate-spin shrink-0"
+            viewBox="0 0 16 16"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.6"
+          >
+            <path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9" stroke-linecap="round" />
+            <path d="M13.5 2.5v2.8h-2.8" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <!-- 已同步云对勾 -->
+          <svg
+            v-else-if="syncBadgeInfo.kind === 'idle'"
+            class="w-3 h-3 shrink-0"
+            viewBox="0 0 16 16"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.5"
+          >
+            <path
+              d="M4.2 12.5h7.6a2.7 2.7 0 0 0 .3-5.38A4.2 4.2 0 0 0 4.1 5.9a2.8 2.8 0 0 0 .1 6.6Z"
+              stroke-linejoin="round"
+            />
+            <path d="m6.2 9.2 1.3 1.3 2.5-2.6" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <!-- 待解锁锁头 -->
+          <svg
+            v-else-if="syncBadgeInfo.kind === 'locked'"
+            class="w-3 h-3 shrink-0"
+            viewBox="0 0 16 16"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.5"
+          >
+            <rect x="3.5" y="7" width="9" height="6.5" rx="1.5" />
+            <path d="M5.5 7V5.2a2.5 2.5 0 0 1 5 0V7" stroke-linecap="round" />
+          </svg>
+          <!-- 告警 / 配额超限 / 会话过期 -->
+          <svg
+            v-else-if="syncBadgeInfo.kind === 'warn'"
+            class="w-3 h-3 shrink-0"
+            viewBox="0 0 16 16"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.5"
+          >
+            <path d="M8 2.5 14 13H2L8 2.5Z" stroke-linejoin="round" />
+            <path d="M8 6.5v3" stroke-linecap="round" />
+            <circle cx="8" cy="11.3" r="0.6" fill="currentColor" stroke="none" />
+          </svg>
+          <!-- 默认云图标（未开启同步 / 离线） -->
+          <svg
+            v-else
+            class="w-3 h-3 shrink-0"
+            viewBox="0 0 16 16"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.5"
+          >
+            <path
+              d="M4.2 12.5h7.6a2.7 2.7 0 0 0 .3-5.38A4.2 4.2 0 0 0 4.1 5.9a2.8 2.8 0 0 0 .1 6.6Z"
+              stroke-linejoin="round"
+            />
+          </svg>
+          <span class="truncate">{{ syncBadgeInfo.label }}</span>
+        </button>
+      </div>
       <button
         v-if="!state.accessibilityTrusted.value"
         type="button"
-        class="text-blue-600 dark:text-blue-400 hover:underline"
+        class="shrink-0 text-blue-600 dark:text-blue-400 hover:underline"
         @click="onRequestAccessibility"
       >
         开启自动粘贴权限

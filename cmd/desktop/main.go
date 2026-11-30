@@ -7,7 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"sync"
+	stdsync "sync"
 	"time"
 
 	"clipgear"
@@ -18,6 +18,7 @@ import (
 	"clipgear/internal/history"
 	"clipgear/internal/platform/darwin"
 	"clipgear/internal/store"
+	"clipgear/internal/sync"
 )
 
 func waitWithTimeout(fn func(), timeout time.Duration) bool {
@@ -82,8 +83,9 @@ func main() {
 	darwinAdapter.SetAccessoryPolicy()
 
 	var histSvc *history.DefaultService
-	var coordWg sync.WaitGroup
-	var cleanupOnce sync.Once
+	var syncEngine *sync.Engine
+	var coordWg stdsync.WaitGroup
+	var cleanupOnce stdsync.Once
 	ctx, cancel := context.WithCancel(context.Background())
 	cleanup := func() {
 		cleanupOnce.Do(func() {
@@ -93,6 +95,9 @@ func main() {
 			}
 			if histSvc != nil && !waitWithTimeout(histSvc.Wait, 2*time.Second) {
 				log.Printf("timed out waiting for history background workers shutdown")
+			}
+			if syncEngine != nil && !waitWithTimeout(syncEngine.Wait, 2*time.Second) {
+				log.Printf("timed out waiting for sync engine shutdown")
 			}
 			_ = sqliteStore.Close()
 			closeLog()
@@ -113,6 +118,11 @@ func main() {
 			return histSvc
 		},
 	)
+
+	syncEngine = sync.NewEngine(cfgMgr, sqliteStore, blobMgr, darwinAdapter, darwinAdapter, desktop)
+	blobMgr.SetRemoteProvider(syncEngine)
+	desktop.SetSyncController(syncEngine)
+	syncEngine.Start(ctx)
 
 	histSvc.StartBackgroundWorkers(ctx)
 	coord := capture.NewCoordinator(cfgMgr, darwinAdapter, darwinAdapter, histSvc, 250)

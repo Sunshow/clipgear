@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { defaultBackendAPI, type BackendAPI } from '../api/bridge'
 import { useTheme } from '../composables/useTheme'
+import SyncSettingsPanel from '../components/SyncSettingsPanel.vue'
 import type {
   AppConfig,
   BenchmarkReport,
@@ -9,7 +10,17 @@ import type {
   StorageStats,
 } from '../types/models'
 
-type SettingsTab = 'general' | 'storage' | 'privacy' | 'about'
+type SettingsTab = 'general' | 'sync' | 'storage' | 'privacy' | 'about'
+
+function isValidSettingsTab(val: unknown): val is SettingsTab {
+  return (
+    val === 'general' ||
+    val === 'sync' ||
+    val === 'storage' ||
+    val === 'privacy' ||
+    val === 'about'
+  )
+}
 
 const props = withDefaults(defineProps<{ api?: BackendAPI }>(), {
   api: () => defaultBackendAPI,
@@ -35,6 +46,7 @@ const CLIP_REFRESH_DEBOUNCE_MS = 150
 let noticeTimer: ReturnType<typeof setTimeout> | null = null
 let clipRefreshTimer: ReturnType<typeof setTimeout> | null = null
 let windowHiddenByHost = false
+let tabExplicitlySet = false
 let cfgSeq = 0
 let loadSeq = 0
 let clipDataSeq = 0
@@ -74,8 +86,14 @@ function reportError(err: unknown) {
 }
 
 function selectTab(tab: SettingsTab) {
+  tabExplicitlySet = true
   recordingShortcut.value = false
   activeTab.value = tab
+}
+
+function onChildConfigUpdated(next: AppConfig) {
+  ++cfgSeq
+  cfg.value = normalizeConfig(next)
 }
 
 function formatMB(bytes: number) {
@@ -365,6 +383,9 @@ onMounted(async () => {
       if (unmounted) return
       windowHiddenByHost = false
       recordingShortcut.value = false
+      if (isValidSettingsTab(payload?.tab)) {
+        selectTab(payload.tab)
+      }
       if (typeof payload?.accessibilityTrusted === 'boolean') {
         ++loadSeq
         axTrusted.value = payload.accessibilityTrusted
@@ -397,6 +418,14 @@ onMounted(async () => {
       }
     }),
   )
+  void Promise.resolve(props.api.consumePendingSettingsTab())
+    .then((pendingTab) => {
+      if (!unmounted && !tabExplicitlySet && isValidSettingsTab(pendingTab)) {
+        selectTab(pendingTab)
+      }
+    })
+    .catch(() => {})
+
   try {
     await loadAll()
   } catch (err) {
@@ -426,6 +455,7 @@ onUnmounted(() => {
         <button
           v-for="t in [
             { id: 'general', label: '通用与快捷键' },
+            { id: 'sync', label: '云同步' },
             { id: 'storage', label: '存储与清理' },
             { id: 'privacy', label: '隐私与过滤' },
             { id: 'about', label: '关于与压测' },
@@ -538,7 +568,14 @@ onUnmounted(() => {
         </div>
       </section>
 
-      <!-- 2. 存储与清理 -->
+      <!-- 2. 云同步 -->
+      <SyncSettingsPanel
+        v-if="activeTab === 'sync'"
+        :api="props.api"
+        @config-updated="onChildConfigUpdated"
+      />
+
+      <!-- 3. 存储与清理 -->
       <section v-if="activeTab === 'storage'" class="space-y-3.5">
         <div class="grid grid-cols-2 gap-3">
           <div>

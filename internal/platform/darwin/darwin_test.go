@@ -5,6 +5,7 @@ package darwin_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -246,5 +247,142 @@ func TestDarwinAdapter_GoroutinePoolAndInvalidArguments(t *testing.T) {
 	}
 	if b, err := adapter.ExtractAppIconPNG(invalidUTF8); err != nil || b != nil {
 		t.Fatalf("expected nil, nil for invalid UTF-8 bundleID, got len=%d err=%v", len(b), err)
+	}
+}
+
+func TestFormatCredentialAccount_Normalization(t *testing.T) {
+	got := platform.FormatCredentialAccount("HTTPS://Clip.Example.com:8443/ ", "u1")
+	want := "https://clip.example.com:8443|u1"
+	if got != want {
+		t.Fatalf("FormatCredentialAccount() = %q, want %q", got, want)
+	}
+
+	gotSubpath := platform.FormatCredentialAccount("  HTTP://Clip.Example.com/subpath/// ", " u2 ")
+	wantSubpath := "http://clip.example.com/subpath|u2"
+	if gotSubpath != wantSubpath {
+		t.Fatalf("FormatCredentialAccount(subpath) = %q, want %q", gotSubpath, wantSubpath)
+	}
+
+	// 验证 MockPlatform 的 CredentialStore 行为一致
+	mock := platform.NewMockPlatform()
+	if _, err := mock.GetSecret(got); !errors.Is(err, platform.ErrSecretNotFound) {
+		t.Fatalf("mock GetSecret(missing) error = %v, want ErrSecretNotFound", err)
+	}
+	orig := []byte(`{"refreshToken":"rt-1","vaultEpoch":1}`)
+	if err := mock.SetSecret(got, orig); err != nil {
+		t.Fatalf("mock SetSecret() error = %v", err)
+	}
+	orig[0] = 'X' // 修改调用方切片不影响已存数据
+	readBack, err := mock.GetSecret(got)
+	if err != nil || string(readBack) != `{"refreshToken":"rt-1","vaultEpoch":1}` {
+		t.Fatalf("mock GetSecret() = %q, err = %v", string(readBack), err)
+	}
+	if err := mock.DeleteSecret(got); err != nil {
+		t.Fatalf("mock DeleteSecret() error = %v", err)
+	}
+	if err := mock.DeleteSecret(got); err != nil {
+		t.Fatalf("mock second DeleteSecret() error = %v", err)
+	}
+}
+
+func TestDarwinAdapter_KeychainRoundtripAndDelete(t *testing.T) {
+	adapter := darwin.NewAdapter()
+	account := "https://test.clipgear.local|" + t.Name()
+	otherAccount := platform.FormatCredentialAccount("https://other.clipgear.local/", t.Name())
+	t.Cleanup(func() {
+		_ = adapter.DeleteSecret(account)
+		_ = adapter.DeleteSecret(otherAccount)
+	})
+
+	// 1. 不存在时返回 platform.ErrSecretNotFound
+	if _, err := adapter.GetSecret(account); !errors.Is(err, platform.ErrSecretNotFound) {
+		t.Fatalf("GetSecret(nonexistent) error = %v, want %v", err, platform.ErrSecretNotFound)
+	}
+
+	// 2. SetSecret -> GetSecret 字节完全一致，且不同服务端账号严格隔离
+	secretV1 := []byte(`{"refreshToken":"tok-v1","vaultKeyBase64":"dGVzdC1rZXk=","vaultEpoch":1}`)
+	if err := adapter.SetSecret(account, secretV1); err != nil {
+		t.Fatalf("SetSecret(v1) error = %v", err)
+	}
+	gotV1, err := adapter.GetSecret(account)
+	if err != nil {
+		t.Fatalf("GetSecret(v1) error = %v", err)
+	}
+	if !bytes.Equal(gotV1, secretV1) {
+		t.Fatalf("GetSecret(v1) = %q, want %q", gotV1, secretV1)
+	}
+	if _, err := adapter.GetSecret(otherAccount); !errors.Is(err, platform.ErrSecretNotFound) {
+		t.Fatalf("expected otherAccount isolated and not found, got err = %v", err)
+	}
+
+	otherSecret := []byte(`{"refreshToken":"other-server-token","vaultEpoch":2}`)
+	if err := adapter.SetSecret(otherAccount, otherSecret); err != nil {
+		t.Fatalf("SetSecret(otherAccount) error = %v", err)
+	}
+
+	// 3. 再次 SetSecret 覆盖更新成功
+	secretV2 := []byte(`{"refreshToken":"tok-v2-rotated","vaultKeyBase64":"bmV3LWtleQ==","vaultEpoch":3}`)
+	if err := adapter.SetSecret(account, secretV2); err != nil {
+		t.Fatalf("SetSecret(v2 overwrite) error = %v", err)
+	}
+	gotV2, err := adapter.GetSecret(account)
+	if err != nil {
+		t.Fatalf("GetSecret(v2) error = %v", err)
+	}
+	if !bytes.Equal(gotV2, secretV2) {
+		t.Fatalf("GetSecret(v2) = %q, want %q", gotV2, secretV2)
+	}
+
+	// 确认另一服务端凭据未受影响
+	gotOther, err := adapter.GetSecret(otherAccount)
+	if err != nil || !bytes.Equal(gotOther, otherSecret) {
+		t.Fatalf("GetSecret(otherAccount) = %q, err = %v, want %q", gotOther, err, otherSecret)
+	}
+
+	// 4. DeleteSecret 后再读返回 platform.ErrSecretNotFound
+	if err := adapter.DeleteSecret(account); err != nil {
+		t.Fatalf("DeleteSecret() error = %v", err)
+	}
+	if _, err := adapter.GetSecret(account); !errors.Is(err, platform.ErrSecretNotFound) {
+		t.Fatalf("GetSecret(after delete) error = %v, want %v", err, platform.ErrSecretNotFound)
+	}
+
+	// 5. 重复 DeleteSecret 幂等返回 nil
+	if err := adapter.DeleteSecret(account); err != nil {
+		t.Fatalf("idempotent DeleteSecret() error = %v, want nil", err)
+	}
+
+	// 6. 空账号与非法 UTF-8 账号安全返回 error，且独立 OS 线程无外层 AutoreleasePool 调用安全
+	invalidUTF8 := string([]byte{0xff, 0xfe, 0xfd})
+	if err := adapter.SetSecret("   ", []byte("x")); err == nil {
+		t.Fatal("expected error for blank account in SetSecret")
+	}
+	if _, err := adapter.GetSecret(""); err == nil {
+		t.Fatal("expected error for empty account in GetSecret")
+	}
+	if err := adapter.DeleteSecret(""); err == nil {
+		t.Fatal("expected error for empty account in DeleteSecret")
+	}
+	if err := adapter.SetSecret(invalidUTF8, []byte("x")); err == nil {
+		t.Fatal("expected error for invalid UTF-8 account in SetSecret")
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		b, err := adapter.GetSecret(otherAccount)
+		if err != nil {
+			errCh <- err
+			return
+		}
+		if !bytes.Equal(b, otherSecret) {
+			errCh <- errors.New("goroutine GetSecret mismatch")
+			return
+		}
+		errCh <- adapter.DeleteSecret(otherAccount)
+	}()
+	if err := <-errCh; err != nil {
+		t.Fatalf("goroutine keychain access error = %v", err)
 	}
 }

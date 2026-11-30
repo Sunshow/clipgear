@@ -4,11 +4,15 @@ import type {
   BenchmarkReport,
   ClipItemDetail,
   Collection,
+  DeviceInfo,
   ListQuery,
   ListResult,
   PasteMode,
   SourceAppSummary,
   StorageStats,
+  SyncAccountSwitchCheck,
+  SyncAuthInput,
+  SyncStatus,
 } from '../types/models'
 
 const BINDING_PREFIX = 'clipgear/internal/app.ClipGearBinding.'
@@ -31,8 +35,23 @@ export interface BackendAPI {
   setPauseCapture(paused: boolean): Promise<AppConfig>
   hidePopup(): Promise<void>
   openSettingsWindow(): Promise<void>
+  openSettingsTab(tab: string): Promise<void>
+  consumePendingSettingsTab(): Promise<string>
   setContextMenuOpen(open: boolean): Promise<void>
   quitApp(): Promise<void>
+  getSyncStatus(): Promise<SyncStatus>
+  checkSyncAccountSwitch(serverUrl: string, username: string): Promise<SyncAccountSwitchCheck>
+  syncRegister(input: SyncAuthInput): Promise<SyncStatus>
+  syncLogin(input: SyncAuthInput): Promise<SyncStatus>
+  syncLogout(): Promise<SyncStatus>
+  syncInitVault(syncPassphrase: string): Promise<SyncStatus>
+  syncUnlockVault(syncPassphrase: string): Promise<SyncStatus>
+  syncChangePassphrase(oldPassphrase: string, newPassphrase: string): Promise<void>
+  syncResetVault(newPassphrase: string): Promise<SyncStatus>
+  triggerSyncNow(): Promise<SyncStatus>
+  listSyncDevices(): Promise<DeviceInfo[]>
+  renameSyncDevice(deviceId: string, newName: string): Promise<void>
+  revokeSyncDevice(deviceId: string): Promise<void>
   getAccessibilityStatus(): Promise<boolean>
   requestAccessibilityPermission(): Promise<boolean>
   openDataDirectory(): Promise<void>
@@ -63,8 +82,27 @@ export const defaultBackendAPI: BackendAPI = {
   setPauseCapture: (paused) => Call.ByName(BINDING_PREFIX + 'SetPauseCapture', paused),
   hidePopup: () => Call.ByName(BINDING_PREFIX + 'HidePopup'),
   openSettingsWindow: () => Call.ByName(BINDING_PREFIX + 'OpenSettingsWindow'),
+  openSettingsTab: (tab) => Call.ByName(BINDING_PREFIX + 'OpenSettingsTab', tab),
+  consumePendingSettingsTab: () => Call.ByName(BINDING_PREFIX + 'ConsumePendingSettingsTab'),
   setContextMenuOpen: (open) => Call.ByName(BINDING_PREFIX + 'SetContextMenuOpen', open),
   quitApp: () => Call.ByName(BINDING_PREFIX + 'QuitApp'),
+  getSyncStatus: () => Call.ByName(BINDING_PREFIX + 'GetSyncStatus'),
+  checkSyncAccountSwitch: (serverUrl, username) =>
+    Call.ByName(BINDING_PREFIX + 'CheckSyncAccountSwitch', serverUrl, username),
+  syncRegister: (input) => Call.ByName(BINDING_PREFIX + 'SyncRegister', input),
+  syncLogin: (input) => Call.ByName(BINDING_PREFIX + 'SyncLogin', input),
+  syncLogout: () => Call.ByName(BINDING_PREFIX + 'SyncLogout'),
+  syncInitVault: (syncPassphrase) => Call.ByName(BINDING_PREFIX + 'SyncInitVault', syncPassphrase),
+  syncUnlockVault: (syncPassphrase) =>
+    Call.ByName(BINDING_PREFIX + 'SyncUnlockVault', syncPassphrase),
+  syncChangePassphrase: (oldPassphrase, newPassphrase) =>
+    Call.ByName(BINDING_PREFIX + 'SyncChangePassphrase', oldPassphrase, newPassphrase),
+  syncResetVault: (newPassphrase) => Call.ByName(BINDING_PREFIX + 'SyncResetVault', newPassphrase),
+  triggerSyncNow: () => Call.ByName(BINDING_PREFIX + 'TriggerSyncNow'),
+  listSyncDevices: () => Call.ByName(BINDING_PREFIX + 'ListSyncDevices'),
+  renameSyncDevice: (deviceId, newName) =>
+    Call.ByName(BINDING_PREFIX + 'RenameSyncDevice', deviceId, newName),
+  revokeSyncDevice: (deviceId) => Call.ByName(BINDING_PREFIX + 'RevokeSyncDevice', deviceId),
   getAccessibilityStatus: () => Call.ByName(BINDING_PREFIX + 'GetAccessibilityStatus'),
   requestAccessibilityPermission: () => Call.ByName(BINDING_PREFIX + 'RequestAccessibilityPermission'),
   openDataDirectory: () => Call.ByName(BINDING_PREFIX + 'OpenDataDirectory'),

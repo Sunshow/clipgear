@@ -3,15 +3,19 @@ package app_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"image"
 	"image/color"
 	"image/png"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
-	"sync"
+	stdsync "sync"
+	"sync/atomic"
 	"testing"
 
 	"clipgear/internal/app"
@@ -21,6 +25,7 @@ import (
 	"clipgear/internal/history"
 	"clipgear/internal/platform"
 	"clipgear/internal/store"
+	"clipgear/internal/sync"
 	"clipgear/pkg/model"
 )
 
@@ -172,9 +177,11 @@ func TestAssetMiddleware_Thumbs_CachedIcon_Methods_AndMissingAssets(t *testing.T
 }
 
 type mockWinCtrl struct {
-	mu          sync.Mutex
+	mu          stdsync.Mutex
 	hideCount   int
 	openSetCnt  int
+	lastTab     string
+	pendingTab  string
 	ctxMenuOpen bool
 	quitCount   int
 	rebindErr   error
@@ -189,9 +196,27 @@ func (m *mockWinCtrl) HidePopup() {
 }
 
 func (m *mockWinCtrl) OpenSettings() {
+	m.OpenSettingsTab("general")
+}
+
+func (m *mockWinCtrl) OpenSettingsTab(tab string) {
+	target := strings.TrimSpace(tab)
+	if target == "" {
+		target = "general"
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.openSetCnt++
+	m.lastTab = target
+	m.pendingTab = target
+}
+
+func (m *mockWinCtrl) ConsumePendingSettingsTab() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	t := m.pendingTab
+	m.pendingTab = ""
+	return t
 }
 
 func (m *mockWinCtrl) SetContextMenuOpen(open bool) {
@@ -220,7 +245,7 @@ type mockEvent struct {
 }
 
 type mockEmitter struct {
-	mu     sync.Mutex
+	mu     stdsync.Mutex
 	events []mockEvent
 }
 
@@ -372,12 +397,12 @@ func TestClipGearBinding_FacadeWorkflows_AndConfigGuards(t *testing.T) {
 		t.Fatalf("SetPauseCapture(true) failed: %+v, err=%v", pausedCfg, err)
 	}
 
-	// 窗口控制与权限探测（此前两次 PasteItem 已各调用一次 HidePopup，此处再调用一次共 3 次）
+	// 窗口控制与权限探测（此前成功 PasteItem 调用一次 HidePopup，缺失条目预检失败保持弹窗不隐藏，此处再调用一次共 2 次）
 	binding.HidePopup()
 	binding.OpenSettingsWindow()
 	binding.SetContextMenuOpen(true)
 	binding.QuitApp()
-	if winCtrl.hideCount != 3 || winCtrl.openSetCnt != 1 || !winCtrl.ctxMenuOpen || winCtrl.quitCount != 1 {
+	if winCtrl.hideCount != 2 || winCtrl.openSetCnt != 1 || !winCtrl.ctxMenuOpen || winCtrl.quitCount != 1 {
 		t.Fatalf("unexpected window controller state: %+v", winCtrl)
 	}
 
@@ -413,5 +438,563 @@ func TestClipGearBinding_FacadeWorkflows_AndConfigGuards(t *testing.T) {
 	}
 	if clearedHist, err := binding.ClearUnprotectedHistory(); err != nil || clearedHist != 1 {
 		t.Fatalf("ClearUnprotectedHistory() expected 1, got %d, err=%v", clearedHist, err)
+	}
+}
+
+func TestAssetMiddleware_RemoteBlobFallback(t *testing.T) {
+	tmp := t.TempDir()
+	blobMgr, err := blob.NewFSManager(
+		filepath.Join(tmp, "blobs"),
+		filepath.Join(tmp, "thumbs"),
+		filepath.Join(tmp, "icons"),
+	)
+	if err != nil {
+		t.Fatalf("NewFSManager() error = %v", err)
+	}
+
+	remotePayload := []byte("remote-on-demand-asset-bytes")
+	sum := sha256.Sum256(remotePayload)
+	validHash := hex.EncodeToString(sum[:])
+	failHash := strings.Repeat("f", 64)
+
+	var remoteCalls atomic.Int32
+	blobMgr.SetRemoteProvider(blob.RemoteBlobProviderFunc(func(_ context.Context, plainSHA256 string) ([]byte, error) {
+		remoteCalls.Add(1)
+		if plainSHA256 == validHash {
+			return remotePayload, nil
+		}
+		return nil, errors.New("network unreachable")
+	}))
+
+	if _, err := os.Stat(blobMgr.BlobPath(validHash)); !os.IsNotExist(err) {
+		t.Fatalf("expected blob absent before HTTP request, stat err=%v", err)
+	}
+
+	handler := app.NewLocalAssetMiddleware(blobMgr, nil)
+
+	// 1. 本地缺失但远端可拉取：返回 200 OK + immutable 缓存头 + 完整内容，且落盘缓存
+	recOK := httptest.NewRecorder()
+	handler.ServeHTTP(recOK, httptest.NewRequest(http.MethodGet, "/local-assets/blob/"+validHash, nil))
+	if recOK.Code != http.StatusOK || !strings.Contains(recOK.Header().Get("Cache-Control"), "immutable") {
+		t.Fatalf("expected 200 OK with immutable Cache-Control, got code=%d cc=%q", recOK.Code, recOK.Header().Get("Cache-Control"))
+	}
+	if !bytes.Equal(recOK.Body.Bytes(), remotePayload) {
+		t.Fatalf("unexpected fetched blob body: %q", recOK.Body.String())
+	}
+	if got := remoteCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 remote fetch call, got %d", got)
+	}
+
+	// 再次请求命中本地磁盘，不再触发远端拉取
+	recCached := httptest.NewRecorder()
+	handler.ServeHTTP(recCached, httptest.NewRequest(http.MethodGet, "/local-assets/blob/"+validHash, nil))
+	if recCached.Code != http.StatusOK || remoteCalls.Load() != 1 {
+		t.Fatalf("expected cached hit without extra remote call, code=%d calls=%d", recCached.Code, remoteCalls.Load())
+	}
+
+	// 2. 本地缺失且远端拉取失败：返回 404
+	recFail := httptest.NewRecorder()
+	handler.ServeHTTP(recFail, httptest.NewRequest(http.MethodGet, "/local-assets/blob/"+failHash, nil))
+	if recFail.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 when remote fetch fails, got %d", recFail.Code)
+	}
+	if strings.Contains(recFail.Header().Get("Cache-Control"), "immutable") {
+		t.Fatalf("expected 404 response not marked immutable, got %q", recFail.Header().Get("Cache-Control"))
+	}
+}
+
+type mockSyncController struct {
+	mu                stdsync.Mutex
+	status            model.SyncStatus
+	switchCheck       model.SyncAccountSwitchCheck
+	devices           []model.DeviceInfo
+	calls             []string
+	lastSwitchServer  string
+	lastSwitchUser    string
+	lastAuthInput     model.SyncAuthInput
+	lastPassphrase    string
+	lastOldPassphrase string
+	lastNewPassphrase string
+	lastDeviceID      string
+	lastDeviceName    string
+	notifyLocalCount  int
+	onCfgChangedCount int
+}
+
+var _ sync.Controller = (*mockSyncController)(nil)
+
+func (m *mockSyncController) record(call string) {
+	m.calls = append(m.calls, call)
+}
+
+func (m *mockSyncController) statusCopy() *model.SyncStatus {
+	cp := m.status
+	return &cp
+}
+
+func (m *mockSyncController) GetStatus(_ context.Context) (*model.SyncStatus, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.record("GetStatus")
+	return m.statusCopy(), nil
+}
+
+func (m *mockSyncController) CheckAccountSwitch(_ context.Context, serverURL, username string) (*model.SyncAccountSwitchCheck, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.record("CheckAccountSwitch")
+	m.lastSwitchServer = serverURL
+	m.lastSwitchUser = username
+	cp := m.switchCheck
+	return &cp, nil
+}
+
+func (m *mockSyncController) Register(_ context.Context, input model.SyncAuthInput) (*model.SyncStatus, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.record("Register")
+	m.lastAuthInput = input
+	m.status.State = model.SyncStateVaultLocked
+	m.status.ServerURL = input.ServerURL
+	m.status.Username = input.Username
+	return m.statusCopy(), nil
+}
+
+func (m *mockSyncController) Login(_ context.Context, input model.SyncAuthInput) (*model.SyncStatus, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.record("Login")
+	m.lastAuthInput = input
+	m.status.State = model.SyncStateVaultLocked
+	m.status.ServerURL = input.ServerURL
+	m.status.Username = input.Username
+	return m.statusCopy(), nil
+}
+
+func (m *mockSyncController) Logout(_ context.Context) (*model.SyncStatus, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.record("Logout")
+	m.status.State = model.SyncStateDisabled
+	return m.statusCopy(), nil
+}
+
+func (m *mockSyncController) InitVault(_ context.Context, syncPassphrase string) (*model.SyncStatus, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.record("InitVault")
+	m.lastPassphrase = syncPassphrase
+	m.status.VaultInitialized = true
+	m.status.VaultEpoch = 1
+	m.status.State = model.SyncStateIdle
+	return m.statusCopy(), nil
+}
+
+func (m *mockSyncController) UnlockVault(_ context.Context, syncPassphrase string) (*model.SyncStatus, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.record("UnlockVault")
+	m.lastPassphrase = syncPassphrase
+	m.status.State = model.SyncStateIdle
+	return m.statusCopy(), nil
+}
+
+func (m *mockSyncController) ChangePassphrase(_ context.Context, oldPassphrase, newPassphrase string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.record("ChangePassphrase")
+	m.lastOldPassphrase = oldPassphrase
+	m.lastNewPassphrase = newPassphrase
+	return nil
+}
+
+func (m *mockSyncController) ResetVault(_ context.Context, newPassphrase string) (*model.SyncStatus, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.record("ResetVault")
+	m.lastPassphrase = newPassphrase
+	m.status.VaultEpoch++
+	m.status.State = model.SyncStateIdle
+	return m.statusCopy(), nil
+}
+
+func (m *mockSyncController) TriggerSyncNow(_ context.Context) (*model.SyncStatus, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.record("TriggerSyncNow")
+	return m.statusCopy(), nil
+}
+
+func (m *mockSyncController) ListDevices(_ context.Context) ([]model.DeviceInfo, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.record("ListDevices")
+	out := make([]model.DeviceInfo, len(m.devices))
+	copy(out, m.devices)
+	return out, nil
+}
+
+func (m *mockSyncController) RenameDevice(_ context.Context, deviceID, newName string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.record("RenameDevice")
+	m.lastDeviceID = deviceID
+	m.lastDeviceName = newName
+	return nil
+}
+
+func (m *mockSyncController) RevokeDevice(_ context.Context, deviceID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.record("RevokeDevice")
+	m.lastDeviceID = deviceID
+	return nil
+}
+
+func (m *mockSyncController) NotifyLocalChange() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.notifyLocalCount++
+}
+
+func (m *mockSyncController) OnConfigChanged() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.onCfgChangedCount++
+}
+
+func TestClipGearBinding_PasteItem_PreFlightEnsureBlob(t *testing.T) {
+	tmp := t.TempDir()
+	cfgMgr, err := config.NewFileManager(filepath.Join(tmp, "config.json"))
+	if err != nil {
+		t.Fatalf("NewFileManager() error = %v", err)
+	}
+	blobMgr, err := blob.NewFSManager(
+		filepath.Join(tmp, "blobs"),
+		filepath.Join(tmp, "thumbs"),
+		filepath.Join(tmp, "icons"),
+	)
+	if err != nil {
+		t.Fatalf("NewFSManager() error = %v", err)
+	}
+	st, err := store.OpenSQLiteStore(filepath.Join(tmp, "clipgear.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLiteStore() error = %v", err)
+	}
+	defer st.Close()
+
+	plat := platform.NewMockPlatform()
+	emitter := &mockEmitter{}
+	winCtrl := &mockWinCtrl{}
+	svc := history.NewService(cfgMgr, st, blobMgr, plat, plat, plat, emitter)
+	defer svc.Wait()
+	binding := app.NewClipGearBinding(tmp, cfgMgr, svc, plat, winCtrl, emitter)
+
+	// 构造一张 PNG 图片入库后删除本地原图 Blob，模拟尚未缓存原图的远端同步条目
+	img := image.NewNRGBA(image.Rect(0, 0, 24, 24))
+	img.SetNRGBA(2, 2, color.NRGBA{R: 255, G: 80, B: 20, A: 255})
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, img); err != nil {
+		t.Fatalf("png.Encode() error = %v", err)
+	}
+
+	if err := svc.Ingest(context.Background(), capture.IngestPayload{
+		PrimaryType:   model.TypeImage,
+		RawImageBytes: pngBuf.Bytes(),
+		PreviewMeta:   map[string]any{},
+		SourceApp:     platform.AppInfo{BundleID: "com.apple.Preview", Name: "Preview"},
+	}); err != nil {
+		t.Fatalf("Ingest(image) error = %v", err)
+	}
+
+	listRes, err := binding.ListItems(model.ListQuery{Filter: model.FilterAll, Limit: 10})
+	if err != nil || len(listRes.Items) != 1 {
+		t.Fatalf("ListItems() unexpected: %+v, err=%v", listRes, err)
+	}
+	imgItemID := listRes.Items[0].ID
+
+	// 找到并删除本地原图 Blob 文件
+	var origPNGBytes []byte
+	var origBlobHash string
+	_ = filepath.WalkDir(filepath.Join(tmp, "blobs"), func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr == nil && !d.IsDir() && blob.IsValidSHA256Hex(d.Name()) {
+			raw, rErr := os.ReadFile(path)
+			if rErr == nil {
+				origPNGBytes = raw
+				origBlobHash = d.Name()
+			}
+		}
+		return nil
+	})
+	if origBlobHash == "" {
+		t.Fatal("expected normalized image blob on disk")
+	}
+	if err := os.Remove(blobMgr.BlobPath(origBlobHash)); err != nil {
+		t.Fatalf("os.Remove(blob) error = %v", err)
+	}
+
+	var allowRemote atomic.Bool
+	blobMgr.SetRemoteProvider(blob.RemoteBlobProviderFunc(func(_ context.Context, plainSHA256 string) ([]byte, error) {
+		if !allowRemote.Load() {
+			return nil, errors.New("offline")
+		}
+		if plainSHA256 == origBlobHash {
+			return origPNGBytes, nil
+		}
+		return nil, errors.New("unexpected blob hash")
+	}))
+
+	// 1. 远端大对象离线拉取失败时：不隐藏悬浮窗、发射 app:toast 并返回错误
+	toastBefore := emitter.countByName("app:toast")
+	if err := binding.PasteItem(imgItemID, model.PasteOriginal); err == nil {
+		t.Fatal("expected PasteItem(PasteOriginal) to fail when remote blob fetch fails")
+	}
+	if winCtrl.hideCount != 0 {
+		t.Fatalf("expected HidePopup NOT called when EnsureItemBlobs fails, got hideCount=%d", winCtrl.hideCount)
+	}
+	if emitter.countByName("app:toast") <= toastBefore {
+		t.Fatal("expected app:toast emitted when remote blob pre-flight fails")
+	}
+	if plat.PasteCalls != 0 {
+		t.Fatalf("expected RestoreFocusAndPaste not called on pre-flight failure, got %d", plat.PasteCalls)
+	}
+
+	// 2. 远端恢复可拉取后：正常拉回缓存、隐藏窗口并完成粘贴
+	allowRemote.Store(true)
+	if err := binding.PasteItem(imgItemID, model.PasteOriginal); err != nil {
+		t.Fatalf("PasteItem(PasteOriginal) online error = %v", err)
+	}
+	if winCtrl.hideCount != 1 {
+		t.Fatalf("expected HidePopup called once after blob ready, got hideCount=%d", winCtrl.hideCount)
+	}
+	if plat.PasteCalls != 1 {
+		t.Fatalf("expected RestoreFocusAndPaste called once, got %d", plat.PasteCalls)
+	}
+	if len(plat.LastWrite.Formats) != 1 || !bytes.Equal(plat.LastWrite.Formats[0].Bytes, origPNGBytes) {
+		t.Fatalf("expected fetched PNG bytes written to system clipboard")
+	}
+}
+
+func TestClipGearBinding_SetSyncControllerAndAll14NewBindings(t *testing.T) {
+	tmp := t.TempDir()
+	cfgMgr, err := config.NewFileManager(filepath.Join(tmp, "config.json"))
+	if err != nil {
+		t.Fatalf("NewFileManager() error = %v", err)
+	}
+	blobMgr, err := blob.NewFSManager(
+		filepath.Join(tmp, "blobs"),
+		filepath.Join(tmp, "thumbs"),
+		filepath.Join(tmp, "icons"),
+	)
+	if err != nil {
+		t.Fatalf("NewFSManager() error = %v", err)
+	}
+	st, err := store.OpenSQLiteStore(filepath.Join(tmp, "clipgear.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLiteStore() error = %v", err)
+	}
+	defer st.Close()
+
+	plat := platform.NewMockPlatform()
+	emitter := &mockEmitter{}
+	winCtrl := &mockWinCtrl{}
+	svc := history.NewService(cfgMgr, st, blobMgr, plat, plat, plat, emitter)
+	defer svc.Wait()
+	binding := app.NewClipGearBinding(tmp, cfgMgr, svc, plat, winCtrl, emitter)
+
+	mockCtrl := &mockSyncController{
+		status: model.SyncStatus{
+			State:   model.SyncStateIdle,
+			Enabled: true,
+			UserID:  "user-1",
+		},
+		switchCheck: model.SyncAccountSwitchCheck{
+			NeedsConfirm:   true,
+			BoundServerURL: "https://old.example.com",
+			BoundUsername:  "bob",
+		},
+		devices: []model.DeviceInfo{
+			{DeviceID: "dev-1", DeviceName: "MacBook Pro", Platform: "darwin", IsCurrent: true},
+		},
+	}
+	binding.SetSyncController(mockCtrl)
+
+	// 1. OpenSettingsTab + ConsumePendingSettingsTab() (string, error)
+	binding.OpenSettingsTab("sync")
+	if winCtrl.lastTab != "sync" {
+		t.Fatalf("expected winCtrl.lastTab = %q, got %q", "sync", winCtrl.lastTab)
+	}
+	tab1, err := binding.ConsumePendingSettingsTab()
+	if err != nil || tab1 != "sync" {
+		t.Fatalf("ConsumePendingSettingsTab() first call = (%q, %v), want (\"sync\", nil)", tab1, err)
+	}
+	tab2, err := binding.ConsumePendingSettingsTab()
+	if err != nil || tab2 != "" {
+		t.Fatalf("ConsumePendingSettingsTab() second call = (%q, %v), want (\"\", nil)", tab2, err)
+	}
+
+	// 2~14. 全部 13 个云同步绑定方法
+	if stGot, err := binding.GetSyncStatus(); err != nil || stGot.UserID != "user-1" {
+		t.Fatalf("GetSyncStatus() = (%+v, %v)", stGot, err)
+	}
+	if sw, err := binding.CheckSyncAccountSwitch("https://sync.example.com", "alice"); err != nil || !sw.NeedsConfirm || mockCtrl.lastSwitchUser != "alice" {
+		t.Fatalf("CheckSyncAccountSwitch() = (%+v, %v)", sw, err)
+	}
+	authIn := model.SyncAuthInput{
+		ServerURL: "https://sync.example.com",
+		Username:  "alice",
+		Password:  "login-pass",
+	}
+	if regSt, err := binding.SyncRegister(authIn); err != nil || regSt.Username != "alice" {
+		t.Fatalf("SyncRegister() = (%+v, %v)", regSt, err)
+	}
+	if loginSt, err := binding.SyncLogin(authIn); err != nil || loginSt.State != model.SyncStateVaultLocked {
+		t.Fatalf("SyncLogin() = (%+v, %v)", loginSt, err)
+	}
+	if initSt, err := binding.SyncInitVault("vault-secret-1"); err != nil || !initSt.VaultInitialized || initSt.VaultEpoch != 1 {
+		t.Fatalf("SyncInitVault() = (%+v, %v)", initSt, err)
+	}
+	if unlockSt, err := binding.SyncUnlockVault("vault-secret-1"); err != nil || unlockSt.State != model.SyncStateIdle {
+		t.Fatalf("SyncUnlockVault() = (%+v, %v)", unlockSt, err)
+	}
+	if err := binding.SyncChangePassphrase("vault-secret-1", "vault-secret-2"); err != nil || mockCtrl.lastOldPassphrase != "vault-secret-1" || mockCtrl.lastNewPassphrase != "vault-secret-2" {
+		t.Fatalf("SyncChangePassphrase() err=%v, old=%q, new=%q", err, mockCtrl.lastOldPassphrase, mockCtrl.lastNewPassphrase)
+	}
+	if resetSt, err := binding.SyncResetVault("vault-secret-3"); err != nil || resetSt.VaultEpoch != 2 {
+		t.Fatalf("SyncResetVault() = (%+v, %v)", resetSt, err)
+	}
+	if trigSt, err := binding.TriggerSyncNow(); err != nil || trigSt.State != model.SyncStateIdle {
+		t.Fatalf("TriggerSyncNow() = (%+v, %v)", trigSt, err)
+	}
+	if devs, err := binding.ListSyncDevices(); err != nil || len(devs) != 1 || devs[0].DeviceID != "dev-1" {
+		t.Fatalf("ListSyncDevices() = (%+v, %v)", devs, err)
+	}
+	if err := binding.RenameSyncDevice("dev-1", "Studio Mac"); err != nil || mockCtrl.lastDeviceID != "dev-1" || mockCtrl.lastDeviceName != "Studio Mac" {
+		t.Fatalf("RenameSyncDevice() err=%v, id=%q, name=%q", err, mockCtrl.lastDeviceID, mockCtrl.lastDeviceName)
+	}
+	if err := binding.RevokeSyncDevice("dev-2"); err != nil || mockCtrl.lastDeviceID != "dev-2" {
+		t.Fatalf("RevokeSyncDevice() err=%v, id=%q", err, mockCtrl.lastDeviceID)
+	}
+	if outSt, err := binding.SyncLogout(); err != nil || outSt.State != model.SyncStateDisabled {
+		t.Fatalf("SyncLogout() = (%+v, %v)", outSt, err)
+	}
+	if len(mockCtrl.calls) != 13 {
+		t.Fatalf("expected all 13 sync controller methods invoked once, got %d: %v", len(mockCtrl.calls), mockCtrl.calls)
+	}
+}
+
+func TestClipGearBinding_UpdateConfigSyncGuards_AndRemoteEventEchoSuppression(t *testing.T) {
+	tmp := t.TempDir()
+	cfgMgr, err := config.NewFileManager(filepath.Join(tmp, "config.json"))
+	if err != nil {
+		t.Fatalf("NewFileManager() error = %v", err)
+	}
+	origDeviceID := cfgMgr.Get().DeviceID
+	if _, err := cfgMgr.Update(func(c *config.AppConfig) error {
+		c.SyncEnabled = false
+		c.SyncServerURL = "https://sync.example.com"
+		c.SyncUserID = "uid-bound-001"
+		c.SyncUsername = "alice"
+		return nil
+	}); err != nil {
+		t.Fatalf("seed config error = %v", err)
+	}
+
+	blobMgr, err := blob.NewFSManager(
+		filepath.Join(tmp, "blobs"),
+		filepath.Join(tmp, "thumbs"),
+		filepath.Join(tmp, "icons"),
+	)
+	if err != nil {
+		t.Fatalf("NewFSManager() error = %v", err)
+	}
+	st, err := store.OpenSQLiteStore(filepath.Join(tmp, "clipgear.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLiteStore() error = %v", err)
+	}
+	defer st.Close()
+
+	plat := platform.NewMockPlatform()
+	winCtrl := &mockWinCtrl{}
+	desktop := &app.DesktopApp{}
+	svc := history.NewService(cfgMgr, st, blobMgr, plat, plat, plat, desktop)
+	defer svc.Wait()
+	binding := app.NewClipGearBinding(tmp, cfgMgr, svc, plat, winCtrl, desktop)
+
+	mockCtrl := &mockSyncController{}
+	desktop.SetSyncController(mockCtrl)
+	binding.SetSyncController(mockCtrl)
+
+	// 1. UpdateConfig 严格保护 DeviceID / SyncServerURL / SyncUserID / SyncUsername 不被前端载荷篡改，
+	//    且在 SyncEnabled 开关变化时触发 OnConfigChanged()
+	attempt := binding.GetConfig()
+	attempt.DeviceID = "tampered-device"
+	attempt.SyncServerURL = "https://tampered.example.com"
+	attempt.SyncUserID = "tampered-uid"
+	attempt.SyncUsername = "mallory"
+	attempt.SyncEnabled = true
+	attempt.AutoRelayClipboard = true
+	attempt.AutoPrefetchMaxMB = 10
+	attempt.DeviceName = "Office Mac"
+
+	saved, err := binding.UpdateConfig(attempt)
+	if err != nil {
+		t.Fatalf("UpdateConfig() error = %v", err)
+	}
+	if saved.DeviceID != origDeviceID ||
+		saved.SyncServerURL != "https://sync.example.com" ||
+		saved.SyncUserID != "uid-bound-001" ||
+		saved.SyncUsername != "alice" {
+		t.Fatalf("expected protected identity fields preserved, got %+v", saved)
+	}
+	if !saved.SyncEnabled || !saved.AutoRelayClipboard || saved.AutoPrefetchMaxMB != 10 || saved.DeviceName != "Office Mac" {
+		t.Fatalf("expected mutable sync preferences updated, got %+v", saved)
+	}
+	mockCtrl.mu.Lock()
+	cfgChangedAfterToggle := mockCtrl.onCfgChangedCount
+	mockCtrl.mu.Unlock()
+	if cfgChangedAfterToggle != 1 {
+		t.Fatalf("expected OnConfigChanged called once when SyncEnabled changed, got %d", cfgChangedAfterToggle)
+	}
+
+	// SyncEnabled 未变化时更新其他字段不额外触发 OnConfigChanged
+	attempt2 := saved
+	attempt2.AutoRelayClipboard = false
+	if _, err := binding.UpdateConfig(attempt2); err != nil {
+		t.Fatalf("UpdateConfig(no SyncEnabled change) error = %v", err)
+	}
+	mockCtrl.mu.Lock()
+	cfgChangedAfterSame := mockCtrl.onCfgChangedCount
+	mockCtrl.mu.Unlock()
+	if cfgChangedAfterSame != 1 {
+		t.Fatalf("expected OnConfigChanged not re-triggered when SyncEnabled unchanged, got %d", cfgChangedAfterSame)
+	}
+
+	// 2. 远端同步触发的 clip:changed（reason 为 synced 或 remote_thumb_ready）绝不反向调用 NotifyLocalChange()
+	desktop.Emit("clip:changed", map[string]any{"reason": "synced", "itemId": ""})
+	desktop.Emit("clip:changed", map[string]any{"reason": "remote_thumb_ready", "itemId": "item-remote-1"})
+	mockCtrl.mu.Lock()
+	if mockCtrl.notifyLocalCount != 0 {
+		mockCtrl.mu.Unlock()
+		t.Fatalf("expected 0 NotifyLocalChange calls for remote sync events, got %d", mockCtrl.notifyLocalCount)
+	}
+	mockCtrl.mu.Unlock()
+
+	// 本地真实变更（Ingest / updated / deleted / thumb_ready）正常触发 NotifyLocalChange()
+	if err := svc.Ingest(context.Background(), capture.IngestPayload{
+		PrimaryType: model.TypeText,
+		PlainText:   "local-clip-triggers-push",
+		PreviewMeta: map[string]any{},
+		SourceApp:   platform.AppInfo{BundleID: "com.apple.Terminal", Name: "Terminal"},
+	}); err != nil {
+		t.Fatalf("Ingest() error = %v", err)
+	}
+	desktop.Emit("clip:changed", map[string]any{"reason": "thumb_ready", "itemId": "item-local-1"})
+
+	mockCtrl.mu.Lock()
+	localNotifies := mockCtrl.notifyLocalCount
+	mockCtrl.mu.Unlock()
+	if localNotifies != 2 {
+		t.Fatalf("expected 2 NotifyLocalChange calls for local clip:changed events, got %d", localNotifies)
 	}
 }

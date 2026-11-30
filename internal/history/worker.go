@@ -37,14 +37,21 @@ func (s *DefaultService) processThumbJob(ctx context.Context, job thumbJob) {
 		if ctx.Err() != nil {
 			return false
 		}
-		if _, err := s.blobs.GenerateThumbnail(job.blobHash, 240); err != nil {
+		thumbPath, err := s.blobs.GenerateThumbnail(job.blobHash, 240)
+		if err != nil {
 			slog.Warn("generate thumbnail failed", "blob", job.blobHash, "err", err)
+			return false
+		}
+		thumbHash, err := hashFileSHA256(thumbPath)
+		if err != nil {
+			slog.Warn("hash thumbnail failed", "blob", job.blobHash, "err", err)
 			return false
 		}
 		if ctx.Err() != nil {
 			return false
 		}
 		job.metaMap["thumbReady"] = true
+		job.metaMap["thumbHash"] = thumbHash
 		metaBytes, _ := json.Marshal(job.metaMap)
 		return s.store.UpdateThumbReady(ctx, job.itemID, string(metaBytes)) == nil
 	}()

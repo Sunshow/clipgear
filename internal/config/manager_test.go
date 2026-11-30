@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -198,4 +199,95 @@ func TestFileManager_ConcurrentAccess(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestFileManager_SyncConfigDefaultsAndNormalization(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	mgr, err := config.NewFileManager(cfgPath)
+	if err != nil {
+		t.Fatalf("NewFileManager() error = %v", err)
+	}
+
+	got := mgr.Get()
+	if got.SyncEnabled {
+		t.Fatalf("expected SyncEnabled=false by default, got true")
+	}
+	if got.AutoRelayClipboard {
+		t.Fatalf("expected AutoRelayClipboard=false by default, got true")
+	}
+	if got.AutoPrefetchMaxMB != 2 {
+		t.Fatalf("expected AutoPrefetchMaxMB=2 by default, got %d", got.AutoPrefetchMaxMB)
+	}
+	if strings.TrimSpace(got.DeviceName) == "" {
+		t.Fatalf("expected non-empty default DeviceName, got %q", got.DeviceName)
+	}
+	if host, err := os.Hostname(); err == nil && strings.TrimSpace(host) != "" {
+		if got.DeviceName != strings.TrimSpace(host) {
+			t.Fatalf("expected default DeviceName=%q, got %q", strings.TrimSpace(host), got.DeviceName)
+		}
+	}
+
+	// 1. 旧版 JSON 缺失同步相关字段时，AutoPrefetchMaxMB 默认解码为 2，DeviceName 自动回填主机名
+	legacyPath := filepath.Join(t.TempDir(), "legacy.json")
+	if err := os.WriteFile(legacyPath, []byte(`{"globalShortcut":"Shift+Super+V","popupPosition":"tray"}`), 0o600); err != nil {
+		t.Fatalf("WriteFile(legacy) error = %v", err)
+	}
+	legacyMgr, err := config.NewFileManager(legacyPath)
+	if err != nil {
+		t.Fatalf("NewFileManager(legacy) error = %v", err)
+	}
+	legacyCfg := legacyMgr.Get()
+	if legacyCfg.SyncEnabled || legacyCfg.AutoRelayClipboard || legacyCfg.AutoPrefetchMaxMB != 2 || strings.TrimSpace(legacyCfg.DeviceName) == "" {
+		t.Fatalf("unexpected legacy decoded config: %+v", legacyCfg)
+	}
+
+	// 2. 显式设为 0 保持 0（仅自动拉取缩略图）
+	zeroPath := filepath.Join(t.TempDir(), "zero.json")
+	if err := os.WriteFile(zeroPath, []byte(`{"autoPrefetchMaxMB":0,"deviceName":"   "}`), 0o600); err != nil {
+		t.Fatalf("WriteFile(zero) error = %v", err)
+	}
+	zeroMgr, err := config.NewFileManager(zeroPath)
+	if err != nil {
+		t.Fatalf("NewFileManager(zero) error = %v", err)
+	}
+	zeroCfg := zeroMgr.Get()
+	if zeroCfg.AutoPrefetchMaxMB != 0 {
+		t.Fatalf("expected explicit AutoPrefetchMaxMB=0 preserved, got %d", zeroCfg.AutoPrefetchMaxMB)
+	}
+	if strings.TrimSpace(zeroCfg.DeviceName) == "" {
+		t.Fatalf("expected empty DeviceName backfilled with hostname, got %q", zeroCfg.DeviceName)
+	}
+
+	// 3. < 0 修正为 2，> 50 钳制为 50
+	updated, err := zeroMgr.Update(func(c *config.AppConfig) error {
+		c.AutoPrefetchMaxMB = -3
+		c.DeviceName = ""
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Update(<0) error = %v", err)
+	}
+	if updated.AutoPrefetchMaxMB != 2 || strings.TrimSpace(updated.DeviceName) == "" {
+		t.Fatalf("expected AutoPrefetchMaxMB=2 and non-empty DeviceName, got %+v", updated)
+	}
+
+	updated, err = zeroMgr.Update(func(c *config.AppConfig) error {
+		c.AutoPrefetchMaxMB = 120
+		c.SyncEnabled = true
+		c.SyncServerURL = "https://sync.example.com"
+		c.SyncUserID = "u-123"
+		c.SyncUsername = "alice"
+		c.AutoRelayClipboard = true
+		c.DeviceName = "Work MacBook"
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Update(>50) error = %v", err)
+	}
+	if updated.AutoPrefetchMaxMB != 50 {
+		t.Fatalf("expected AutoPrefetchMaxMB clamped to 50, got %d", updated.AutoPrefetchMaxMB)
+	}
+	if !updated.SyncEnabled || !updated.AutoRelayClipboard || updated.SyncServerURL != "https://sync.example.com" || updated.SyncUserID != "u-123" || updated.SyncUsername != "alice" || updated.DeviceName != "Work MacBook" {
+		t.Fatalf("unexpected updated sync fields: %+v", updated)
+	}
 }

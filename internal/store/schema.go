@@ -1,5 +1,10 @@
 package store
 
+import (
+	"database/sql"
+	"fmt"
+)
+
 const schemaDDL = `
 CREATE TABLE IF NOT EXISTS clip_items (
     seq             INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -49,13 +54,14 @@ CREATE INDEX IF NOT EXISTS idx_clip_formats_item ON clip_formats(item_id);
 CREATE INDEX IF NOT EXISTS idx_clip_formats_blob ON clip_formats(blob_hash) WHERE blob_hash IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS collections (
-    id          TEXT PRIMARY KEY,
-    name        TEXT NOT NULL,
-    icon        TEXT NOT NULL DEFAULT 'folder',
-    sort_order  INTEGER NOT NULL DEFAULT 0,
-    created_at  INTEGER NOT NULL,
-    updated_at  INTEGER NOT NULL,
-    deleted_at  INTEGER DEFAULT NULL
+    id               TEXT PRIMARY KEY,
+    name             TEXT NOT NULL,
+    icon             TEXT NOT NULL DEFAULT 'folder',
+    sort_order       INTEGER NOT NULL DEFAULT 0,
+    created_at       INTEGER NOT NULL,
+    updated_at       INTEGER NOT NULL,
+    deleted_at       INTEGER DEFAULT NULL,
+    origin_device_id TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS collection_items (
@@ -98,4 +104,75 @@ AFTER UPDATE OF plain_text, source_app_name, deleted_at ON clip_items BEGIN
     SELECT NEW.seq, NEW.plain_text, NEW.source_app_name
     WHERE NEW.deleted_at IS NULL;
 END;
+
+CREATE TABLE IF NOT EXISTS sync_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sync_outbox (
+    seq         INTEGER PRIMARY KEY AUTOINCREMENT,
+    entity_type TEXT NOT NULL,
+    entity_id   TEXT NOT NULL,
+    queued_at   INTEGER NOT NULL,
+    UNIQUE(entity_type, entity_id)
+);
+
+CREATE TABLE IF NOT EXISTS synced_blobs (
+    blob_id     TEXT PRIMARY KEY,
+    vault_epoch INTEGER NOT NULL,
+    synced_at   INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sync_collection_links (
+    collection_id    TEXT NOT NULL,
+    item_id          TEXT NOT NULL,
+    added_at         INTEGER NOT NULL,
+    deleted_at       INTEGER DEFAULT NULL,
+    updated_at       INTEGER NOT NULL,
+    origin_device_id TEXT NOT NULL,
+    PRIMARY KEY (collection_id, item_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_sync_collection_links_item
+    ON sync_collection_links(item_id, collection_id);
 `
+
+func ensureSchemaMigrations(db *sql.DB) error {
+	hasOriginDevice, err := hasTableColumn(db, "collections", "origin_device_id")
+	if err != nil {
+		return err
+	}
+	if !hasOriginDevice {
+		if _, err := db.Exec(`ALTER TABLE collections ADD COLUMN origin_device_id TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("alter collections add origin_device_id: %w", err)
+		}
+	}
+	return nil
+}
+
+func hasTableColumn(db *sql.DB, table, column string) (bool, error) {
+	rows, err := db.Query(fmt.Sprintf("PRAGMA table_info(%s)", table))
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var (
+			cid       int
+			name      string
+			colType   string
+			notNull   int
+			dfltValue sql.NullString
+			pk        int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); err != nil {
+			return false, err
+		}
+		if name == column {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}

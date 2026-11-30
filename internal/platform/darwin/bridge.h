@@ -47,4 +47,8 @@ int cg_set_launch_at_login(int enabled);
 int cg_is_control_pressed(void);
 void cg_restore_focus_and_paste(int simulate_cmd_v);
 
+int cg_keychain_set(const char *service, const char *account, const unsigned char *data, size_t data_len);
+int cg_keychain_get(const char *service, const char *account, unsigned char **out_data, size_t *out_len);
+int cg_keychain_delete(const char *service, const char *account);
+
 #endif

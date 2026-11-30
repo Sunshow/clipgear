@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 
 	"clipgear/pkg/model"
@@ -26,6 +27,22 @@ type AppConfig struct {
 	IgnoreConcealed     bool     `json:"ignoreConcealed"`
 	IgnoredAppBundleIDs []string `json:"ignoredAppBundleIDs"`
 	DeviceID            string   `json:"deviceId"`
+	SyncEnabled         bool     `json:"syncEnabled"`
+	SyncServerURL       string   `json:"syncServerUrl"`
+	SyncUserID          string   `json:"syncUserId"`
+	SyncUsername        string   `json:"syncUsername"`
+	DeviceName          string   `json:"deviceName"`
+	AutoRelayClipboard  bool     `json:"autoRelayClipboard"`
+	AutoPrefetchMaxMB   int      `json:"autoPrefetchMaxMB"`
+}
+
+func defaultDeviceName() string {
+	if host, err := os.Hostname(); err == nil {
+		if trimmed := strings.TrimSpace(host); trimmed != "" {
+			return trimmed
+		}
+	}
+	return "ClipGear Desktop"
 }
 
 func DefaultConfig() AppConfig {
@@ -46,7 +63,11 @@ func DefaultConfig() AppConfig {
 			"com.1password.1password",
 			"com.bitwarden.desktop",
 		},
-		DeviceID: model.NewDeviceID(),
+		DeviceID:           model.NewDeviceID(),
+		SyncEnabled:        false,
+		DeviceName:         defaultDeviceName(),
+		AutoRelayClipboard: false,
+		AutoPrefetchMaxMB:  2,
 	}
 }
 
@@ -120,6 +141,18 @@ func normalizeConfig(c *AppConfig) {
 	}
 	if c.IgnoredAppBundleIDs == nil {
 		c.IgnoredAppBundleIDs = []string{}
+	}
+	c.DeviceName = strings.TrimSpace(c.DeviceName)
+	if c.DeviceName == "" {
+		c.DeviceName = defaultDeviceName()
+	}
+	c.SyncServerURL = strings.TrimSpace(c.SyncServerURL)
+	c.SyncUserID = strings.TrimSpace(c.SyncUserID)
+	c.SyncUsername = strings.TrimSpace(c.SyncUsername)
+	if c.AutoPrefetchMaxMB < 0 {
+		c.AutoPrefetchMaxMB = 2
+	} else if c.AutoPrefetchMaxMB > 50 {
+		c.AutoPrefetchMaxMB = 50
 	}
 }
 

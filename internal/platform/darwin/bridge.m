@@ -4,6 +4,7 @@
 #import <Cocoa/Cocoa.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <ServiceManagement/ServiceManagement.h>
+#import <Security/Security.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -447,4 +448,114 @@ void cg_restore_focus_and_paste(int simulate_cmd_v) {
         }
     });
     [target release];
+}
+
+int cg_keychain_set(const char *service, const char *account, const unsigned char *data, size_t data_len) {
+    if (!service || !account) return (int)errSecParam;
+    @autoreleasepool {
+        NSString *nsService = [NSString stringWithUTF8String:service];
+        NSString *nsAccount = [NSString stringWithUTF8String:account];
+        if (!nsService || [nsService length] == 0 || !nsAccount || [nsAccount length] == 0) {
+            return (int)errSecParam;
+        }
+        NSData *nsData = (data != NULL && data_len > 0)
+            ? [NSData dataWithBytes:data length:data_len]
+            : [NSData data];
+
+        // 传统 macOS 登录钥匙串：严禁设置 kSecUseDataProtectionKeychain 或 kSecAttrAccessible，
+        // 兼容未签名 go test 二进制与 Ad-hoc 签名的 .app（避免 -34018 / -50）
+        NSDictionary *query = @{
+            (id)kSecClass: (id)kSecClassGenericPassword,
+            (id)kSecAttrService: nsService,
+            (id)kSecAttrAccount: nsAccount,
+        };
+        NSMutableDictionary *addAttrs = [NSMutableDictionary dictionaryWithDictionary:query];
+        addAttrs[(id)kSecValueData] = nsData;
+
+        OSStatus status = SecItemAdd((CFDictionaryRef)addAttrs, NULL);
+        if (status == errSecDuplicateItem) {
+            NSDictionary *updateAttrs = @{
+                (id)kSecValueData: nsData,
+            };
+            status = SecItemUpdate((CFDictionaryRef)query, (CFDictionaryRef)updateAttrs);
+            if (status != errSecSuccess) {
+                // 若因重新编译测试二进制导致旧条目 ACL 不匹配，先删除后重建
+                if (SecItemDelete((CFDictionaryRef)query) == errSecSuccess) {
+                    status = SecItemAdd((CFDictionaryRef)addAttrs, NULL);
+                }
+            }
+        }
+        return (int)status;
+    }
+}
+
+int cg_keychain_get(const char *service, const char *account, unsigned char **out_data, size_t *out_len) {
+    if (out_data) *out_data = NULL;
+    if (out_len) *out_len = 0;
+    if (!service || !account || !out_data || !out_len) return (int)errSecParam;
+
+    @autoreleasepool {
+        NSString *nsService = [NSString stringWithUTF8String:service];
+        NSString *nsAccount = [NSString stringWithUTF8String:account];
+        if (!nsService || [nsService length] == 0 || !nsAccount || [nsAccount length] == 0) {
+            return (int)errSecParam;
+        }
+        NSDictionary *query = @{
+            (id)kSecClass: (id)kSecClassGenericPassword,
+            (id)kSecAttrService: nsService,
+            (id)kSecAttrAccount: nsAccount,
+            (id)kSecReturnData: (id)kCFBooleanTrue,
+            (id)kSecMatchLimit: (id)kSecMatchLimitOne,
+        };
+        CFTypeRef result = NULL;
+        OSStatus status = SecItemCopyMatching((CFDictionaryRef)query, &result);
+        if (status != errSecSuccess) {
+            if (result != NULL) {
+                CFRelease(result);
+            }
+            return (int)status;
+        }
+        if (result == NULL || CFGetTypeID(result) != CFDataGetTypeID()) {
+            if (result != NULL) {
+                CFRelease(result);
+            }
+            return (int)errSecInternalError;
+        }
+
+        CFDataRef dataRef = (CFDataRef)result;
+        CFIndex len = CFDataGetLength(dataRef);
+        if (len > 0) {
+            unsigned char *buf = (unsigned char *)malloc((size_t)len);
+            if (!buf) {
+                CFRelease(result);
+                return (int)errSecAllocate;
+            }
+            memcpy(buf, CFDataGetBytePtr(dataRef), (size_t)len);
+            *out_data = buf;
+            *out_len = (size_t)len;
+        }
+        CFRelease(result);
+        return (int)errSecSuccess;
+    }
+}
+
+int cg_keychain_delete(const char *service, const char *account) {
+    if (!service || !account) return (int)errSecParam;
+    @autoreleasepool {
+        NSString *nsService = [NSString stringWithUTF8String:service];
+        NSString *nsAccount = [NSString stringWithUTF8String:account];
+        if (!nsService || [nsService length] == 0 || !nsAccount || [nsAccount length] == 0) {
+            return (int)errSecParam;
+        }
+        NSDictionary *query = @{
+            (id)kSecClass: (id)kSecClassGenericPassword,
+            (id)kSecAttrService: nsService,
+            (id)kSecAttrAccount: nsAccount,
+        };
+        OSStatus status = SecItemDelete((CFDictionaryRef)query);
+        if (status == errSecItemNotFound) {
+            return (int)errSecSuccess;
+        }
+        return (int)status;
+    }
 }
