@@ -788,8 +788,38 @@ func resolveMergedWinnerTx(ctx context.Context, tx *sql.Tx, itemID string) (stri
 	return "", nil
 }
 
-func collectActiveItemLinksTx(ctx context.Context, tx *sql.Tx, itemID string) (map[string]int64, error) {
-	links := make(map[string]int64)
+type activeItemLinkInfo struct {
+	addedAt   int64
+	updatedAt int64
+	originDev string
+}
+
+func collectActiveItemLinksTx(ctx context.Context, tx *sql.Tx, itemID string, fallbackDev string) (map[string]activeItemLinkInfo, error) {
+	links := make(map[string]activeItemLinkInfo)
+
+	lRows, err := tx.QueryContext(ctx, `
+		SELECT collection_id, added_at, updated_at, origin_device_id
+		FROM sync_collection_links
+		WHERE item_id = ? AND deleted_at IS NULL`,
+		itemID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	for lRows.Next() {
+		var cid string
+		var info activeItemLinkInfo
+		if scanErr := lRows.Scan(&cid, &info.addedAt, &info.updatedAt, &info.originDev); scanErr != nil {
+			_ = lRows.Close()
+			return nil, scanErr
+		}
+		links[cid] = info
+	}
+	if rowsErr := lRows.Err(); rowsErr != nil {
+		_ = lRows.Close()
+		return nil, rowsErr
+	}
+	_ = lRows.Close()
 
 	ciRows, err := tx.QueryContext(ctx, `
 		SELECT ci.collection_id, ci.added_at
@@ -808,7 +838,13 @@ func collectActiveItemLinksTx(ctx context.Context, tx *sql.Tx, itemID string) (m
 			_ = ciRows.Close()
 			return nil, scanErr
 		}
-		links[cid] = added
+		if _, exists := links[cid]; !exists {
+			links[cid] = activeItemLinkInfo{
+				addedAt:   added,
+				updatedAt: added,
+				originDev: fallbackDev,
+			}
+		}
 	}
 	if rowsErr := ciRows.Err(); rowsErr != nil {
 		_ = ciRows.Close()
@@ -816,33 +852,46 @@ func collectActiveItemLinksTx(ctx context.Context, tx *sql.Tx, itemID string) (m
 	}
 	_ = ciRows.Close()
 
-	lRows, err := tx.QueryContext(ctx, `
-		SELECT collection_id, added_at
-		FROM sync_collection_links
-		WHERE item_id = ? AND deleted_at IS NULL`,
-		itemID,
-	)
-	if err != nil {
-		return nil, err
-	}
-	for lRows.Next() {
-		var cid string
-		var added int64
-		if scanErr := lRows.Scan(&cid, &added); scanErr != nil {
-			_ = lRows.Close()
-			return nil, scanErr
-		}
-		if _, exists := links[cid]; !exists {
-			links[cid] = added
-		}
-	}
-	if rowsErr := lRows.Err(); rowsErr != nil {
-		_ = lRows.Close()
-		return nil, rowsErr
-	}
-	_ = lRows.Close()
-
 	return links, nil
+}
+
+func winnerLinkHasNewerDeleteTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	colID string,
+	winnerID string,
+	candidateTs int64,
+	candidateOriginDev string,
+	localDeviceID string,
+) (bool, error) {
+	var winDeleted sql.NullInt64
+	var winUpdated int64
+	var winDev string
+	err := tx.QueryRowContext(ctx, `
+		SELECT deleted_at, updated_at, origin_device_id
+		FROM sync_collection_links
+		WHERE collection_id = ? AND item_id = ?`,
+		colID, winnerID,
+	).Scan(&winDeleted, &winUpdated, &winDev)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !winDeleted.Valid {
+		return false, nil
+	}
+	winEntityID := syncproto.MakeCollectionItemEntityID(colID, winnerID)
+	hasWinOutbox, err := hasOutboxEntryTx(ctx, tx, syncproto.EntityTypeCollectionItem, winEntityID)
+	if err != nil {
+		return false, err
+	}
+	tieDev := winDev
+	if hasWinOutbox {
+		tieDev = localDeviceID
+	}
+	return !remoteWinsLWW(candidateTs, candidateOriginDev, winUpdated, tieDev, localDeviceID), nil
 }
 
 func migrateLoserLinksToWinnerTx(
@@ -854,20 +903,16 @@ func migrateLoserLinksToWinnerTx(
 	bound bool,
 	localDeviceID string,
 ) error {
-	loserLinks, err := collectActiveItemLinksTx(ctx, tx, loserID)
+	loserLinks, err := collectActiveItemLinksTx(ctx, tx, loserID, localDeviceID)
 	if err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM collection_items WHERE item_id = ?`, loserID); err != nil {
 		return err
 	}
-	for colID, addedAt := range loserLinks {
+	for colID, info := range loserLinks {
 		delTs := tombstoneTs
-		oldTs, err := upsertSyncCollectionLinkTx(ctx, tx, colID, loserID, addedAt, &delTs, tombstoneTs, localDeviceID)
-		if err != nil {
-			return err
-		}
-		newTs, err := upsertSyncCollectionLinkTx(ctx, tx, colID, winnerID, addedAt, nil, tombstoneTs, localDeviceID)
+		oldTs, err := upsertSyncCollectionLinkTx(ctx, tx, colID, loserID, info.addedAt, &delTs, tombstoneTs, localDeviceID)
 		if err != nil {
 			return err
 		}
@@ -875,6 +920,19 @@ func migrateLoserLinksToWinnerTx(
 			if err := enqueueOutboxTx(ctx, tx, syncproto.EntityTypeCollectionItem, syncproto.MakeCollectionItemEntityID(colID, loserID), oldTs); err != nil {
 				return err
 			}
+		}
+		newerWinDel, err := winnerLinkHasNewerDeleteTx(ctx, tx, colID, winnerID, info.updatedAt, info.originDev, localDeviceID)
+		if err != nil {
+			return err
+		}
+		if newerWinDel {
+			continue
+		}
+		newTs, err := upsertSyncCollectionLinkTx(ctx, tx, colID, winnerID, info.addedAt, nil, tombstoneTs, localDeviceID)
+		if err != nil {
+			return err
+		}
+		if bound {
 			if err := enqueueOutboxTx(ctx, tx, syncproto.EntityTypeCollectionItem, syncproto.MakeCollectionItemEntityID(colID, winnerID), newTs); err != nil {
 				return err
 			}
@@ -1069,10 +1127,42 @@ func (s *SQLiteStore) ApplyRemoteBatch(ctx context.Context, input RemoteBatchInp
 			if remoteClip.ID == "" {
 				remoteClip.ID = ent.EntityID
 			}
+
+			// 前置检查本地是否已存在同 ID 记录并在进入跨 ID 碰撞消解前先行执行 LWW 门控，
+			// 防止陈旧远端载荷误触发步骤 A 软删本地新编辑记录或回退已同步的新版本。
+			var (
+				existingUpdated    int64
+				existingDeleted    sql.NullInt64
+				existingLastCopied int64
+				existingMeta       string
+				existingDev        string
+			)
+			existErr := tx.QueryRowContext(ctx, `
+				SELECT updated_at, deleted_at, last_copied_at, preview_meta, device_id
+				FROM clip_items
+				WHERE id = ?`,
+				remoteClip.ID,
+			).Scan(&existingUpdated, &existingDeleted, &existingLastCopied, &existingMeta, &existingDev)
+			if existErr != nil && !errors.Is(existErr, sql.ErrNoRows) {
+				return nil, existErr
+			}
+			rowExists := existErr == nil
+			if rowExists {
+				hasOutbox, err := hasOutboxEntryTx(ctx, tx, syncproto.EntityTypeClipItem, remoteClip.ID)
+				if err != nil {
+					return nil, err
+				}
+				if hasOutbox {
+					if !remoteWinsLWW(ent.ClientUpdatedAt, ent.OriginDeviceID, existingUpdated, localDeviceID, localDeviceID) {
+						continue
+					}
+				} else if !existingDeleted.Valid && !remoteWinsLWW(ent.ClientUpdatedAt, ent.OriginDeviceID, existingUpdated, existingDev, localDeviceID) {
+					continue
+				}
+			}
+
 			effectiveUpdatedAt := ent.ClientUpdatedAt
-			effectiveOriginDev := ent.OriginDeviceID
 			storeDeviceID := ent.OriginDeviceID
-			mergedFromOther := false
 			remoteEnhanced := false
 			var prevCopiedForRelayOverride *int64
 
@@ -1100,6 +1190,9 @@ func (s *SQLiteStore) ApplyRemoteBatch(ctx context.Context, input RemoteBatchInp
 				winnerID := min(otherID, remoteClip.ID)
 				loserID := max(otherID, remoteClip.ID)
 				tombstoneTs := max(nowMs, otherUpdatedAt+1, ent.ClientUpdatedAt+1)
+				if rowExists && existingUpdated+1 > tombstoneTs {
+					tombstoneTs = existingUpdated + 1
+				}
 
 				otherPinned := otherPinnedInt == 1
 				mergedPinned := otherPinned || remoteClip.IsPinned
@@ -1112,12 +1205,7 @@ func (s *SQLiteStore) ApplyRemoteBatch(ctx context.Context, input RemoteBatchInp
 
 				if loserID == remoteClip.ID {
 					// 本地旧 ID (otherID) 胜出，远端 remoteClip.ID 败出：为败出方写入或更新软删除墓碑行并入队
-					var existingLoserMeta string
-					loserCheckErr := tx.QueryRowContext(ctx,
-						`SELECT preview_meta FROM clip_items WHERE id = ?`,
-						loserID,
-					).Scan(&existingLoserMeta)
-					if errors.Is(loserCheckErr, sql.ErrNoRows) {
+					if !rowExists {
 						tombMeta := metaWithMergedInto(remoteClip.PreviewMeta, winnerID)
 						createdAt := remoteClip.CreatedAt
 						if createdAt <= 0 {
@@ -1145,10 +1233,8 @@ func (s *SQLiteStore) ApplyRemoteBatch(ctx context.Context, input RemoteBatchInp
 						); err != nil {
 							return nil, err
 						}
-					} else if loserCheckErr != nil {
-						return nil, loserCheckErr
 					} else {
-						tombMeta := metaWithMergedInto(existingLoserMeta, winnerID)
+						tombMeta := metaWithMergedInto(existingMeta, winnerID)
 						if _, err := tx.ExecContext(ctx,
 							`UPDATE clip_items SET deleted_at = ?, updated_at = ?, preview_meta = ? WHERE id = ?`,
 							tombstoneTs, tombstoneTs, tombMeta, loserID,
@@ -1166,24 +1252,22 @@ func (s *SQLiteStore) ApplyRemoteBatch(ctx context.Context, input RemoteBatchInp
 						}
 					}
 
-					attrChanged := mergedPinned != otherPinned || mergedCount != otherCopyCount || mergedCopiedAt != otherLastCopied
-					if attrChanged {
-						pinnedVal := 0
-						if mergedPinned {
-							pinnedVal = 1
-						}
-						if _, err := tx.ExecContext(ctx, `
-							UPDATE clip_items
-							SET is_pinned = ?, copy_count = ?, last_copied_at = ?, updated_at = ?, device_id = ?
-							WHERE id = ? AND deleted_at IS NULL`,
-							pinnedVal, mergedCount, mergedCopiedAt, tombstoneTs, copiedDev, winnerID,
-						); err != nil {
+					// 无论合并属性是否变化，均更新并入队 winnerID，确保败出方墓碑上云删除远端副本时云端始终保有存活 winnerID（且在快照对账中受 outboxSet 保护）
+					winPinnedVal := 0
+					if mergedPinned {
+						winPinnedVal = 1
+					}
+					if _, err := tx.ExecContext(ctx, `
+						UPDATE clip_items
+						SET is_pinned = ?, copy_count = ?, last_copied_at = ?, updated_at = ?, device_id = ?
+						WHERE id = ? AND deleted_at IS NULL`,
+						winPinnedVal, mergedCount, mergedCopiedAt, tombstoneTs, copiedDev, winnerID,
+					); err != nil {
+						return nil, err
+					}
+					if bound {
+						if err := enqueueOutboxTx(ctx, tx, syncproto.EntityTypeClipItem, winnerID, tombstoneTs); err != nil {
 							return nil, err
-						}
-						if bound {
-							if err := enqueueOutboxTx(ctx, tx, syncproto.EntityTypeClipItem, winnerID, tombstoneTs); err != nil {
-								return nil, err
-							}
 						}
 					}
 
@@ -1229,7 +1313,6 @@ func (s *SQLiteStore) ApplyRemoteBatch(ctx context.Context, input RemoteBatchInp
 					res.LatestRelay.ItemID = winnerID
 				}
 
-				mergedFromOther = true
 				storeDeviceID = copiedDev
 				remoteEnhanced = mergedPinned != remoteClip.IsPinned ||
 					mergedCount != remoteClip.CopyCount ||
@@ -1244,44 +1327,12 @@ func (s *SQLiteStore) ApplyRemoteBatch(ctx context.Context, input RemoteBatchInp
 				prevCopiedForRelayOverride = &prevCopied
 			}
 
-			// 步骤 B：同 ID 写入或 LWW 更新
-			var (
-				existingUpdated    int64
-				existingDeleted    sql.NullInt64
-				existingLastCopied int64
-				existingMeta       string
-				existingDev        string
-			)
-			existErr := tx.QueryRowContext(ctx, `
-				SELECT updated_at, deleted_at, last_copied_at, preview_meta, device_id
-				FROM clip_items
-				WHERE id = ?`,
-				remoteClip.ID,
-			).Scan(&existingUpdated, &existingDeleted, &existingLastCopied, &existingMeta, &existingDev)
-			if existErr != nil && !errors.Is(existErr, sql.ErrNoRows) {
-				return nil, existErr
-			}
-			rowExists := existErr == nil
-
+			// 步骤 B：同 ID 写入或更新（前置已通过 LWW 门控）
 			prevLocalCopiedAt := int64(0)
 			if prevCopiedForRelayOverride != nil {
 				prevLocalCopiedAt = *prevCopiedForRelayOverride
 			} else if rowExists && !existingDeleted.Valid {
 				prevLocalCopiedAt = existingLastCopied
-			}
-
-			if mergedFromOther {
-				if rowExists && existingUpdated >= effectiveUpdatedAt {
-					effectiveUpdatedAt = existingUpdated + 1
-				}
-			} else if rowExists {
-				hasOutbox, err := hasOutboxEntryTx(ctx, tx, syncproto.EntityTypeClipItem, remoteClip.ID)
-				if err != nil {
-					return nil, err
-				}
-				if hasOutbox && !remoteWinsLWW(effectiveUpdatedAt, effectiveOriginDev, existingUpdated, localDeviceID, localDeviceID) {
-					continue
-				}
 			}
 
 			finalMeta := remoteClip.PreviewMeta
@@ -1594,7 +1645,35 @@ func (s *SQLiteStore) ApplyRemoteBatch(ctx context.Context, input RemoteBatchInp
 				addedAt = ent.Link.AddedAt
 			}
 
-			// 若目标 itemID 已被对称哈希冲突消解合并至存活的 winnerID，将此活跃关联无缝重定向至 winnerID
+			// 先对 (colID, itemID) 执行 sync_collection_links LWW 校验（无论当前是存活还是墓碑，陈旧关联绝不可覆盖较新墓碑或重触发重定向）
+			var prevDeleted sql.NullInt64
+			var prevUpdated int64
+			var prevDev string
+			qErr := tx.QueryRowContext(ctx, `
+				SELECT deleted_at, updated_at, origin_device_id
+				FROM sync_collection_links
+				WHERE collection_id = ? AND item_id = ?`,
+				colID, itemID,
+			).Scan(&prevDeleted, &prevUpdated, &prevDev)
+			if qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
+				return nil, qErr
+			}
+			linkRowExists := qErr == nil
+			if linkRowExists {
+				hasOutbox, err := hasOutboxEntryTx(ctx, tx, syncproto.EntityTypeCollectionItem, linkEntityID)
+				if err != nil {
+					return nil, err
+				}
+				localTieDev := prevDev
+				if hasOutbox {
+					localTieDev = localDeviceID
+				}
+				if !remoteWinsLWW(ent.ClientUpdatedAt, ent.OriginDeviceID, prevUpdated, localTieDev, localDeviceID) {
+					continue
+				}
+			}
+
+			// 若目标 itemID 已被对称哈希冲突消解合并至存活的 winnerID，为败出关联落墓碑，并在 winnerID 无更新解绑墓碑时重定向激活
 			mergedWinner, err := resolveMergedWinnerTx(ctx, tx, itemID)
 			if err != nil {
 				return nil, err
@@ -1606,32 +1685,31 @@ func (s *SQLiteStore) ApplyRemoteBatch(ctx context.Context, input RemoteBatchInp
 				if err != nil {
 					return nil, err
 				}
-				newLinkTs, err := upsertSyncCollectionLinkTx(ctx, tx, colID, mergedWinner, addedAt, nil, redirectTs, localDeviceID)
-				if err != nil {
-					return nil, err
-				}
 				if bound {
 					if err := enqueueOutboxTx(ctx, tx, syncproto.EntityTypeCollectionItem, linkEntityID, oldLinkTs); err != nil {
 						return nil, err
 					}
-					if err := enqueueOutboxTx(ctx, tx, syncproto.EntityTypeCollectionItem, syncproto.MakeCollectionItemEntityID(colID, mergedWinner), newLinkTs); err != nil {
+				}
+				newerWinDel, err := winnerLinkHasNewerDeleteTx(ctx, tx, colID, mergedWinner, ent.ClientUpdatedAt, ent.OriginDeviceID, localDeviceID)
+				if err != nil {
+					return nil, err
+				}
+				if !newerWinDel {
+					newLinkTs, err := upsertSyncCollectionLinkTx(ctx, tx, colID, mergedWinner, addedAt, nil, redirectTs, localDeviceID)
+					if err != nil {
 						return nil, err
+					}
+					if bound {
+						if err := enqueueOutboxTx(ctx, tx, syncproto.EntityTypeCollectionItem, syncproto.MakeCollectionItemEntityID(colID, mergedWinner), newLinkTs); err != nil {
+							return nil, err
+						}
 					}
 				}
 				res.Changed = true
 				continue
 			}
 
-			var prevDeleted sql.NullInt64
-			var prevUpdated int64
-			var prevDev string
-			qErr := tx.QueryRowContext(ctx, `
-				SELECT deleted_at, updated_at, origin_device_id
-				FROM sync_collection_links
-				WHERE collection_id = ? AND item_id = ?`,
-				colID, itemID,
-			).Scan(&prevDeleted, &prevUpdated, &prevDev)
-			if errors.Is(qErr, sql.ErrNoRows) {
+			if !linkRowExists {
 				if _, err := tx.ExecContext(ctx, `
 					INSERT INTO sync_collection_links(collection_id, item_id, added_at, deleted_at, updated_at, origin_device_id)
 					VALUES (?, ?, ?, NULL, ?, ?)`,
@@ -1639,20 +1717,7 @@ func (s *SQLiteStore) ApplyRemoteBatch(ctx context.Context, input RemoteBatchInp
 				); err != nil {
 					return nil, err
 				}
-			} else if qErr != nil {
-				return nil, qErr
 			} else {
-				hasOutbox, err := hasOutboxEntryTx(ctx, tx, syncproto.EntityTypeCollectionItem, linkEntityID)
-				if err != nil {
-					return nil, err
-				}
-				if hasOutbox {
-					if !remoteWinsLWW(ent.ClientUpdatedAt, ent.OriginDeviceID, prevUpdated, localDeviceID, localDeviceID) {
-						continue
-					}
-				} else if !prevDeleted.Valid && !remoteWinsLWW(ent.ClientUpdatedAt, ent.OriginDeviceID, prevUpdated, prevDev, localDeviceID) {
-					continue
-				}
 				if _, err := tx.ExecContext(ctx, `
 					UPDATE sync_collection_links
 					SET added_at = ?, deleted_at = NULL, updated_at = ?, origin_device_id = ?

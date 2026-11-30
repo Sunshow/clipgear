@@ -2418,3 +2418,384 @@ func TestApplyRemoteBatch_OutboxConflictTieBreak_RetentionRevival_AndDeviceCopie
 		t.Fatalf("expected ClearSyncBinding to refresh LastBound* to latest Bound*, got %+v", bFinal)
 	}
 }
+
+func TestApplyRemoteBatch_UpfrontLWW_SnapshotCollisionWinnerEnqueue_AndLinkTombstoneGuard(t *testing.T) {
+	ctx := context.Background()
+	st, rawDB := newSyncTestStore(t)
+
+	if err := st.BindSyncAccount(ctx, "https://s1.example.com", "u1", "alice", "dev-a", 1, 1000); err != nil {
+		t.Fatalf("BindSyncAccount() error = %v", err)
+	}
+
+	// 1. 验证前置同 ID LWW 门控（在步骤 A 跨 ID 碰撞之前执行）：
+	// 场景 1a：本地 idB 已编辑为更新文本 (t=9000, 在 Outbox 中)，远端发来陈旧 idB (t=5000) 且其旧哈希撞上本地存活 idA ("shared-base")：
+	// 绝不可进入步骤 A 软删本地新编辑的 idB！
+	// 场景 1b：对称地，本地 idC (idC < idD) 已编辑为更新文本 (t=9000, 在 Outbox 中)，远端发来陈旧 idC (t=5000) 撞上本地存活 idD ("shared-two")：
+	// 绝不可进入步骤 A 软删 idD 或覆盖 idC！
+	// 场景 1c：已同步存活无 Outbox 的 idSynced (updated_at=8000) 收到陈旧远端 idSynced (t=5000)，不得发生内容回退！
+	const (
+		idA      = "01900000-0000-7000-8000-000000000501"
+		idB      = "01900000-0000-7000-8000-000000000502"
+		idC      = "01900000-0000-7000-8000-000000000503"
+		idD      = "01900000-0000-7000-8000-000000000504"
+		idSynced = "01900000-0000-7000-8000-000000000505"
+	)
+	for _, tc := range []struct {
+		id   string
+		text string
+		ts   int64
+	}{
+		{idA, "shared-base", 2000},
+		{idB, "init-b", 2100},
+		{idC, "init-c", 2200},
+		{idD, "shared-two", 2300},
+		{idSynced, "synced-v2-latest", 8000},
+	} {
+		if _, _, err := st.UpsertClipItem(ctx, store.UpsertRecord{
+			ID:          tc.id,
+			ContentHash: model.HashText(tc.text),
+			PrimaryType: model.TypeText,
+			PlainText:   tc.text,
+			CharCount:   len(tc.text),
+			ByteSize:    int64(len(tc.text)),
+			PreviewMeta: "{}",
+			DeviceID:    "dev-a",
+			NowMs:       tc.ts,
+			Formats:     []store.FormatRecord{{UTIType: "public.utf8-plain-text", ByteSize: int64(len(tc.text)), InlineData: []byte(tc.text)}},
+		}); err != nil {
+			t.Fatalf("UpsertClipItem(%s) error = %v", tc.id, err)
+		}
+	}
+	for _, r := range dumpOutbox(t, rawDB) {
+		_ = st.AckOutboxItem(ctx, r.seq, r.entityType, r.entityID)
+	}
+
+	if _, err := st.UpdateItemText(ctx, idB, "newest-edit-on-b", model.HashText("newest-edit-on-b"), model.TypeText, "{}", store.FormatRecord{
+		UTIType: "public.utf8-plain-text", ByteSize: 16, InlineData: []byte("newest-edit-on-b"),
+	}, 9000); err != nil {
+		t.Fatalf("UpdateItemText(idB) error = %v", err)
+	}
+	if _, err := st.UpdateItemText(ctx, idC, "newest-edit-on-c", model.HashText("newest-edit-on-c"), model.TypeText, "{}", store.FormatRecord{
+		UTIType: "public.utf8-plain-text", ByteSize: 16, InlineData: []byte("newest-edit-on-c"),
+	}, 9000); err != nil {
+		t.Fatalf("UpdateItemText(idC) error = %v", err)
+	}
+
+	if _, err := st.ApplyRemoteBatch(ctx, store.RemoteBatchInput{
+		LocalDeviceID: "dev-a",
+		VaultEpoch:    1,
+		NowMs:         9500,
+		Entities: []store.RemoteDecodedEntity{
+			{
+				ServerSeq:       1,
+				EntityType:      syncproto.EntityTypeClipItem,
+				EntityID:        idB,
+				ClientUpdatedAt: 5000,
+				OriginDeviceID:  "dev-b",
+				Clip: &syncproto.ClipItemPayload{
+					ID:           idB,
+					ContentHash:  model.HashText("shared-base"),
+					PrimaryType:  model.TypeText,
+					PlainText:    "shared-base",
+					CharCount:    11,
+					ByteSize:     11,
+					PreviewMeta:  "{}",
+					LastCopiedAt: 5000,
+					CreatedAt:    2100,
+					CopyCount:    1,
+					Formats:      []syncproto.FormatPayload{{UTIType: "public.utf8-plain-text", ByteSize: 11, InlineData: []byte("shared-base")}},
+				},
+			},
+			{
+				ServerSeq:       2,
+				EntityType:      syncproto.EntityTypeClipItem,
+				EntityID:        idC,
+				ClientUpdatedAt: 5000,
+				OriginDeviceID:  "dev-b",
+				Clip: &syncproto.ClipItemPayload{
+					ID:           idC,
+					ContentHash:  model.HashText("shared-two"),
+					PrimaryType:  model.TypeText,
+					PlainText:    "shared-two",
+					CharCount:    10,
+					ByteSize:     10,
+					PreviewMeta:  "{}",
+					LastCopiedAt: 5000,
+					CreatedAt:    2200,
+					CopyCount:    1,
+					Formats:      []syncproto.FormatPayload{{UTIType: "public.utf8-plain-text", ByteSize: 10, InlineData: []byte("shared-two")}},
+				},
+			},
+			{
+				ServerSeq:       3,
+				EntityType:      syncproto.EntityTypeClipItem,
+				EntityID:        idSynced,
+				ClientUpdatedAt: 5000,
+				OriginDeviceID:  "dev-b",
+				Clip: &syncproto.ClipItemPayload{
+					ID:           idSynced,
+					ContentHash:  model.HashText("stale-v1"),
+					PrimaryType:  model.TypeText,
+					PlainText:    "stale-v1",
+					CharCount:    8,
+					ByteSize:     8,
+					PreviewMeta:  "{}",
+					LastCopiedAt: 5000,
+					CreatedAt:    5000,
+					CopyCount:    1,
+					Formats:      []syncproto.FormatPayload{{UTIType: "public.utf8-plain-text", ByteSize: 8, InlineData: []byte("stale-v1")}},
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("ApplyRemoteBatch(stale collisions & regression check) error = %v", err)
+	}
+
+	if dB, _, err := st.GetItemByID(ctx, idB); err != nil || dB.PlainText != "newest-edit-on-b" {
+		t.Fatalf("expected idB local edit preserved against stale colliding remote payload, got dB=%+v err=%v", dB, err)
+	}
+	if dC, _, err := st.GetItemByID(ctx, idC); err != nil || dC.PlainText != "newest-edit-on-c" {
+		t.Fatalf("expected idC local edit preserved against stale colliding remote payload, got dC=%+v err=%v", dC, err)
+	}
+	if dD, _, err := st.GetItemByID(ctx, idD); err != nil || dD.PlainText != "shared-two" {
+		t.Fatalf("expected idD untouched when stale idC was rejected up front, got dD=%+v err=%v", dD, err)
+	}
+	if dSync, _, err := st.GetItemByID(ctx, idSynced); err != nil || dSync.PlainText != "synced-v2-latest" {
+		t.Fatalf("expected alive synced idSynced not regressed by older remote payload, got dSync=%+v err=%v", dSync, err)
+	}
+
+	// 2. 验证 resetRequired 全量快照对账下：步骤 A (otherID < remoteID) 且 attrChanged == false 时，
+	// 胜出方 otherID 仍无条件入队 sync_outbox，从而在 FinalizeSnapshotReconciliation 中存活且可上推覆盖云端
+	stSnap, _ := newSyncTestStore(t)
+	if err := stSnap.BindSyncAccount(ctx, "https://s1.example.com", "u1", "alice", "dev-a", 1, 500); err != nil {
+		t.Fatalf("stSnap.BindSyncAccount() error = %v", err)
+	}
+	const (
+		snapOtherWinner = "01900000-0000-7000-8000-000000000601"
+		snapRemoteLoser = "01900000-0000-7000-8000-000000000602"
+	)
+	if _, _, err := stSnap.UpsertClipItem(ctx, store.UpsertRecord{
+		ID:          snapOtherWinner,
+		ContentHash: model.HashText("recreated-60d-same"),
+		PrimaryType: model.TypeText,
+		PlainText:   "recreated-60d-same",
+		CharCount:   18,
+		ByteSize:    18,
+		PreviewMeta: "{}",
+		DeviceID:    "dev-a",
+		NowMs:       1500, // created_at = 1500 < prevLastSyncAt = 3000
+		Formats:     []store.FormatRecord{{UTIType: "public.utf8-plain-text", ByteSize: 18, InlineData: []byte("recreated-60d-same")}},
+	}); err != nil {
+		t.Fatalf("stSnap.UpsertClipItem() error = %v", err)
+	}
+	snapInitCands, _ := stSnap.ListOutboxCandidates(ctx, 100, 1600)
+	for _, c := range snapInitCands {
+		_ = stSnap.AckOutboxItem(ctx, c.Seq, c.EntityType, c.EntityID)
+	}
+	_ = stSnap.SetSyncCursor(ctx, 10, 3000, true)
+
+	// 远端快照中仅有新设备重建的同内容记录 snapRemoteLoser（未置顶、copyCount=1、LastCopiedAt=1400 <= 1500，故 attrChanged == false）
+	if _, err := stSnap.ApplyRemoteBatch(ctx, store.RemoteBatchInput{
+		LocalDeviceID: "dev-a",
+		VaultEpoch:    1,
+		NowMs:         4000,
+		Entities: []store.RemoteDecodedEntity{
+			{
+				ServerSeq:       50,
+				EntityType:      syncproto.EntityTypeClipItem,
+				EntityID:        snapRemoteLoser,
+				ClientUpdatedAt: 1400,
+				OriginDeviceID:  "dev-b",
+				Clip: &syncproto.ClipItemPayload{
+					ID:           snapRemoteLoser,
+					ContentHash:  model.HashText("recreated-60d-same"),
+					PrimaryType:  model.TypeText,
+					PlainText:    "recreated-60d-same",
+					CharCount:    18,
+					ByteSize:     18,
+					PreviewMeta:  "{}",
+					IsPinned:     false,
+					LastCopiedAt: 1400,
+					CreatedAt:    1400,
+					CopyCount:    1,
+					Formats:      []syncproto.FormatPayload{{UTIType: "public.utf8-plain-text", ByteSize: 18, InlineData: []byte("recreated-60d-same")}},
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("stSnap.ApplyRemoteBatch() error = %v", err)
+	}
+	if _, err := stSnap.FinalizeSnapshotReconciliation(
+		ctx,
+		3000,
+		map[string]struct{}{snapRemoteLoser: {}},
+		map[string]struct{}{},
+		map[string]struct{}{},
+		4100,
+	); err != nil {
+		t.Fatalf("stSnap.FinalizeSnapshotReconciliation() error = %v", err)
+	}
+	if _, _, err := stSnap.GetItemByID(ctx, snapOtherWinner); err != nil {
+		t.Fatalf("expected snapOtherWinner to survive FinalizeSnapshotReconciliation via outboxSet, got err=%v", err)
+	}
+	snapOut, err := stSnap.ListOutboxCandidates(ctx, 100, 4200)
+	if err != nil {
+		t.Fatalf("stSnap.ListOutboxCandidates() error = %v", err)
+	}
+	var sawWinnerAlive, sawLoserTomb bool
+	for _, c := range snapOut {
+		if c.EntityID == snapOtherWinner && c.DeletedAt == nil && c.ClipPayload != nil {
+			sawWinnerAlive = true
+		}
+		if c.EntityID == snapRemoteLoser && c.DeletedAt != nil {
+			sawLoserTomb = true
+		}
+	}
+	if !sawWinnerAlive || !sawLoserTomb {
+		t.Fatalf("expected both snapOtherWinner (alive) and snapRemoteLoser (tombstone) queued in outbox, got %+v", snapOut)
+	}
+
+	// 3. 验证 sync_collection_links 墓碑保护与合并重定向 LWW：
+	// (a) 已同步关联墓碑 (deleted_at=6000, 无 Outbox) 不会被陈旧存活 CollectionItem (t=2000) 复活；
+	// (b) 存活胜出方 idWin 已在 t=8000 解绑收藏夹 colLWW 时，陈旧败出方关联 (colLWW, idLose, t=3000) 不会复活 (colLWW, idWin)！
+	stLink, rawLinkDB := newSyncTestStore(t)
+	if err := stLink.BindSyncAccount(ctx, "https://s1.example.com", "u1", "alice", "dev-a", 1, 500); err != nil {
+		t.Fatalf("stLink.BindSyncAccount() error = %v", err)
+	}
+	const (
+		colLWW = "col-link-lww"
+		idWin  = "01900000-0000-7000-8000-000000000701"
+		idLose = "01900000-0000-7000-8000-000000000702"
+	)
+	if _, err := stLink.CreateCollection(ctx, colLWW, "LWW收藏夹", "folder", 1000); err != nil {
+		t.Fatalf("stLink.CreateCollection() error = %v", err)
+	}
+	if _, _, err := stLink.UpsertClipItem(ctx, store.UpsertRecord{
+		ID:          idWin,
+		ContentHash: model.HashText("merge-link-guard"),
+		PrimaryType: model.TypeText,
+		PlainText:   "merge-link-guard",
+		CharCount:   16,
+		ByteSize:    16,
+		PreviewMeta: "{}",
+		DeviceID:    "dev-a",
+		NowMs:       1100,
+		Formats:     []store.FormatRecord{{UTIType: "public.utf8-plain-text", ByteSize: 16, InlineData: []byte("merge-link-guard")}},
+	}); err != nil {
+		t.Fatalf("stLink.UpsertClipItem(idWin) error = %v", err)
+	}
+	if err := stLink.SetItemCollections(ctx, idWin, []string{colLWW}, 2000); err != nil {
+		t.Fatalf("stLink.SetItemCollections(add) error = %v", err)
+	}
+	// 在 t=8000 解绑 (colLWW, idWin) 并模拟已推送确认（无 Outbox）
+	if err := stLink.SetItemCollections(ctx, idWin, nil, 8000); err != nil {
+		t.Fatalf("stLink.SetItemCollections(remove) error = %v", err)
+	}
+	for _, r := range dumpOutbox(t, rawLinkDB) {
+		_ = stLink.AckOutboxItem(ctx, r.seq, r.entityType, r.entityID)
+	}
+
+	// (a) 陈旧直接关联 (colLWW, idWin, ClientUpdatedAt=2000 < 8000) 不得复活已同步墓碑
+	if _, err := stLink.ApplyRemoteBatch(ctx, store.RemoteBatchInput{
+		LocalDeviceID: "dev-a",
+		VaultEpoch:    1,
+		NowMs:         8500,
+		Entities: []store.RemoteDecodedEntity{
+			{
+				ServerSeq:       1,
+				EntityType:      syncproto.EntityTypeCollectionItem,
+				EntityID:        syncproto.MakeCollectionItemEntityID(colLWW, idWin),
+				ClientUpdatedAt: 2000,
+				OriginDeviceID:  "dev-b",
+				Link: &syncproto.CollectionItemPayload{
+					CollectionID: colLWW,
+					ItemID:       idWin,
+					AddedAt:      2000,
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("stLink.ApplyRemoteBatch(stale direct link) error = %v", err)
+	}
+	dWin1, _, err := stLink.GetItemByID(ctx, idWin)
+	if err != nil || len(dWin1.CollectionIDs) != 0 {
+		t.Fatalf("expected stale direct CollectionItem NOT to resurrect tombstone (t=8000), got %+v err=%v", dWin1, err)
+	}
+
+	// (b) 合并产生败出方墓碑 idLose -> idWin 后，收到陈旧败出方关联 (colLWW, idLose, ClientUpdatedAt=3000 < 8000)：
+	// 仅对 (colLWW, idLose) 落墓碑，绝不复活 (colLWW, idWin)！
+	if _, err := stLink.ApplyRemoteBatch(ctx, store.RemoteBatchInput{
+		LocalDeviceID: "dev-a",
+		VaultEpoch:    1,
+		NowMs:         9000,
+		Entities: []store.RemoteDecodedEntity{
+			{
+				ServerSeq:       2,
+				EntityType:      syncproto.EntityTypeClipItem,
+				EntityID:        idLose,
+				ClientUpdatedAt: 2500,
+				OriginDeviceID:  "dev-b",
+				Clip: &syncproto.ClipItemPayload{
+					ID:           idLose,
+					ContentHash:  model.HashText("merge-link-guard"),
+					PrimaryType:  model.TypeText,
+					PlainText:    "merge-link-guard",
+					CharCount:    16,
+					ByteSize:     16,
+					PreviewMeta:  "{}",
+					LastCopiedAt: 2500,
+					CreatedAt:    2500,
+					CopyCount:    1,
+					Formats:      []syncproto.FormatPayload{{UTIType: "public.utf8-plain-text", ByteSize: 16, InlineData: []byte("merge-link-guard")}},
+				},
+			},
+			{
+				ServerSeq:       3,
+				EntityType:      syncproto.EntityTypeCollectionItem,
+				EntityID:        syncproto.MakeCollectionItemEntityID(colLWW, idLose),
+				ClientUpdatedAt: 3000,
+				OriginDeviceID:  "dev-b",
+				Link: &syncproto.CollectionItemPayload{
+					CollectionID: colLWW,
+					ItemID:       idLose,
+					AddedAt:      3000,
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("stLink.ApplyRemoteBatch(loser + stale loser link) error = %v", err)
+	}
+	dWin2, _, err := stLink.GetItemByID(ctx, idWin)
+	if err != nil || len(dWin2.CollectionIDs) != 0 {
+		t.Fatalf("expected stale loser link (t=3000) NOT to resurrect unlinked winner (t=8000), got %+v err=%v", dWin2, err)
+	}
+
+	// 清空 Outbox 后再次重放陈旧败出方关联 (colLWW, idLose, t=3000)：因 (colLWW, idLose) 已有更新墓碑，前置 LWW 直接拦截，零 Outbox 产生
+	for _, r := range dumpOutbox(t, rawLinkDB) {
+		_ = stLink.AckOutboxItem(ctx, r.seq, r.entityType, r.entityID)
+	}
+	if _, err := stLink.ApplyRemoteBatch(ctx, store.RemoteBatchInput{
+		LocalDeviceID: "dev-a",
+		VaultEpoch:    1,
+		NowMs:         9500,
+		Entities: []store.RemoteDecodedEntity{
+			{
+				ServerSeq:       4,
+				EntityType:      syncproto.EntityTypeCollectionItem,
+				EntityID:        syncproto.MakeCollectionItemEntityID(colLWW, idLose),
+				ClientUpdatedAt: 3000,
+				OriginDeviceID:  "dev-b",
+				Link: &syncproto.CollectionItemPayload{
+					CollectionID: colLWW,
+					ItemID:       idLose,
+					AddedAt:      3000,
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("stLink.ApplyRemoteBatch(replay stale loser link) error = %v", err)
+	}
+	if cnt, _ := stLink.CountOutbox(ctx); cnt != 0 {
+		t.Fatalf("expected stale loser link replay gated up front with 0 outbox items, got %d", cnt)
+	}
+}
