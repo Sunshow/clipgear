@@ -210,3 +210,74 @@ func TestDesktopApp_OpenSettingsEmitsShownAndConflictEvents(t *testing.T) {
 		t.Fatalf("expected settings:shown with accessibilityTrusted=true after granting permission, got %+v", last)
 	}
 }
+
+func TestDesktopApp_OpenSettingsTabAndConsumePendingSettingsTab(t *testing.T) {
+	type emitted struct {
+		name    string
+		payload map[string]any
+	}
+
+	var mu sync.Mutex
+	var got []emitted
+
+	mockPlat := platform.NewMockPlatform()
+	mockPlat.SetAccessibilityTrusted(true)
+
+	d := &DesktopApp{
+		winInt: mockPlat,
+		emitFn: func(eventName string, payload any) {
+			m, _ := payload.(map[string]any)
+			mu.Lock()
+			got = append(got, emitted{name: eventName, payload: m})
+			mu.Unlock()
+		},
+	}
+
+	if tab := d.ConsumePendingSettingsTab(); tab != "" {
+		t.Fatalf("expected initial ConsumePendingSettingsTab() empty, got %q", tab)
+	}
+
+	d.OpenSettingsTab("sync")
+
+	mu.Lock()
+	if len(got) != 1 || got[0].name != "settings:shown" || got[0].payload["tab"] != "sync" || got[0].payload["accessibilityTrusted"] != true {
+		mu.Unlock()
+		t.Fatalf("expected settings:shown with tab=sync and accessibilityTrusted=true, got %+v", got)
+	}
+	mu.Unlock()
+
+	if first := d.ConsumePendingSettingsTab(); first != "sync" {
+		t.Fatalf("expected first ConsumePendingSettingsTab() = %q, got %q", "sync", first)
+	}
+	if second := d.ConsumePendingSettingsTab(); second != "" {
+		t.Fatalf("expected second ConsumePendingSettingsTab() = %q, got %q", "", second)
+	}
+
+	// OpenSettings() 默认委托跳转 "general"
+	d.OpenSettings()
+
+	mu.Lock()
+	last := got[len(got)-1]
+	mu.Unlock()
+	if last.name != "settings:shown" || last.payload["tab"] != "general" {
+		t.Fatalf("expected OpenSettings() to emit tab=general, got %+v", last)
+	}
+	if tab := d.ConsumePendingSettingsTab(); tab != "general" {
+		t.Fatalf("expected ConsumePendingSettingsTab() after OpenSettings() = %q, got %q", "general", tab)
+	}
+	if tab := d.ConsumePendingSettingsTab(); tab != "" {
+		t.Fatalf("expected subsequent ConsumePendingSettingsTab() empty, got %q", tab)
+	}
+}
+
+func TestDesktopApp_SetSyncControllerPropagatesToBinding(t *testing.T) {
+	b := &ClipGearBinding{}
+	d := &DesktopApp{binding: b}
+	if _, err := b.GetSyncStatus(); err == nil {
+		t.Fatal("expected error from GetSyncStatus before SetSyncController")
+	}
+	d.SetSyncController(nil)
+	if _, err := b.GetSyncStatus(); err == nil {
+		t.Fatal("expected error from GetSyncStatus when controller is nil")
+	}
+}

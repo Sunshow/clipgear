@@ -9,7 +9,7 @@ import (
 	"io/fs"
 	"net/http"
 	"strings"
-	"sync"
+	stdsync "sync"
 	"sync/atomic"
 	"time"
 
@@ -20,6 +20,7 @@ import (
 	"clipgear/internal/config"
 	"clipgear/internal/history"
 	"clipgear/internal/platform"
+	"clipgear/internal/sync"
 	"clipgear/pkg/model"
 )
 
@@ -34,6 +35,8 @@ type DesktopApp struct {
 	wailsApp   *application.App
 	cfgMgr     config.Manager
 	winInt     platform.WindowIntegration
+	binding    *ClipGearBinding
+	syncCtrl   sync.Controller
 	onShutdown func()
 	unsubCfg   func()
 	quitWails  func()
@@ -45,13 +48,14 @@ type DesktopApp struct {
 	showItem    *application.MenuItem
 	pauseItem   *application.MenuItem
 
-	mu                sync.Mutex
-	shutdownOnce      sync.Once
-	shuttingDown      atomic.Bool
-	quitStarted       atomic.Bool
-	shortcutConflict  string
-	contextMenuOpen   atomic.Bool
-	suppressBlurUntil atomic.Int64
+	mu                 stdsync.Mutex
+	shutdownOnce       stdsync.Once
+	shuttingDown       atomic.Bool
+	quitStarted        atomic.Bool
+	shortcutConflict   string
+	pendingSettingsTab string
+	contextMenuOpen    atomic.Bool
+	suppressBlurUntil  atomic.Int64
 }
 
 var (
@@ -59,9 +63,40 @@ var (
 	_ history.EventEmitter = (*DesktopApp)(nil)
 )
 
+func (d *DesktopApp) SetSyncController(ctrl sync.Controller) {
+	d.mu.Lock()
+	d.syncCtrl = ctrl
+	binding := d.binding
+	d.mu.Unlock()
+	if binding != nil {
+		binding.SetSyncController(ctrl)
+	}
+}
+
+func isRemoteSyncClipChange(payload any) bool {
+	switch m := payload.(type) {
+	case map[string]any:
+		reason, _ := m["reason"].(string)
+		return reason == "synced" || reason == "remote_thumb_ready"
+	case map[string]string:
+		reason := m["reason"]
+		return reason == "synced" || reason == "remote_thumb_ready"
+	default:
+		return false
+	}
+}
+
 func (d *DesktopApp) Emit(eventName string, payload any) {
 	if d.shuttingDown.Load() {
 		return
+	}
+	if eventName == "clip:changed" {
+		d.mu.Lock()
+		ctrl := d.syncCtrl
+		d.mu.Unlock()
+		if ctrl != nil && !isRemoteSyncClipChange(payload) {
+			ctrl.NotifyLocalChange()
+		}
 	}
 	if d.emitFn != nil {
 		d.emitFn(eventName, payload)
@@ -132,6 +167,7 @@ func NewDesktopApp(
 	}
 	svc := buildService(d)
 	binding := NewClipGearBinding(dataDir, cfgMgr, svc, winInt, d, d)
+	d.binding = binding
 
 	baseFileServer := application.AssetFileServerFS(frontendFS)
 
@@ -368,6 +404,20 @@ func (d *DesktopApp) HidePopup() {
 }
 
 func (d *DesktopApp) OpenSettings() {
+	d.OpenSettingsTab("general")
+}
+
+func (d *DesktopApp) OpenSettingsTab(tab string) {
+	targetTab := strings.TrimSpace(tab)
+	if targetTab == "" {
+		targetTab = "general"
+	}
+
+	d.mu.Lock()
+	d.pendingSettingsTab = targetTab
+	conflictMsg := d.shortcutConflict
+	d.mu.Unlock()
+
 	d.suppressBlurUntil.Store(time.Now().Add(300 * time.Millisecond).UnixMilli())
 	d.HidePopup()
 	if d.settingsWin != nil {
@@ -382,17 +432,23 @@ func (d *DesktopApp) OpenSettings() {
 	}
 	d.Emit("settings:shown", map[string]any{
 		"accessibilityTrusted": trusted,
+		"tab":                  targetTab,
 	})
 
-	d.mu.Lock()
-	conflictMsg := d.shortcutConflict
-	d.mu.Unlock()
 	if conflictMsg != "" {
 		go func() {
 			time.Sleep(150 * time.Millisecond)
 			d.Emit("shortcut:conflict", map[string]any{"message": conflictMsg})
 		}()
 	}
+}
+
+func (d *DesktopApp) ConsumePendingSettingsTab() string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	tab := d.pendingSettingsTab
+	d.pendingSettingsTab = ""
+	return tab
 }
 
 func (d *DesktopApp) SetContextMenuOpen(open bool) {
