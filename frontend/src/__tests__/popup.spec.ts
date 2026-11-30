@@ -63,6 +63,13 @@ function createMockAPI(seedItems: ClipItemSummary[]): BackendAPI {
       ignoreConcealed: true,
       ignoredAppBundleIDs: [],
       deviceId: 'dev-test',
+      syncEnabled: false,
+      syncServerUrl: '',
+      syncUserId: '',
+      syncUsername: '',
+      deviceName: 'MacBook Pro',
+      autoRelayClipboard: false,
+      autoPrefetchMaxMB: 2,
     })),
     updateConfig: vi.fn(async (c) => c),
     setPauseCapture: vi.fn(async (paused) => ({
@@ -79,11 +86,129 @@ function createMockAPI(seedItems: ClipItemSummary[]): BackendAPI {
       ignoreConcealed: true,
       ignoredAppBundleIDs: [],
       deviceId: 'dev-test',
+      syncEnabled: false,
+      syncServerUrl: '',
+      syncUserId: '',
+      syncUsername: '',
+      deviceName: 'MacBook Pro',
+      autoRelayClipboard: false,
+      autoPrefetchMaxMB: 2,
     })),
     hidePopup: vi.fn(async () => {}),
     openSettingsWindow: vi.fn(async () => {}),
+    openSettingsTab: vi.fn(async () => {}),
+    consumePendingSettingsTab: vi.fn(async () => ''),
     setContextMenuOpen: vi.fn(async () => {}),
     quitApp: vi.fn(async () => {}),
+    getSyncStatus: vi.fn(async () => ({
+      state: 'disabled' as const,
+      enabled: false,
+      serverUrl: '',
+      userId: '',
+      username: '',
+      vaultInitialized: false,
+      vaultEpoch: 0,
+      usedBytes: 0,
+      quotaBytes: 0,
+      lastSyncAt: 0,
+      pendingOutboxCount: 0,
+    })),
+    checkSyncAccountSwitch: vi.fn(async () => ({ needsConfirm: false })),
+    syncRegister: vi.fn(async (input) => ({
+      state: 'vault_locked' as const,
+      enabled: true,
+      serverUrl: input.serverUrl,
+      userId: 'user-1',
+      username: input.username,
+      vaultInitialized: false,
+      vaultEpoch: 0,
+      usedBytes: 0,
+      quotaBytes: 1024 * 1024 * 1024,
+      lastSyncAt: 0,
+      pendingOutboxCount: 0,
+    })),
+    syncLogin: vi.fn(async (input) => ({
+      state: 'vault_locked' as const,
+      enabled: true,
+      serverUrl: input.serverUrl,
+      userId: 'user-1',
+      username: input.username,
+      vaultInitialized: true,
+      vaultEpoch: 1,
+      usedBytes: 0,
+      quotaBytes: 1024 * 1024 * 1024,
+      lastSyncAt: 0,
+      pendingOutboxCount: 0,
+    })),
+    syncLogout: vi.fn(async () => ({
+      state: 'disabled' as const,
+      enabled: false,
+      serverUrl: '',
+      userId: '',
+      username: '',
+      vaultInitialized: false,
+      vaultEpoch: 0,
+      usedBytes: 0,
+      quotaBytes: 0,
+      lastSyncAt: 0,
+      pendingOutboxCount: 0,
+    })),
+    syncInitVault: vi.fn(async () => ({
+      state: 'idle' as const,
+      enabled: true,
+      serverUrl: 'https://sync.example.com',
+      userId: 'user-1',
+      username: 'alice',
+      vaultInitialized: true,
+      vaultEpoch: 1,
+      usedBytes: 0,
+      quotaBytes: 1024 * 1024 * 1024,
+      lastSyncAt: 0,
+      pendingOutboxCount: 0,
+    })),
+    syncUnlockVault: vi.fn(async () => ({
+      state: 'idle' as const,
+      enabled: true,
+      serverUrl: 'https://sync.example.com',
+      userId: 'user-1',
+      username: 'alice',
+      vaultInitialized: true,
+      vaultEpoch: 1,
+      usedBytes: 0,
+      quotaBytes: 1024 * 1024 * 1024,
+      lastSyncAt: 0,
+      pendingOutboxCount: 0,
+    })),
+    syncChangePassphrase: vi.fn(async () => {}),
+    syncResetVault: vi.fn(async () => ({
+      state: 'idle' as const,
+      enabled: true,
+      serverUrl: 'https://sync.example.com',
+      userId: 'user-1',
+      username: 'alice',
+      vaultInitialized: true,
+      vaultEpoch: 2,
+      usedBytes: 0,
+      quotaBytes: 1024 * 1024 * 1024,
+      lastSyncAt: 0,
+      pendingOutboxCount: 0,
+    })),
+    triggerSyncNow: vi.fn(async () => ({
+      state: 'idle' as const,
+      enabled: true,
+      serverUrl: 'https://sync.example.com',
+      userId: 'user-1',
+      username: 'alice',
+      vaultInitialized: true,
+      vaultEpoch: 1,
+      usedBytes: 0,
+      quotaBytes: 1024 * 1024 * 1024,
+      lastSyncAt: 1000,
+      pendingOutboxCount: 0,
+    })),
+    listSyncDevices: vi.fn(async () => []),
+    renameSyncDevice: vi.fn(async () => {}),
+    revokeSyncDevice: vi.fn(async () => {}),
     getAccessibilityStatus: vi.fn(async () => true),
     requestAccessibilityPermission: vi.fn(async () => true),
     openDataDirectory: vi.fn(async () => {}),
@@ -438,6 +563,107 @@ describe('PopupView keyboard interactions', () => {
     eventHandlers.get('popup:shown')?.({ accessibilityTrusted: true })
     await flushPromises()
     expect(vi.mocked(api.listItems).mock.calls.length).toBe(callsBeforeAllShown)
+
+    wrapper.unmount()
+  })
+
+  it('loads sync status non-blockingly, updates status bar badge on sync:status / popup:shown, and opens sync tab on click', async () => {
+    const eventHandlers = new Map<string, (data: any) => void>()
+    const api = createMockAPI(sampleItems)
+    api.onEvent = vi.fn((name: string, cb: (data: any) => void) => {
+      eventHandlers.set(name, cb)
+      return () => eventHandlers.delete(name)
+    })
+
+    let resolveInitialSyncStatus!: (val: any) => void
+    vi.mocked(api.getSyncStatus).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveInitialSyncStatus = resolve
+        }),
+    )
+
+    const wrapper = mount(PopupView, { props: { api } })
+    await flushPromises()
+
+    // getSyncStatus 尚未返回时，首屏剪贴板列表绝不阻塞，且默认显示「未开启同步」
+    expect(api.listItems).toHaveBeenCalledTimes(1)
+    expect(wrapper.text()).toContain('git@github.com:Sunshow/clipgear.git')
+    const syncBtn = wrapper.find('[data-testid="popup-sync-status"]')
+    expect(syncBtn.exists()).toBe(true)
+    expect(syncBtn.text()).toContain('未开启同步')
+
+    // 异步返回初始状态后自动更新徽标
+    resolveInitialSyncStatus({
+      state: 'syncing',
+      enabled: true,
+      serverUrl: 'https://sync.example.com',
+      userId: 'user-1',
+      username: 'alice',
+      vaultInitialized: true,
+      vaultEpoch: 1,
+      usedBytes: 1024,
+      quotaBytes: 1048576,
+      lastSyncAt: 1000,
+      pendingOutboxCount: 2,
+    })
+    await flushPromises()
+    expect(syncBtn.text()).toContain('同步中...')
+
+    // 响应 sync:status 实时切换各状态徽标文案
+    const emitState = async (state: string, lastError = '') => {
+      eventHandlers.get('sync:status')?.({
+        state,
+        enabled: state !== 'disabled',
+        serverUrl: 'https://sync.example.com',
+        userId: 'user-1',
+        username: 'alice',
+        vaultInitialized: true,
+        vaultEpoch: 1,
+        usedBytes: 1024,
+        quotaBytes: 1048576,
+        lastSyncAt: 2000,
+        pendingOutboxCount: 0,
+        lastError,
+      })
+      await flushPromises()
+    }
+
+    await emitState('idle')
+    expect(syncBtn.text()).toContain('已同步')
+
+    await emitState('vault_locked')
+    expect(syncBtn.text()).toContain('待解锁')
+
+    await emitState('quota_exceeded', 'ERR_QUOTA_EXCEEDED')
+    expect(syncBtn.text()).toContain('空间已满')
+
+    await emitState('disabled')
+    expect(syncBtn.text()).toContain('未开启同步')
+
+    // popup:shown 同样非阻塞刷新同步状态
+    vi.mocked(api.getSyncStatus).mockResolvedValueOnce({
+      state: 'idle',
+      enabled: true,
+      serverUrl: 'https://sync.example.com',
+      userId: 'user-1',
+      username: 'alice',
+      vaultInitialized: true,
+      vaultEpoch: 1,
+      usedBytes: 1024,
+      quotaBytes: 1048576,
+      lastSyncAt: 3000,
+      pendingOutboxCount: 0,
+    })
+    eventHandlers.get('popup:shown')?.({ accessibilityTrusted: true })
+    await flushPromises()
+    expect(api.getSyncStatus).toHaveBeenCalledTimes(2)
+    expect(syncBtn.text()).toContain('已同步')
+
+    // 点击底部同步状态徽标直达偏好设置「云同步」标签页
+    await syncBtn.trigger('click')
+    await flushPromises()
+    expect(api.openSettingsTab).toHaveBeenCalledWith('sync')
 
     wrapper.unmount()
   })

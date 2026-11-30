@@ -69,6 +69,60 @@ export interface AppConfig {
   ignoreConcealed: boolean
   ignoredAppBundleIDs: string[]
   deviceId: string
+  syncEnabled: boolean
+  syncServerUrl: string
+  syncUserId: string
+  syncUsername: string
+  deviceName: string
+  autoRelayClipboard: boolean
+  autoPrefetchMaxMB: number
+}
+
+export type SyncState =
+  | 'disabled'
+  | 'vault_locked'
+  | 'idle'
+  | 'syncing'
+  | 'offline'
+  | 'quota_exceeded'
+  | 'auth_expired'
+
+export interface SyncStatus {
+  state: SyncState
+  enabled: boolean
+  serverUrl: string
+  userId: string
+  username: string
+  vaultInitialized: boolean
+  vaultEpoch: number
+  usedBytes: number
+  quotaBytes: number
+  lastSyncAt: number
+  pendingOutboxCount: number
+  lastError?: string
+}
+
+export interface SyncAuthInput {
+  serverUrl: string
+  username: string
+  password: string
+  inviteCode?: string
+  deviceName?: string
+  clearLocalOnSwitch?: boolean
+}
+
+export interface SyncAccountSwitchCheck {
+  needsConfirm: boolean
+  boundServerUrl?: string
+  boundUsername?: string
+}
+
+export interface DeviceInfo {
+  deviceId: string
+  deviceName: string
+  platform: string
+  lastSeenAt: number
+  isCurrent: boolean
 }
 
 export interface StorageStats {

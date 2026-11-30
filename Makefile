@@ -7,7 +7,7 @@ APP_BUNDLE := build/bin/$(APP_NAME).app
 ICON_CACHE := build/bin/AppIcon.icns
 FRONTEND_STAMP := frontend/node_modules/.modules.yaml
 
-.PHONY: all deps frontend build app run dmg dmg-all install test test-race clean
+.PHONY: all deps frontend build build-server app run dmg dmg-all install test test-race clean
 
 all: app
 
@@ -24,6 +24,10 @@ frontend: $(FRONTEND_STAMP)
 build: frontend
 	@mkdir -p bin
 	go build -trimpath -ldflags="-s -w" -o $(BINARY) ./cmd/desktop
+
+build-server:
+	@mkdir -p bin
+	CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/clipgear-server ./cmd/server
 
 app: build
 	@rm -rf "$(APP_BUNDLE)"

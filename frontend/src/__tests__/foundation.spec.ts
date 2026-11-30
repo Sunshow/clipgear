@@ -112,6 +112,13 @@ function createMockAPI(seedItems: ClipItemSummary[] = [makeItem()]): BackendAPI 
       ignoreConcealed: true,
       ignoredAppBundleIDs: [],
       deviceId: 'dev-1',
+      syncEnabled: false,
+      syncServerUrl: '',
+      syncUserId: '',
+      syncUsername: '',
+      deviceName: 'MacBook Pro',
+      autoRelayClipboard: false,
+      autoPrefetchMaxMB: 2,
     })),
     updateConfig: vi.fn(async (cfg) => cfg),
     setPauseCapture: vi.fn(async (paused) => ({
@@ -128,11 +135,129 @@ function createMockAPI(seedItems: ClipItemSummary[] = [makeItem()]): BackendAPI 
       ignoreConcealed: true,
       ignoredAppBundleIDs: [],
       deviceId: 'dev-1',
+      syncEnabled: false,
+      syncServerUrl: '',
+      syncUserId: '',
+      syncUsername: '',
+      deviceName: 'MacBook Pro',
+      autoRelayClipboard: false,
+      autoPrefetchMaxMB: 2,
     })),
     hidePopup: vi.fn(async () => {}),
     openSettingsWindow: vi.fn(async () => {}),
+    openSettingsTab: vi.fn(async () => {}),
+    consumePendingSettingsTab: vi.fn(async () => ''),
     setContextMenuOpen: vi.fn(async () => {}),
     quitApp: vi.fn(async () => {}),
+    getSyncStatus: vi.fn(async () => ({
+      state: 'disabled' as const,
+      enabled: false,
+      serverUrl: '',
+      userId: '',
+      username: '',
+      vaultInitialized: false,
+      vaultEpoch: 0,
+      usedBytes: 0,
+      quotaBytes: 0,
+      lastSyncAt: 0,
+      pendingOutboxCount: 0,
+    })),
+    checkSyncAccountSwitch: vi.fn(async () => ({ needsConfirm: false })),
+    syncRegister: vi.fn(async (input) => ({
+      state: 'vault_locked' as const,
+      enabled: true,
+      serverUrl: input.serverUrl,
+      userId: 'user-1',
+      username: input.username,
+      vaultInitialized: false,
+      vaultEpoch: 0,
+      usedBytes: 0,
+      quotaBytes: 1024 * 1024 * 1024,
+      lastSyncAt: 0,
+      pendingOutboxCount: 0,
+    })),
+    syncLogin: vi.fn(async (input) => ({
+      state: 'vault_locked' as const,
+      enabled: true,
+      serverUrl: input.serverUrl,
+      userId: 'user-1',
+      username: input.username,
+      vaultInitialized: true,
+      vaultEpoch: 1,
+      usedBytes: 0,
+      quotaBytes: 1024 * 1024 * 1024,
+      lastSyncAt: 0,
+      pendingOutboxCount: 0,
+    })),
+    syncLogout: vi.fn(async () => ({
+      state: 'disabled' as const,
+      enabled: false,
+      serverUrl: '',
+      userId: '',
+      username: '',
+      vaultInitialized: false,
+      vaultEpoch: 0,
+      usedBytes: 0,
+      quotaBytes: 0,
+      lastSyncAt: 0,
+      pendingOutboxCount: 0,
+    })),
+    syncInitVault: vi.fn(async () => ({
+      state: 'idle' as const,
+      enabled: true,
+      serverUrl: 'https://sync.example.com',
+      userId: 'user-1',
+      username: 'alice',
+      vaultInitialized: true,
+      vaultEpoch: 1,
+      usedBytes: 0,
+      quotaBytes: 1024 * 1024 * 1024,
+      lastSyncAt: 0,
+      pendingOutboxCount: 0,
+    })),
+    syncUnlockVault: vi.fn(async () => ({
+      state: 'idle' as const,
+      enabled: true,
+      serverUrl: 'https://sync.example.com',
+      userId: 'user-1',
+      username: 'alice',
+      vaultInitialized: true,
+      vaultEpoch: 1,
+      usedBytes: 0,
+      quotaBytes: 1024 * 1024 * 1024,
+      lastSyncAt: 0,
+      pendingOutboxCount: 0,
+    })),
+    syncChangePassphrase: vi.fn(async () => {}),
+    syncResetVault: vi.fn(async () => ({
+      state: 'idle' as const,
+      enabled: true,
+      serverUrl: 'https://sync.example.com',
+      userId: 'user-1',
+      username: 'alice',
+      vaultInitialized: true,
+      vaultEpoch: 2,
+      usedBytes: 0,
+      quotaBytes: 1024 * 1024 * 1024,
+      lastSyncAt: 0,
+      pendingOutboxCount: 0,
+    })),
+    triggerSyncNow: vi.fn(async () => ({
+      state: 'idle' as const,
+      enabled: true,
+      serverUrl: 'https://sync.example.com',
+      userId: 'user-1',
+      username: 'alice',
+      vaultInitialized: true,
+      vaultEpoch: 1,
+      usedBytes: 0,
+      quotaBytes: 1024 * 1024 * 1024,
+      lastSyncAt: 1000,
+      pendingOutboxCount: 0,
+    })),
+    listSyncDevices: vi.fn(async () => []),
+    renameSyncDevice: vi.fn(async () => {}),
+    revokeSyncDevice: vi.fn(async () => {}),
     getAccessibilityStatus: vi.fn(async () => true),
     requestAccessibilityPermission: vi.fn(async () => true),
     openDataDirectory: vi.fn(async () => {}),
@@ -185,6 +310,43 @@ describe('defaultBackendAPI Wails runtime bridge', () => {
       'clipgear/internal/app.ClipGearBinding.SetItemCollections',
       'item-9',
       ['c1', 'c2'],
+    )
+
+    byNameMock.mockResolvedValueOnce(undefined)
+    await defaultBackendAPI.openSettingsTab('sync')
+    expect(byNameMock).toHaveBeenCalledWith(
+      'clipgear/internal/app.ClipGearBinding.OpenSettingsTab',
+      'sync',
+    )
+
+    byNameMock.mockResolvedValueOnce('sync')
+    expect(await defaultBackendAPI.consumePendingSettingsTab()).toBe('sync')
+    expect(byNameMock).toHaveBeenCalledWith(
+      'clipgear/internal/app.ClipGearBinding.ConsumePendingSettingsTab',
+    )
+
+    byNameMock.mockResolvedValueOnce({ needsConfirm: true, boundUsername: 'alice' })
+    await defaultBackendAPI.checkSyncAccountSwitch('https://sync.example.com', 'bob')
+    expect(byNameMock).toHaveBeenCalledWith(
+      'clipgear/internal/app.ClipGearBinding.CheckSyncAccountSwitch',
+      'https://sync.example.com',
+      'bob',
+    )
+
+    byNameMock.mockResolvedValueOnce(undefined)
+    await defaultBackendAPI.syncChangePassphrase('old-p', 'new-p')
+    expect(byNameMock).toHaveBeenCalledWith(
+      'clipgear/internal/app.ClipGearBinding.SyncChangePassphrase',
+      'old-p',
+      'new-p',
+    )
+
+    byNameMock.mockResolvedValueOnce(undefined)
+    await defaultBackendAPI.renameSyncDevice('dev-2', 'iMac')
+    expect(byNameMock).toHaveBeenCalledWith(
+      'clipgear/internal/app.ClipGearBinding.RenameSyncDevice',
+      'dev-2',
+      'iMac',
     )
 
     let capturedHandler: ((ev: any) => void) | null = null

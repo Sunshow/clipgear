@@ -1,6 +1,6 @@
 # ClipGear
 
-跨平台、本地优先的高性能剪贴板管理工具（当前已完成 **子项目 1：桌面端核心引擎 + macOS 原生体验**），基于 **Go + Wails v3 + Vue 3 + TypeScript + Tailwind CSS v4 + TanStack Virtual + SQLite FTS5 (`trigram`)** 构建。
+跨平台、本地优先的高性能剪贴板管理工具（当前已完成 **子项目 1：桌面端核心引擎 + macOS 原生体验** 与 **子项目 2：多用户零知识端到端加密同步服务与客户端引擎**），基于 **Go + Wails v3 + Vue 3 + TypeScript + Tailwind CSS v4 + TanStack Virtual + SQLite FTS5 (`trigram`)** 构建。
 
 ---
 
@@ -71,7 +71,79 @@ open /Applications/ClipGear.app
 - **多格式完整保留与去重**：支持纯文本、富文本（HTML/RTF 保留前景色与背景色块预览）、图片（PNG/TIFF 统一归一化与 `240px` 异步缩略图）、Finder 多文件引用、链接与颜色色板（HEX/RGB/HSL）自动识别。
 - **隐私与防循环保护**：自动跳过自身回写剪贴板事件，默认识别并忽略 1Password / Keychain / Bitwarden 等密码管理器的 `ConcealedType` / `TransientType` 敏感内容，支持按来源 App 黑名单过滤与菜单栏一键暂停记录。
 - **5~10 万级历史毫秒级检索**：SQLite WAL 读写连接池分离 + FTS5 `trigram` 索引（`>= 3` 字符走 FTS5 索引检索，`1~2` 字符走 `Limit + 1` 短词流式扫描），配合二进制 `/local-assets/*` 零 Base64 直出资源管线与虚拟滚动列表。
+- **零知识端到端加密多设备同步（可选自托管）**：账号登录密码与端到端同步主密码完全分离；同步主密码仅在客户端内存经 `Argon2id` 派生密钥信封，剪贴板记录、收藏夹与图片均在本地使用 `XChaCha20-Poly1305` 加密且对象 ID 经 `HMAC-SHA256` 盲化后再上传至 PostgreSQL 与 S3 兼容存储，服务端零明文泄露；支持大图按需透明加载与跨设备实时接力剪贴板。
 - **内置性能基准自检**：在「偏好设置 -> 关于与压测」中支持一键生成 `50,000` / `100,000` 条混合仿真数据测算真实 P95 延迟，并支持无损一键清除压测数据（不影响真实用户记录）。
+
+---
+
+## 自托管端到端加密同步服务部署（可选）
+
+ClipGear 默认作为纯本地离线工具运行，零云端依赖。若需要在多台设备间同步剪贴板与收藏分组，可一键部署仓库内置的轻量同步服务端 `clipgear-server`。
+
+### 1. 零知识端到端加密（Zero-Knowledge E2EE）安全说明
+
+- **双密码职责隔离**：
+  - **账号登录密码（Login Password）**：仅用于向自托管服务端证明账号身份、换取设备级会话令牌（`AccessToken` + 轮换 `RefreshToken`）。
+  - **端到端同步主密码（Sync Passphrase）**：**永远只在客户端本地内存中参与计算，绝不发送给服务端**。客户端通过 `Argon2id` 派生密钥包裹随机生成的 256-bit `VaultKey`，解锁后的 `VaultKey` 安全保存在系统钥匙串（macOS Keychain）中。
+- **全量密文与盲化存储**：文本、富文本、链接、颜色、收藏夹结构经 `XChaCha20-Poly1305`（长文本自动 Gzip 压缩）加密存入 PostgreSQL；缩略图与原图/大对象经独立 `HKDF-SHA256` 子密钥加密并以 `HMAC-SHA256` 盲化 `blob_id` 直传 S3 兼容对象存储（MinIO / RustFS / AWS S3 / Cloudflare R2），服务端与存储桶管理员均无法窥探任何明文内容。
+- **免重传改密与保险库恢复**：修改同步主密码仅重新包裹 `VaultKey` 信封（毫秒级完成，无需重传历史对象）；若遗忘同步主密码，可在客户端执行二次确认的「重置云端保险库」，清空云端旧密文后将本机存活记录以新密钥重新加密上云。
+
+### 2. 使用 Docker Compose 一键部署
+
+仓库在 [deploy/docker-compose.yml](deploy/docker-compose.yml) 与 [deploy/Dockerfile](deploy/Dockerfile) 中提供了包含 `PostgreSQL 17`、`MinIO`（可替换为 RustFS 或外部 S3/R2）与 `clipgear-server` 的完整编排清单：
+
+```bash
+# 生产部署请务必覆盖默认敏感环境变量（JWT_SECRET 需不少于 32 字节）
+export POSTGRES_PASSWORD="replace_with_strong_db_password"
+export S3_ACCESS_KEY="clipgear_s3_admin"
+export S3_SECRET_KEY="replace_with_strong_s3_secret"
+export JWT_SECRET="$(openssl rand -hex 32)"
+# 客户端通过预签名 URL 直传/直下加密大对象时访问的对象存储公网地址
+export S3_PUBLIC_ENDPOINT="https://s3.your-domain.com"
+# 注册模式：invite_code（默认，需邀请码） | open（开放注册） | closed（仅管理员建号）
+export REGISTRATION_MODE="invite_code"
+
+docker compose -f deploy/docker-compose.yml up -d --build
+```
+
+> **反向代理配置提示**：若在 `clipgear-server`（默认监听 `:8090`）前挂载 Nginx / Caddy / Cloudflare Tunnel，请确保对 `/api/v1/sync/ws` 开启 WebSocket `Upgrade` 与 `Connection` 头透传，以便多端毫秒级实时同步唤醒。
+
+### 3. 邀请码与用户运维管理（`admin` CLI）
+
+服务端二进制内置 `admin` 运维子命令（仅需读取 `DATABASE_URL` 连接数据库），可直接通过 `docker compose exec` 或宿主机 `bin/clipgear-server` 执行：
+
+```bash
+# 1. 生成注册邀请码（例如最多允许 5 人使用、7 天有效）及查看邀请码列表
+docker compose -f deploy/docker-compose.yml exec clipgear-server \
+  clipgear-server admin invite create --max-uses 5 --expires-hours 168
+
+docker compose -f deploy/docker-compose.yml exec clipgear-server \
+  clipgear-server admin invite list
+
+# 2. 查看所有注册用户及已用/总配额
+docker compose -f deploy/docker-compose.yml exec clipgear-server \
+  clipgear-server admin user list
+
+# 3. 管理员直接创建用户（在 REGISTRATION_MODE=closed 模式下同样可用）
+docker compose -f deploy/docker-compose.yml exec clipgear-server \
+  clipgear-server admin user create --username alice --password "change_me_login_pw" --quota-mb 2048
+
+# 4. 动态调整单用户云端存储配额（MB）或禁用/重新启用账号（禁用后在线设备毫秒级吊销下线）
+docker compose -f deploy/docker-compose.yml exec clipgear-server \
+  clipgear-server admin user set-quota --username alice --quota-mb 4096
+
+docker compose -f deploy/docker-compose.yml exec clipgear-server \
+  clipgear-server admin user disable --username alice
+
+docker compose -f deploy/docker-compose.yml exec clipgear-server \
+  clipgear-server admin user disable --username alice --enable
+```
+
+### 4. 桌面客户端接入同步
+
+1. 点击 ClipGear 悬浮窗底部状态栏的云同步徽标（或打开 `偏好设置 -> 云同步`）。
+2. 输入自托管服务端地址（如 `https://sync.your-domain.com`），选择注册或登录账号。
+3. 首次使用设置独立的**端到端同步主密码**初始化加密保险库；在其他设备登录同一账号后输入该同步主密码即可解锁并自动增量同步。
 
 ---
 
@@ -89,16 +161,17 @@ open /Applications/ClipGear.app
 `Makefile` 已内置前端依赖自动检测，首次克隆仓库后直接运行任意构建或测试目标，均会自动执行 `pnpm --dir frontend install --frozen-lockfile` 安装前端依赖：
 
 ```bash
-make deps       # 显式安装前端 node_modules 并下载 Go 模块依赖
-make build      # 构建前端静态产物并编译二进制到 bin/clipgear
-make app        # 打包并签名 macOS 应用包到 build/bin/ClipGear.app
-make run        # 构建并直接启动 build/bin/ClipGear.app
-make install    # 构建并安装 ClipGear.app 到 /Applications
-make dmg        # 打包当前机器架构的 DMG 安装镜像
-make dmg-all    # 同时交叉构建 arm64 + x64 两个版本的 DMG 与 checksums.txt
-make test       # 运行前端 Vitest 单测 + 前端构建 + Go 全量测试（含 50,000 条基准验收）
-make test-race  # 在 -race 并发竞争检测下运行全量 Go 测试
-make clean      # 清理 bin/、build/bin/ 与 frontend/dist/ 构建产物
+make deps         # 显式安装前端 node_modules 并下载 Go 模块依赖
+make build        # 构建前端静态产物并编译桌面端二进制到 bin/clipgear
+make build-server # 纯静态编译（CGO_ENABLED=0）自托管同步服务端到 bin/clipgear-server
+make app          # 打包并签名 macOS 应用包到 build/bin/ClipGear.app
+make run          # 构建并直接启动 build/bin/ClipGear.app
+make install      # 构建并安装 ClipGear.app 到 /Applications
+make dmg          # 打包当前机器架构的 DMG 安装镜像
+make dmg-all      # 同时交叉构建 arm64 + x64 两个版本的 DMG 与 checksums.txt
+make test         # 运行前端 Vitest 单测 + 前端构建 + Go 全量测试（含 50,000 条基准验收）
+make test-race    # 在 -race 并发竞争检测下运行全量 Go 测试
+make clean        # 清理 bin/、build/bin/ 与 frontend/dist/ 构建产物
 ```
 
 ### 3. 前后端独立调试命令

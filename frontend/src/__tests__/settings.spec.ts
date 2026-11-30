@@ -40,6 +40,13 @@ function makeDefaultConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     ignoreConcealed: true,
     ignoredAppBundleIDs: ['com.apple.keychainaccess'],
     deviceId: 'dev-settings-test',
+    syncEnabled: false,
+    syncServerUrl: '',
+    syncUserId: '',
+    syncUsername: '',
+    deviceName: 'MacBook Pro',
+    autoRelayClipboard: false,
+    autoPrefetchMaxMB: 2,
     ...overrides,
   }
 }
@@ -59,7 +66,48 @@ function createSettingsMockAPI() {
     { bundleId: 'com.1password.1password', name: '1Password' },
     { bundleId: 'com.apple.Terminal', name: 'Terminal' },
   ]
-  const eventHandlers = new Map<string, (data: any) => void>()
+  let pendingSettingsTab = ''
+  let currentSyncStatus: any = {
+    state: 'disabled',
+    enabled: false,
+    serverUrl: '',
+    userId: '',
+    username: '',
+    vaultInitialized: false,
+    vaultEpoch: 0,
+    usedBytes: 0,
+    quotaBytes: 0,
+    lastSyncAt: 0,
+    pendingOutboxCount: 0,
+  }
+  let currentDevices: any[] = [
+    {
+      deviceId: 'dev-settings-test',
+      deviceName: 'MacBook Pro',
+      platform: 'darwin',
+      lastSeenAt: 1700000000000,
+      isCurrent: true,
+    },
+    {
+      deviceId: 'dev-office-mac',
+      deviceName: 'Office Mac Studio',
+      platform: 'darwin',
+      lastSeenAt: 1700000050000,
+      isCurrent: false,
+    },
+  ]
+  const listenerSets = new Map<string, Set<(data: any) => void>>()
+  const eventHandlers = {
+    get(name: string) {
+      const set = listenerSets.get(name)
+      if (!set || set.size === 0) return undefined
+      return (data: any) => {
+        for (const fn of Array.from(set)) {
+          fn(data)
+        }
+      }
+    },
+  }
 
   const api: BackendAPI = {
     listItems: vi.fn(async () => ({
@@ -97,9 +145,25 @@ function createSettingsMockAPI() {
       ignoredAppBundleIDs: [...currentCfg.ignoredAppBundleIDs],
     })),
     updateConfig: vi.fn(async (next: AppConfig) => {
+      const prevSyncEnabled = currentCfg.syncEnabled
       currentCfg = {
         ...next,
+        deviceId: currentCfg.deviceId,
+        syncServerUrl: currentCfg.syncServerUrl,
+        syncUserId: currentCfg.syncUserId,
+        syncUsername: currentCfg.syncUsername,
         ignoredAppBundleIDs: [...next.ignoredAppBundleIDs],
+      }
+      if (prevSyncEnabled !== currentCfg.syncEnabled) {
+        currentSyncStatus = {
+          ...currentSyncStatus,
+          enabled: currentCfg.syncEnabled,
+          state: currentCfg.syncEnabled
+            ? currentSyncStatus.vaultInitialized
+              ? 'idle'
+              : 'vault_locked'
+            : 'disabled',
+        }
       }
       return {
         ...currentCfg,
@@ -112,8 +176,139 @@ function createSettingsMockAPI() {
     }),
     hidePopup: vi.fn(async () => {}),
     openSettingsWindow: vi.fn(async () => {}),
+    openSettingsTab: vi.fn(async (tab: string) => {
+      pendingSettingsTab = tab
+    }),
+    consumePendingSettingsTab: vi.fn(async () => {
+      const t = pendingSettingsTab
+      pendingSettingsTab = ''
+      return t
+    }),
     setContextMenuOpen: vi.fn(async () => {}),
     quitApp: vi.fn(async () => {}),
+    getSyncStatus: vi.fn(async () => ({ ...currentSyncStatus })),
+    checkSyncAccountSwitch: vi.fn(async () => ({ needsConfirm: false })),
+    syncRegister: vi.fn(async (input: any) => {
+      currentCfg = {
+        ...currentCfg,
+        syncEnabled: true,
+        syncServerUrl: input.serverUrl,
+        syncUserId: 'user-reg-1',
+        syncUsername: input.username,
+        deviceName: input.deviceName || currentCfg.deviceName,
+      }
+      currentSyncStatus = {
+        state: 'vault_locked',
+        enabled: true,
+        serverUrl: input.serverUrl,
+        userId: 'user-reg-1',
+        username: input.username,
+        vaultInitialized: false,
+        vaultEpoch: 0,
+        usedBytes: 0,
+        quotaBytes: 1024 * 1024 * 1024,
+        lastSyncAt: 0,
+        pendingOutboxCount: 0,
+      }
+      return { ...currentSyncStatus }
+    }),
+    syncLogin: vi.fn(async (input: any) => {
+      currentCfg = {
+        ...currentCfg,
+        syncEnabled: true,
+        syncServerUrl: input.serverUrl,
+        syncUserId: 'user-login-1',
+        syncUsername: input.username,
+        deviceName: input.deviceName || currentCfg.deviceName,
+      }
+      currentSyncStatus = {
+        state: 'vault_locked',
+        enabled: true,
+        serverUrl: input.serverUrl,
+        userId: 'user-login-1',
+        username: input.username,
+        vaultInitialized: true,
+        vaultEpoch: 1,
+        usedBytes: 12 * 1024 * 1024,
+        quotaBytes: 1024 * 1024 * 1024,
+        lastSyncAt: 0,
+        pendingOutboxCount: 0,
+      }
+      return { ...currentSyncStatus }
+    }),
+    syncLogout: vi.fn(async () => {
+      currentCfg = {
+        ...currentCfg,
+        syncEnabled: false,
+        syncUserId: '',
+        syncUsername: '',
+      }
+      currentSyncStatus = {
+        state: 'disabled',
+        enabled: false,
+        serverUrl: currentCfg.syncServerUrl,
+        userId: '',
+        username: '',
+        vaultInitialized: false,
+        vaultEpoch: 0,
+        usedBytes: 0,
+        quotaBytes: 0,
+        lastSyncAt: 0,
+        pendingOutboxCount: 0,
+      }
+      return { ...currentSyncStatus }
+    }),
+    syncInitVault: vi.fn(async () => {
+      currentSyncStatus = {
+        ...currentSyncStatus,
+        state: 'idle',
+        vaultInitialized: true,
+        vaultEpoch: 1,
+      }
+      return { ...currentSyncStatus }
+    }),
+    syncUnlockVault: vi.fn(async () => {
+      currentSyncStatus = {
+        ...currentSyncStatus,
+        state: 'idle',
+        vaultInitialized: true,
+        lastError: '',
+      }
+      return { ...currentSyncStatus }
+    }),
+    syncChangePassphrase: vi.fn(async () => {}),
+    syncResetVault: vi.fn(async () => {
+      currentSyncStatus = {
+        ...currentSyncStatus,
+        state: 'idle',
+        vaultInitialized: true,
+        vaultEpoch: (currentSyncStatus.vaultEpoch || 1) + 1,
+        usedBytes: 0,
+        lastError: '',
+      }
+      return { ...currentSyncStatus }
+    }),
+    triggerSyncNow: vi.fn(async () => {
+      currentSyncStatus = {
+        ...currentSyncStatus,
+        state: 'idle',
+        lastSyncAt: Date.now(),
+        pendingOutboxCount: 0,
+      }
+      return { ...currentSyncStatus }
+    }),
+    listSyncDevices: vi.fn(async () => currentDevices.map((d) => ({ ...d }))),
+    renameSyncDevice: vi.fn(async (deviceId: string, newName: string) => {
+      currentDevices = currentDevices.map((d) =>
+        d.deviceId === deviceId ? { ...d, deviceName: newName } : d,
+      )
+      if (deviceId === currentCfg.deviceId) {
+        currentCfg = { ...currentCfg, deviceName: newName }
+      }
+    }),
+    revokeSyncDevice: vi.fn(async (deviceId: string) => {
+      currentDevices = currentDevices.filter((d) => d.deviceId !== deviceId)
+    }),
     getAccessibilityStatus: vi.fn(async () => currentTrusted),
     requestAccessibilityPermission: vi.fn(async () => true),
     openDataDirectory: vi.fn(async () => {}),
@@ -145,8 +340,15 @@ function createSettingsMockAPI() {
       return removed
     }),
     onEvent: vi.fn((name: string, cb: (data: any) => void) => {
-      eventHandlers.set(name, cb)
-      return () => eventHandlers.delete(name)
+      let set = listenerSets.get(name)
+      if (!set) {
+        set = new Set()
+        listenerSets.set(name, set)
+      }
+      set.add(cb)
+      return () => {
+        set?.delete(cb)
+      }
     }),
   }
 
@@ -161,6 +363,15 @@ function createSettingsMockAPI() {
     },
     setRecentApps(next: SourceAppSummary[]) {
       currentRecentApps = next
+    },
+    setPendingTab(tab: string) {
+      pendingSettingsTab = tab
+    },
+    setConfig(next: Partial<AppConfig>) {
+      currentCfg = { ...currentCfg, ...next }
+    },
+    setSyncStatus(next: any) {
+      currentSyncStatus = { ...currentSyncStatus, ...next }
     },
   }
 }
@@ -290,8 +501,8 @@ describe('SettingsView four tabs & interactions', () => {
     const recordBtn = wrapper.findAll('button').find((b) => b.text() === 'Shift+Super+V')!
     await recordBtn.trigger('click')
 
-    // 切换到「存储与清理」标签页
-    await wrapper.findAll('aside nav button')[1].trigger('click')
+    // 切换到「存储与清理」标签页（导航下标因插入第 2 项「云同步」顺延为 [2]）
+    await wrapper.findAll('aside nav button')[2].trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('活跃总记录：128 条（置顶 4 条）')
     expect(wrapper.text()).toContain('数据库 2.00 MB')
@@ -331,8 +542,8 @@ describe('SettingsView four tabs & interactions', () => {
     expect(api.clearUnprotectedHistory).toHaveBeenCalledTimes(1)
     expect(wrapper.text()).toContain('活跃总记录：4 条')
 
-    // 切换到「隐私与过滤」标签页
-    await wrapper.findAll('aside nav button')[2].trigger('click')
+    // 切换到「隐私与过滤」标签页（下标 [3]）
+    await wrapper.findAll('aside nav button')[3].trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('com.apple.keychainaccess')
 
@@ -373,8 +584,8 @@ describe('SettingsView four tabs & interactions', () => {
       }),
     )
 
-    // 切换到「关于与压测」标签页
-    await wrapper.findAll('aside nav button')[3].trigger('click')
+    // 切换到「关于与压测」标签页（下标 [4]）
+    await wrapper.findAll('aside nav button')[4].trigger('click')
     await flushPromises()
     expect(wrapper.text()).toMatch(/ClipGear v\d+\.\d+\.\d+/)
 
@@ -452,11 +663,11 @@ describe('SettingsView four tabs & interactions', () => {
       expect(api.listRecentSourceApps).toHaveBeenCalledTimes(2)
 
       // 切到「存储与清理」与「隐私与过滤」验证新复制记录已反映
-      await wrapper.findAll('aside nav button')[1].trigger('click')
+      await wrapper.findAll('aside nav button')[2].trigger('click')
       await flushPromises()
       expect(wrapper.text()).toContain('活跃总记录：135 条（置顶 5 条）')
 
-      await wrapper.findAll('aside nav button')[2].trigger('click')
+      await wrapper.findAll('aside nav button')[3].trigger('click')
       await flushPromises()
       expect(wrapper.find('select').text()).toContain('Figma (com.figma.Desktop)')
 
@@ -477,7 +688,7 @@ describe('SettingsView four tabs & interactions', () => {
 
       eventHandlers.get('settings:shown')?.({ accessibilityTrusted: false })
       await flushPromises()
-      await wrapper.findAll('aside nav button')[1].trigger('click')
+      await wrapper.findAll('aside nav button')[2].trigger('click')
       await flushPromises()
       expect(wrapper.text()).toContain('活跃总记录：142 条（置顶 5 条）')
 
@@ -501,6 +712,324 @@ describe('SettingsView four tabs & interactions', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it('activates Sync tab via consumePendingSettingsTab or settings:shown({ tab }) and preserves current tab when tab is omitted', async () => {
+    const { api, eventHandlers, setPendingTab } = createSettingsMockAPI()
+    setPendingTab('sync')
+
+    const wrapper = mount(SettingsView, { props: { api } })
+    await flushPromises()
+
+    // 1. 冷启动消费 pending tab === 'sync' 自动定位到「云同步」标签页
+    expect(api.consumePendingSettingsTab).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-testid="sync-settings-panel"]').exists()).toBe(true)
+
+    // 2. 手动切到「隐私与过滤」，收到不含 tab 的 settings:shown 时保持当前标签页不重置
+    await wrapper.findAll('aside nav button')[3].trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="sync-settings-panel"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('忽略的应用黑名单')
+
+    eventHandlers.get('settings:shown')?.({ accessibilityTrusted: true })
+    await flushPromises()
+    expect(wrapper.text()).toContain('忽略的应用黑名单')
+    expect(wrapper.find('[data-testid="sync-settings-panel"]').exists()).toBe(false)
+
+    // 3. 收到带 { tab: 'sync' } 的 settings:shown 时立即切换到「云同步」
+    eventHandlers.get('settings:shown')?.({ accessibilityTrusted: true, tab: 'sync' })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="sync-settings-panel"]').exists()).toBe(true)
+
+    wrapper.unmount()
+  })
+
+  it('covers Cloud Sync State 1 (unauthenticated login/register & account switch confirmation) and State 2 (auth_expired recovery/logout)', async () => {
+    const { api, eventHandlers, setPendingTab } = createSettingsMockAPI()
+    setPendingTab('sync')
+
+    const wrapper = mount(SettingsView, { props: { api } })
+    await flushPromises()
+
+    // 状态 1：未登录表单（登录 / 注册切换、邀请码输入、跨账号切换清空确认）
+    expect(wrapper.find('[data-testid="sync-state-unauth"]').exists()).toBe(true)
+
+    await wrapper.find('[data-testid="sync-mode-register"]').trigger('click')
+    await wrapper.find('[data-testid="sync-input-server"]').setValue('https://sync.example.com')
+    await wrapper.find('[data-testid="sync-input-username"]').setValue('bob')
+    await wrapper.find('[data-testid="sync-input-password"]').setValue('pass-bob-123')
+    await wrapper.find('[data-testid="sync-input-invite"]').setValue('INV-2026')
+    await wrapper.find('[data-testid="sync-input-device-name"]').setValue('Bob MacBook Air')
+
+    // 模拟本机曾绑定 alice，checkSyncAccountSwitch 返回 needsConfirm: true
+    vi.mocked(api.checkSyncAccountSwitch).mockResolvedValueOnce({
+      needsConfirm: true,
+      boundServerUrl: 'https://old.example.com',
+      boundUsername: 'alice',
+    })
+    await wrapper.find('[data-testid="sync-auth-submit"]').trigger('click')
+    await flushPromises()
+
+    expect(api.checkSyncAccountSwitch).toHaveBeenCalledWith('https://sync.example.com', 'bob')
+    expect(api.syncRegister).not.toHaveBeenCalled()
+    const confirmBox = wrapper.find('[data-testid="sync-switch-confirm"]')
+    expect(confirmBox.exists()).toBe(true)
+    expect(confirmBox.text()).toContain('alice')
+
+    // 点取消不提交，再次提交并确认以 clearLocalOnSwitch: true 注册
+    await wrapper.find('[data-testid="sync-switch-cancel-btn"]').trigger('click')
+    expect(wrapper.find('[data-testid="sync-switch-confirm"]').exists()).toBe(false)
+
+    vi.mocked(api.checkSyncAccountSwitch).mockResolvedValueOnce({
+      needsConfirm: true,
+      boundServerUrl: 'https://old.example.com',
+      boundUsername: 'alice',
+    })
+    await wrapper.find('[data-testid="sync-auth-submit"]').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-testid="sync-switch-confirm-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(api.syncRegister).toHaveBeenCalledWith({
+      serverUrl: 'https://sync.example.com',
+      username: 'bob',
+      password: 'pass-bob-123',
+      inviteCode: 'INV-2026',
+      deviceName: 'Bob MacBook Air',
+      clearLocalOnSwitch: true,
+    })
+    expect(wrapper.find('[data-testid="sync-state-vault"]').exists()).toBe(true)
+
+    // 状态 2：收到 sync:status 进入 auth_expired（会话过期 / 设备被踢）
+    eventHandlers.get('sync:status')?.({
+      state: 'auth_expired',
+      enabled: true,
+      serverUrl: 'https://sync.example.com',
+      userId: 'user-reg-1',
+      username: 'bob',
+      vaultInitialized: true,
+      vaultEpoch: 1,
+      usedBytes: 0,
+      quotaBytes: 1024 * 1024 * 1024,
+      lastSyncAt: 0,
+      pendingOutboxCount: 0,
+      lastError: 'ERR_DEVICE_REVOKED',
+    })
+    await flushPromises()
+
+    const expiredSec = wrapper.find('[data-testid="sync-state-expired"]')
+    expect(expiredSec.exists()).toBe(true)
+    expect(expiredSec.text()).toContain('bob')
+
+    // 重新输入登录密码恢复会话
+    await wrapper.find('[data-testid="sync-reauth-password"]').setValue('pass-bob-123')
+    await wrapper.find('[data-testid="sync-reauth-submit"]').trigger('click')
+    await flushPromises()
+    expect(api.syncLogin).toHaveBeenCalledWith(
+      expect.objectContaining({
+        serverUrl: 'https://sync.example.com',
+        username: 'bob',
+        password: 'pass-bob-123',
+      }),
+    )
+    expect(wrapper.find('[data-testid="sync-state-vault"]').exists()).toBe(true)
+
+    // 再次进入 auth_expired 后点击「退出登录」回到未登录表单
+    eventHandlers.get('sync:status')?.({
+      state: 'auth_expired',
+      enabled: true,
+      serverUrl: 'https://sync.example.com',
+      userId: 'user-login-1',
+      username: 'bob',
+      vaultInitialized: true,
+      vaultEpoch: 1,
+      usedBytes: 0,
+      quotaBytes: 1024 * 1024 * 1024,
+      lastSyncAt: 0,
+      pendingOutboxCount: 0,
+    })
+    await flushPromises()
+    await wrapper.find('[data-testid="sync-logout-btn"]').trigger('click')
+    await flushPromises()
+    expect(api.syncLogout).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-testid="sync-state-unauth"]').exists()).toBe(true)
+
+    wrapper.unmount()
+  })
+
+  it('covers Cloud Sync State 3 (vault init/unlock/reset) and State 4 (bound control panel, disabled toggle retention, preferences, passphrase change, devices, logout)', async () => {
+    const { api, eventHandlers, setPendingTab, setConfig, setSyncStatus } = createSettingsMockAPI()
+    setPendingTab('sync')
+    setConfig({
+      syncEnabled: true,
+      syncServerUrl: 'https://sync.example.com',
+      syncUserId: 'user-1',
+      syncUsername: 'alice',
+    })
+    setSyncStatus({
+      state: 'vault_locked',
+      enabled: true,
+      serverUrl: 'https://sync.example.com',
+      userId: 'user-1',
+      username: 'alice',
+      vaultInitialized: false,
+      vaultEpoch: 0,
+      usedBytes: 256 * 1024 * 1024,
+      quotaBytes: 1024 * 1024 * 1024,
+      lastSyncAt: 1700000000000,
+      pendingOutboxCount: 3,
+    })
+
+    const wrapper = mount(SettingsView, { props: { api } })
+    await flushPromises()
+
+    // 状态 3A：保险库待初始化（校验两次输入一致 -> syncInitVault）
+    expect(wrapper.find('[data-testid="sync-state-vault"]').exists()).toBe(true)
+    await wrapper.find('[data-testid="sync-vault-init-pass"]').setValue('vault-pass-1')
+    await wrapper.find('[data-testid="sync-vault-init-confirm"]').setValue('vault-pass-mismatch')
+    await wrapper.find('[data-testid="sync-vault-init-submit"]').trigger('click')
+    await flushPromises()
+    expect(api.syncInitVault).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('不一致')
+
+    await wrapper.find('[data-testid="sync-vault-init-confirm"]').setValue('vault-pass-1')
+    await wrapper.find('[data-testid="sync-vault-init-submit"]').trigger('click')
+    await flushPromises()
+    expect(api.syncInitVault).toHaveBeenCalledWith('vault-pass-1')
+    expect(wrapper.find('[data-testid="sync-state-panel"]').exists()).toBe(true)
+
+    // 模拟远端重置保险库使状态回到 vault_locked (vaultInitialized: true)，测试解锁与二次确认重置
+    eventHandlers.get('sync:status')?.({
+      state: 'vault_locked',
+      enabled: true,
+      serverUrl: 'https://sync.example.com',
+      userId: 'user-1',
+      username: 'alice',
+      vaultInitialized: true,
+      vaultEpoch: 2,
+      usedBytes: 256 * 1024 * 1024,
+      quotaBytes: 1024 * 1024 * 1024,
+      lastSyncAt: 1700000000000,
+      pendingOutboxCount: 0,
+    })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="sync-state-vault"]').exists()).toBe(true)
+
+    // 测试二次确认重置云端保险库（先展开确认框 -> 校验密码一致 -> syncResetVault）
+    await wrapper.find('[data-testid="sync-vault-reset-toggle"]').trigger('click')
+    expect(wrapper.find('[data-testid="sync-vault-reset-box"]').exists()).toBe(true)
+    await wrapper.find('[data-testid="sync-vault-reset-pass"]').setValue('reset-pass-new')
+    await wrapper.find('[data-testid="sync-vault-reset-confirm"]').setValue('reset-pass-new')
+    await wrapper.find('[data-testid="sync-vault-reset-submit"]').trigger('click')
+    await flushPromises()
+    expect(api.syncResetVault).toHaveBeenCalledWith('reset-pass-new')
+    expect(wrapper.find('[data-testid="sync-state-panel"]').exists()).toBe(true)
+
+    // 再测一次常规密码解锁 syncUnlockVault
+    const lockedWithQuota = {
+      state: 'vault_locked' as const,
+      enabled: true,
+      serverUrl: 'https://sync.example.com',
+      userId: 'user-1',
+      username: 'alice',
+      vaultInitialized: true,
+      vaultEpoch: 3,
+      usedBytes: 256 * 1024 * 1024,
+      quotaBytes: 1024 * 1024 * 1024,
+      lastSyncAt: 1700000000000,
+      pendingOutboxCount: 0,
+    }
+    setSyncStatus(lockedWithQuota)
+    eventHandlers.get('sync:status')?.(lockedWithQuota)
+    await flushPromises()
+    await wrapper.find('[data-testid="sync-vault-unlock-pass"]').setValue('unlock-pass-ok')
+    await wrapper.find('[data-testid="sync-vault-unlock-submit"]').trigger('click')
+    await flushPromises()
+    expect(api.syncUnlockVault).toHaveBeenCalledWith('unlock-pass-ok')
+
+    // 状态 4：已绑定控制面板（配额条、关闭开启云同步不跳回登录页、立即同步、接力开关、预下载上限、改密、设备管理、退登）
+    const panel = wrapper.find('[data-testid="sync-state-panel"]')
+    expect(panel.exists()).toBe(true)
+    expect(wrapper.find('[data-testid="sync-quota-bar"]').text()).toContain('256.00 MB')
+    expect(wrapper.find('[data-testid="sync-quota-bar"]').text()).toContain('1024.00 MB')
+
+    // 关键约束：已登录用户仅关闭「开启云同步」开关使 state === 'disabled' 时，保持停留在控制面板！
+    await wrapper.find('[data-testid="sync-toggle-enabled"]').setValue(false)
+    await flushPromises()
+    expect(api.updateConfig).toHaveBeenLastCalledWith(
+      expect.objectContaining({ syncEnabled: false }),
+    )
+    eventHandlers.get('sync:status')?.({
+      state: 'disabled',
+      enabled: false,
+      serverUrl: 'https://sync.example.com',
+      userId: 'user-1',
+      username: 'alice',
+      vaultInitialized: true,
+      vaultEpoch: 3,
+      usedBytes: 256 * 1024 * 1024,
+      quotaBytes: 1024 * 1024 * 1024,
+      lastSyncAt: 1700000000000,
+      pendingOutboxCount: 0,
+    })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="sync-state-panel"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="sync-state-unauth"]').exists()).toBe(false)
+
+    // 重新开启云同步，切换实时接力与原图预下载上限，触发立即同步
+    await wrapper.find('[data-testid="sync-toggle-enabled"]').setValue(true)
+    await flushPromises()
+    await wrapper.find('[data-testid="sync-toggle-relay"]').setValue(true)
+    await flushPromises()
+    expect(api.updateConfig).toHaveBeenLastCalledWith(
+      expect.objectContaining({ autoRelayClipboard: true }),
+    )
+    await wrapper.find('[data-testid="sync-select-prefetch"]').setValue('10')
+    await flushPromises()
+    expect(api.updateConfig).toHaveBeenLastCalledWith(
+      expect.objectContaining({ autoPrefetchMaxMB: 10 }),
+    )
+
+    await wrapper.find('[data-testid="sync-trigger-now"]').trigger('click')
+    await flushPromises()
+    expect(api.triggerSyncNow).toHaveBeenCalledTimes(1)
+
+    // 修改同步主密码
+    await wrapper.find('[data-testid="sync-change-pass-toggle"]').trigger('click')
+    await wrapper.find('[data-testid="sync-change-old-pass"]').setValue('unlock-pass-ok')
+    await wrapper.find('[data-testid="sync-change-new-pass"]').setValue('next-vault-pass')
+    await wrapper.find('[data-testid="sync-change-confirm-pass"]').setValue('next-vault-pass')
+    await wrapper.find('[data-testid="sync-change-pass-submit"]').trigger('click')
+    await flushPromises()
+    expect(api.syncChangePassphrase).toHaveBeenCalledWith('unlock-pass-ok', 'next-vault-pass')
+    expect(wrapper.find('[data-testid="sync-change-pass-form"]').exists()).toBe(false)
+
+    // 在线设备列表：改名本机 & 踢下线其他设备
+    const deviceRows = wrapper.findAll('[data-testid="sync-device-item"]')
+    expect(deviceRows).toHaveLength(2)
+    expect(deviceRows[0].text()).toContain('MacBook Pro')
+    expect(deviceRows[0].text()).toContain('本机')
+    expect(deviceRows[1].text()).toContain('Office Mac Studio')
+
+    await deviceRows[0].find('[data-testid="sync-device-rename-btn"]').trigger('click')
+    await wrapper.find('[data-testid="sync-device-rename-input"]').setValue('Home MacBook Pro')
+    await wrapper.find('[data-testid="sync-device-rename-save"]').trigger('click')
+    await flushPromises()
+    expect(api.renameSyncDevice).toHaveBeenCalledWith('dev-settings-test', 'Home MacBook Pro')
+    expect(wrapper.text()).toContain('Home MacBook Pro')
+
+    await wrapper.find('[data-testid="sync-device-revoke-btn"]').trigger('click')
+    await flushPromises()
+    expect(api.revokeSyncDevice).toHaveBeenCalledWith('dev-office-mac')
+    expect(wrapper.findAll('[data-testid="sync-device-item"]')).toHaveLength(1)
+
+    // 退出登录回到未登录表单
+    await wrapper.find('[data-testid="sync-logout-btn"]').trigger('click')
+    await flushPromises()
+    expect(api.syncLogout).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-testid="sync-state-unauth"]').exists()).toBe(true)
+
+    wrapper.unmount()
   })
 })
 
