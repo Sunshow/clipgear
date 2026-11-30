@@ -9,8 +9,10 @@ import (
 	"strings"
 	"time"
 
+	"clipgear/internal/blob"
 	"clipgear/internal/platform"
 	"clipgear/internal/store"
+	"clipgear/pkg/crypto"
 	"clipgear/pkg/model"
 	"clipgear/pkg/syncproto"
 )
@@ -922,6 +924,24 @@ func extractClipImageBlobHash(clip *syncproto.ClipItemPayload) string {
 	return ""
 }
 
+func isPermanentMissingFormatBlobError(err error) bool {
+	if errors.Is(err, os.ErrNotExist) ||
+		errors.Is(err, blob.ErrInvalidHash) ||
+		errors.Is(err, blob.ErrBlobHashMismatch) ||
+		errors.Is(err, crypto.ErrDecryptionFailed) ||
+		errors.Is(err, crypto.ErrBlobHashMismatch) ||
+		errors.Is(err, crypto.ErrCiphertextTooShort) ||
+		errors.Is(err, crypto.ErrUnsupportedVersion) {
+		return true
+	}
+	if apiErr, ok := asAPIError(err); ok {
+		if apiErr.StatusCode == 404 || apiErr.Code == syncproto.ErrCodeMissingBlob {
+			return true
+		}
+	}
+	return false
+}
+
 // runPush 读取本地 sync_outbox 候选，先去重上传关联加密 Blob，再批量推送实体（内联消解 conflicts 并对 ERR_MISSING_BLOB 单次自愈）。
 func (e *Engine) runPush(ctx context.Context, sess sessionSnapshot) (deferredThumb bool, err error) {
 	for {
@@ -940,6 +960,7 @@ func (e *Engine) runPush(ctx context.Context, sess sessionSnapshot) (deferredThu
 		}
 
 		pushItems := make([]syncproto.PushEntityItem, 0, len(candidates))
+		pushedCands := make([]store.OutboxCandidate, 0, len(candidates))
 		var uploadSpecs []blobUploadSpec
 		var allBatchBlobIDs []string
 
@@ -951,22 +972,24 @@ func (e *Engine) runPush(ctx context.Context, sess sessionSnapshot) (deferredThu
 					ClientUpdatedAt: cand.UpdatedAt,
 					DeletedAt:       cand.DeletedAt,
 				})
+				pushedCands = append(pushedCands, cand)
 				continue
 			}
 
 			var (
 				plainJSON []byte
 				blobIDs   []string
+				candSpecs []blobUploadSpec
 				mErr      error
 			)
 
 			switch cand.EntityType {
 			case syncproto.EntityTypeClipItem:
 				if cand.ClipPayload == nil {
+					_ = e.store.AckOutboxItem(ctx, cand.Seq, cand.EntityType, cand.EntityID)
 					continue
 				}
 				payload := *cand.ClipPayload
-				payload.Formats = append([]syncproto.FormatPayload(nil), cand.ClipPayload.Formats...)
 
 				if payload.ThumbPlainSHA != "" {
 					imgHash := extractClipImageBlobHash(&payload)
@@ -977,7 +1000,7 @@ func (e *Engine) runPush(ctx context.Context, sess sessionSnapshot) (deferredThu
 						payload.ThumbBlobID = thumbBlobID
 						blobIDs = append(blobIDs, thumbBlobID)
 						tPath := thumbPath
-						uploadSpecs = append(uploadSpecs, blobUploadSpec{
+						candSpecs = append(candSpecs, blobUploadSpec{
 							Kind:     syncproto.BlobKindThumb,
 							PlainSHA: payload.ThumbPlainSHA,
 							BlobID:   thumbBlobID,
@@ -991,16 +1014,34 @@ func (e *Engine) runPush(ctx context.Context, sess sessionSnapshot) (deferredThu
 					}
 				}
 
-				for i := range payload.Formats {
-					plainSHA := payload.Formats[i].PlainBlobSHA
+				validFormats := make([]syncproto.FormatPayload, 0, len(cand.ClipPayload.Formats))
+				for _, f := range cand.ClipPayload.Formats {
+					plainSHA := f.PlainBlobSHA
 					if plainSHA == "" {
+						validFormats = append(validFormats, f)
 						continue
 					}
 					remoteBlobID := sess.keyRing.DeriveBlobID(syncproto.BlobKindBlob, plainSHA)
-					payload.Formats[i].RemoteBlobID = remoteBlobID
+					unsyncedBlob, fErr := e.store.FilterUnsyncedBlobs(ctx, sess.vaultEpoch, []string{remoteBlobID})
+					if fErr != nil {
+						return false, fErr
+					}
+					if len(unsyncedBlob) > 0 && !fileExistsNonEmpty(e.blobs.BlobPath(plainSHA)) {
+						// 本地未缓存该外部大对象（如 AutoPrefetchMaxMB=0 懒加载记录遭遇 ResetVault 清空云端旧对象），尝试按需拉取确认；
+						// 若远端亦永久不存在（404 / ERR_MISSING_BLOB），剥离该格式避免阻塞整批出箱与死循环重试。
+						if ensErr := e.blobs.EnsureBlob(ctx, plainSHA); ensErr != nil {
+							if isPermanentMissingFormatBlobError(ensErr) {
+								continue
+							}
+							return false, ensErr
+						}
+					}
+
+					f.RemoteBlobID = remoteBlobID
+					validFormats = append(validFormats, f)
 					blobIDs = append(blobIDs, remoteBlobID)
 					shaCopy := plainSHA
-					uploadSpecs = append(uploadSpecs, blobUploadSpec{
+					candSpecs = append(candSpecs, blobUploadSpec{
 						Kind:     syncproto.BlobKindBlob,
 						PlainSHA: shaCopy,
 						BlobID:   remoteBlobID,
@@ -1013,21 +1054,39 @@ func (e *Engine) runPush(ctx context.Context, sess sessionSnapshot) (deferredThu
 					})
 				}
 
+				hasImagePayload := false
+				for _, vf := range validFormats {
+					if vf.PlainBlobSHA != "" || len(vf.InlineData) > 0 {
+						hasImagePayload = true
+						break
+					}
+				}
+				if (payload.PrimaryType == model.TypeImage && !hasImagePayload) || (len(validFormats) == 0 && payload.PlainText == "") {
+					// 原图或全部格式已在本地与云端双端永久缺失，直接确认移除该陈旧出箱项（且不上传其孤儿缩略图），绝不毒化整批推送或空转刷接口。
+					if err := e.store.AckOutboxItem(ctx, cand.Seq, cand.EntityType, cand.EntityID); err != nil {
+						return false, err
+					}
+					continue
+				}
+				payload.Formats = validFormats
 				plainJSON, mErr = json.Marshal(payload)
 
 			case syncproto.EntityTypeCollection:
 				if cand.ColPayload == nil {
+					_ = e.store.AckOutboxItem(ctx, cand.Seq, cand.EntityType, cand.EntityID)
 					continue
 				}
 				plainJSON, mErr = json.Marshal(cand.ColPayload)
 
 			case syncproto.EntityTypeCollectionItem:
 				if cand.LinkPayload == nil {
+					_ = e.store.AckOutboxItem(ctx, cand.Seq, cand.EntityType, cand.EntityID)
 					continue
 				}
 				plainJSON, mErr = json.Marshal(cand.LinkPayload)
 
 			default:
+				_ = e.store.AckOutboxItem(ctx, cand.Seq, cand.EntityType, cand.EntityID)
 				continue
 			}
 
@@ -1040,6 +1099,7 @@ func (e *Engine) runPush(ctx context.Context, sess sessionSnapshot) (deferredThu
 				return false, sealErr
 			}
 
+			uploadSpecs = append(uploadSpecs, candSpecs...)
 			allBatchBlobIDs = append(allBatchBlobIDs, blobIDs...)
 			pushItems = append(pushItems, syncproto.PushEntityItem{
 				EntityType:      cand.EntityType,
@@ -1048,9 +1108,13 @@ func (e *Engine) runPush(ctx context.Context, sess sessionSnapshot) (deferredThu
 				BlobIDs:         blobIDs,
 				ClientUpdatedAt: cand.UpdatedAt,
 			})
+			pushedCands = append(pushedCands, cand)
 		}
 
 		if len(pushItems) == 0 {
+			if len(candidates) >= syncproto.MaxPushBatchSize {
+				continue
+			}
 			break
 		}
 
@@ -1072,8 +1136,12 @@ func (e *Engine) runPush(ctx context.Context, sess sessionSnapshot) (deferredThu
 				if err := e.store.UnmarkBlobsSynced(ctx, toUnmark); err != nil {
 					return false, err
 				}
-				if err := e.blobTransfer.EnsureBlobsUploaded(ctx, sess, uploadSpecs); err != nil {
-					return false, err
+				if reupErr := e.blobTransfer.EnsureBlobsUploaded(ctx, sess, uploadSpecs); reupErr != nil {
+					// 若重传阶段发现某懒加载对象在本地与远端均已永久不存在，进入下一轮循环自动剥离/确认该项，不阻断其余健康候选。
+					if isPermanentMissingFormatBlobError(reupErr) {
+						continue
+					}
+					return false, reupErr
 				}
 				pushResp, pushErr = e.client.PushEntities(ctx, sess.gen, syncproto.PushRequest{
 					VaultEpoch: sess.vaultEpoch,
@@ -1121,7 +1189,7 @@ func (e *Engine) runPush(ctx context.Context, sess sessionSnapshot) (deferredThu
 			}
 		}
 
-		for _, cand := range candidates {
+		for _, cand := range pushedCands {
 			if _, hasConflict := conflictSet[cand.EntityType+"|"+cand.EntityID]; hasConflict {
 				continue
 			}

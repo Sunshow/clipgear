@@ -157,6 +157,7 @@ type apiTrafficStats struct {
 	missingBlobErrors      int
 	quotaExceededErrors    int
 	refreshReqs            int
+	presignDownloadReqs    int
 }
 
 func newAPITrafficStats() *apiTrafficStats {
@@ -208,6 +209,12 @@ func (s *apiTrafficStats) RefreshRequests() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.refreshReqs
+}
+
+func (s *apiTrafficStats) PresignDownloadRequests() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.presignDownloadReqs
 }
 
 type syncTestServer struct {
@@ -285,6 +292,9 @@ func newSyncTestServer(t *testing.T) *syncTestServer {
 		}
 		if r.Method == http.MethodPost && r.URL.Path == "/api/v1/auth/refresh" && rec.status == http.StatusOK {
 			stats.refreshReqs++
+		}
+		if r.Method == http.MethodPost && r.URL.Path == "/api/v1/blobs/presign-download" {
+			stats.presignDownloadReqs++
 		}
 		if isPush {
 			if deviceID != "" {
@@ -1862,5 +1872,200 @@ func TestSyncE2E_SpecReviewRegressions(t *testing.T) {
 		if dv.DeviceID == "dev-d" {
 			t.Fatalf("expected dev-d session to be revoked on server after cold-start Logout, still present in %+v", devsAfter)
 		}
+	}
+}
+
+func TestSyncE2E_LazyBlobResetVault_And_ConcurrentShutdownWaitRace(t *testing.T) {
+	srv := newSyncTestServer(t)
+	clientA := newDesktopTestClient(t, "A", "dev-a")
+	clientB := newDesktopTestClient(t, "B", "dev-b")
+	ctx := context.Background()
+	sourceApp := platform.AppInfo{BundleID: "com.apple.Pages", Name: "Pages"}
+
+	if _, err := clientA.engine.Register(ctx, model.SyncAuthInput{
+		ServerURL:  srv.httpSrv.URL,
+		Username:   "frank",
+		Password:   "frank-pass-123",
+		DeviceName: "Frank MacBook",
+	}); err != nil {
+		t.Fatalf("Register frank: %v", err)
+	}
+	if _, err := clientA.engine.InitVault(ctx, "frank-vault-v1"); err != nil {
+		t.Fatalf("InitVault frank: %v", err)
+	}
+
+	// B 开启 AutoPrefetchMaxMB = 0（不自动预取原图与 >16KB 外部格式对象）
+	if _, err := clientB.cfgMgr.Update(func(c *config.AppConfig) error {
+		c.AutoPrefetchMaxMB = 0
+		return nil
+	}); err != nil {
+		t.Fatalf("set AutoPrefetchMaxMB=0 on B: %v", err)
+	}
+	if _, err := clientB.engine.Login(ctx, model.SyncAuthInput{
+		ServerURL:  srv.httpSrv.URL,
+		Username:   "frank",
+		Password:   "frank-pass-123",
+		DeviceName: "Frank Studio",
+	}); err != nil {
+		t.Fatalf("Login frank on B: %v", err)
+	}
+	if _, err := clientB.engine.UnlockVault(ctx, "frank-vault-v1"); err != nil {
+		t.Fatalf("UnlockVault frank on B: %v", err)
+	}
+
+	// A 复制一张图片 + 一条 >20KB 富文本同步至 B（B 本地仅有元数据与缩略图，磁盘无原图和外部 RTF 文件）
+	lazyPNG := makeDeterministicPNG(t, 240, 180, 33)
+	if err := clientA.hist.Ingest(ctx, capture.IngestPayload{
+		PrimaryType:   model.TypeImage,
+		RawImageBytes: lazyPNG,
+		SourceApp:     sourceApp,
+	}); err != nil {
+		t.Fatalf("ingest lazyPNG on A: %v", err)
+	}
+	lazyRTF := "{\\rtf1\\ansi " + strings.Repeat("LazyVaultResetRTF-", 1200) + "}"
+	if err := clientA.hist.Ingest(ctx, capture.IngestPayload{
+		PrimaryType: model.TypeRichText,
+		PlainText:   "lazy-richtext-plain-fallback",
+		ExtraFormats: []platform.FormatData{
+			{UTI: "public.rtf", Bytes: []byte(lazyRTF)},
+		},
+		SourceApp: sourceApp,
+	}); err != nil {
+		t.Fatalf("ingest lazyRTF on A: %v", err)
+	}
+
+	waitForCondition(t, 5*time.Second, "B receives lazy image and lazy richtext metadata", func() bool {
+		resB, err := clientB.hist.ListItems(ctx, model.ListQuery{Filter: model.FilterAll, Limit: 10})
+		return err == nil && len(resB.Items) == 2
+	})
+
+	// B 本地再复制一条自有纯文本记录
+	if err := clientB.hist.Ingest(ctx, capture.IngestPayload{
+		PrimaryType: model.TypeText,
+		PlainText:   "b-local-text-survives-reset",
+		SourceApp:   sourceApp,
+	}); err != nil {
+		t.Fatalf("ingest local text on B: %v", err)
+	}
+	if _, err := clientB.engine.TriggerSyncNow(ctx); err != nil {
+		t.Fatalf("TriggerSyncNow on B: %v", err)
+	}
+
+	// 确认 B 本地 blobs 目录确实为 0（原图与外部 RTF 均未落盘）
+	blobsOnB, _, _ := clientB.blobs.DirSizes()
+	if blobsOnB != 0 {
+		t.Fatalf("expected 0 raw blob bytes on B with AutoPrefetchMaxMB=0, got %d", blobsOnB)
+	}
+
+	// 1. 在 B 上直接执行 ResetVault：服务端清空全部旧 S3 对象，B 全量重入队 sync_outbox。
+	//    验证懒加载缺失对象不会阻塞整批推送、不会上传孤儿缩略图、不会误入 SyncStateOffline 死循环刷 PresignDownload！
+	s3PutsBeforeReset := srv.s3.PutRequests()
+	if _, err := clientB.engine.ResetVault(ctx, "frank-vault-v2"); err != nil {
+		t.Fatalf("ResetVault on B: %v", err)
+	}
+	stAfterReset, err := clientB.engine.TriggerSyncNow(ctx)
+	if err != nil {
+		t.Fatalf("TriggerSyncNow on B after ResetVault failed (head-of-line blocked): %v", err)
+	}
+	if stAfterReset.State != model.SyncStateIdle || stAfterReset.PendingOutboxCount != 0 {
+		t.Fatalf("expected SyncStateIdle & PendingOutboxCount=0 on B after ResetVault, got %+v", stAfterReset)
+	}
+	// 跳过的懒加载图片不应上传任何孤儿缩略图（仅推送了纯文本与剥离外部 RTF 后的内联文本，零 S3 PUT）
+	if putDelta := srv.s3.PutRequests() - s3PutsBeforeReset; putDelta != 0 {
+		t.Fatalf("expected 0 orphan S3 PUTs when pushing text-only surviving formats, got %d", putDelta)
+	}
+
+	presignDlAfterSettle := srv.stats.PresignDownloadRequests()
+	time.Sleep(350 * time.Millisecond)
+	if dlDelta := srv.stats.PresignDownloadRequests() - presignDlAfterSettle; dlDelta != 0 {
+		t.Fatalf("expected 0 repeated PresignDownload retry requests after settle, got %d", dlDelta)
+	}
+
+	// 新设备 C 解锁 v2 密码，验证 B 本地健康文本与富文本内联摘要均已在新 epoch 下正常上云！
+	clientC := newDesktopTestClient(t, "C", "dev-c")
+	if _, err := clientC.engine.Login(ctx, model.SyncAuthInput{
+		ServerURL:  srv.httpSrv.URL,
+		Username:   "frank",
+		Password:   "frank-pass-123",
+		DeviceName: "Frank Verifier",
+	}); err != nil {
+		t.Fatalf("clientC Login: %v", err)
+	}
+	if _, err := clientC.engine.UnlockVault(ctx, "frank-vault-v2"); err != nil {
+		t.Fatalf("clientC UnlockVault v2: %v", err)
+	}
+	waitForCondition(t, 5*time.Second, "clientC pulls healthy surviving items under epoch 2", func() bool {
+		resC, err := clientC.hist.ListItems(ctx, model.ListQuery{Filter: model.FilterAll, Limit: 10})
+		if err != nil || len(resC.Items) != 2 {
+			return false
+		}
+		got := map[string]bool{}
+		for _, it := range resC.Items {
+			got[it.Snippet] = true
+		}
+		return got["b-local-text-survives-reset"] && got["lazy-richtext-plain-fallback"]
+	})
+
+	// 2. 验证未调用 Start() 时直接调用 FetchBlob / TriggerSyncNow / Wait()，以及高频并发配置变更/手动触发与 Engine.Wait() 零 WaitGroup 竞态
+	unstartedRoot := filepath.Join(t.TempDir(), "unstarted")
+	uCfg, _ := config.NewFileManager(filepath.Join(unstartedRoot, "config.json"))
+	uBlobs, _ := blob.NewFSManager(filepath.Join(unstartedRoot, "blobs"), filepath.Join(unstartedRoot, "thumbs"), filepath.Join(unstartedRoot, "icons"))
+	uStore, err := store.OpenSQLiteStore(filepath.Join(unstartedRoot, "clipgear.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLiteStore unstarted: %v", err)
+	}
+	defer uStore.Close()
+	uPlat := platform.NewMockPlatform()
+	unstartedEng := gosync.NewEngine(uCfg, uStore, uBlobs, uPlat, uPlat, nil, gosync.WithKDFParams(crypto.FastTestKDFParams))
+	_, _ = unstartedEng.TriggerSyncNow(ctx)
+	_, _ = unstartedEng.FetchBlob(ctx, strings.Repeat("a", 64))
+	unstartedEng.Wait() // 未 Start 直接 Wait 绝不阻塞或泄露
+
+	for iter := 0; iter < 8; iter++ {
+		raceClient := newDesktopTestClient(t, fmt.Sprintf("Race-%d", iter), fmt.Sprintf("dev-race-%d", iter))
+		if _, err := raceClient.engine.Login(ctx, model.SyncAuthInput{
+			ServerURL:  srv.httpSrv.URL,
+			Username:   "frank",
+			Password:   "frank-pass-123",
+			DeviceName: "Race Node",
+		}); err != nil {
+			t.Fatalf("raceClient Login: %v", err)
+		}
+		if _, err := raceClient.engine.UnlockVault(ctx, "frank-vault-v2"); err != nil {
+			t.Fatalf("raceClient UnlockVault: %v", err)
+		}
+
+		var rwg stdsync.WaitGroup
+		rwg.Add(4)
+		go func() {
+			defer rwg.Done()
+			for j := 0; j < 10; j++ {
+				raceClient.engine.OnConfigChanged()
+				raceClient.engine.NotifyLocalChange()
+			}
+		}()
+		go func() {
+			defer rwg.Done()
+			tCtx, tCancel := context.WithTimeout(ctx, 80*time.Millisecond)
+			defer tCancel()
+			_, _ = raceClient.engine.TriggerSyncNow(tCtx)
+		}()
+		go func() {
+			defer rwg.Done()
+			_, _ = raceClient.cfgMgr.Update(func(c *config.AppConfig) error {
+				c.SyncEnabled = false
+				return nil
+			})
+			_, _ = raceClient.cfgMgr.Update(func(c *config.AppConfig) error {
+				c.SyncEnabled = true
+				return nil
+			})
+		}()
+		go func() {
+			defer rwg.Done()
+			time.Sleep(3 * time.Millisecond)
+			raceClient.engine.Wait()
+		}()
+		rwg.Wait()
 	}
 }

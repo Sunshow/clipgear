@@ -575,6 +575,13 @@ func (c *APIClient) GetPresigned(ctx context.Context, downloadURL string) ([]byt
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		if resp.StatusCode == http.StatusNotFound {
+			return nil, &APIError{
+				StatusCode: http.StatusNotFound,
+				Code:       syncproto.ErrCodeMissingBlob,
+				Message:    "s3 object not found",
+			}
+		}
 		return nil, fmt.Errorf("s3 presigned get failed with status %d", resp.StatusCode)
 	}
 

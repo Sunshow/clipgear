@@ -116,8 +116,11 @@ func newBlobTransferManager(
 
 func (m *BlobTransferManager) start(ctx context.Context) {
 	m.lifeMu.Lock()
+	if m.stopped || ctx.Err() != nil {
+		m.lifeMu.Unlock()
+		return
+	}
 	m.engineCtx = ctx
-	m.stopped = false
 	m.bgWG.Add(1)
 	m.lifeMu.Unlock()
 

@@ -158,6 +158,7 @@ type Engine struct {
 	credMu      stdsync.Mutex
 
 	mu            stdsync.RWMutex
+	stopping      bool
 	gen           uint64
 	state         model.SyncState
 	lastError     string
@@ -255,10 +256,16 @@ func (e *Engine) Start(ctx context.Context) {
 		e.startMu.Unlock()
 		return
 	}
+	e.mu.RLock()
+	alreadyStopping := e.stopping
+	e.mu.RUnlock()
+	if alreadyStopping {
+		e.startMu.Unlock()
+		return
+	}
 	e.started = true
 	e.rootCtx, e.rootCancel = context.WithCancel(ctx)
 	rootCtx := e.rootCtx
-	e.startMu.Unlock()
 
 	e.client.setBaseContext(rootCtx)
 	e.restorePersistedSession(rootCtx)
@@ -270,11 +277,17 @@ func (e *Engine) Start(ctx context.Context) {
 	e.blobTransfer.start(rootCtx)
 
 	e.bgWG.Add(2)
+	e.startMu.Unlock()
+
 	go func() {
 		defer e.bgWG.Done()
 		<-rootCtx.Done()
-		if e.unsubCfg != nil {
-			e.unsubCfg()
+		e.startMu.Lock()
+		unsub := e.unsubCfg
+		e.unsubCfg = nil
+		e.startMu.Unlock()
+		if unsub != nil {
+			unsub()
 		}
 		e.stopWS()
 		e.blobTransfer.markStopping()
@@ -291,14 +304,32 @@ func (e *Engine) Start(ctx context.Context) {
 
 // Wait 阻塞等待全部后台协程（协调主循环、WebSocket 监听、预取队列及单飞下载任务）安全退出。
 func (e *Engine) Wait() {
+	e.mu.Lock()
+	e.stopping = true
+	wsCancel := e.wsCancel
+	e.wsCancel = nil
+	e.wsGen = 0
+	e.mu.Unlock()
+
 	e.startMu.Lock()
 	cancel := e.rootCancel
+	unsub := e.unsubCfg
+	e.unsubCfg = nil
 	e.startMu.Unlock()
+
+	if unsub != nil {
+		unsub()
+	}
+	if wsCancel != nil {
+		wsCancel()
+	}
 	if cancel != nil {
 		cancel()
 	}
-	e.wsWG.Wait()
+	e.blobTransfer.markStopping()
+
 	e.bgWG.Wait()
+	e.wsWG.Wait()
 }
 
 // FetchBlob 实现 blob.RemoteBlobProvider，供快速预览与粘贴链路透明按需穿透拉取加密原图或大格式对象。
@@ -543,6 +574,16 @@ func (e *Engine) reconcileWS() {
 	userID := strings.TrimSpace(cfg.SyncUserID)
 
 	e.mu.Lock()
+	if e.stopping || rootCtx.Err() != nil {
+		cancel := e.wsCancel
+		e.wsCancel = nil
+		e.wsGen = 0
+		e.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		return
+	}
 	shouldRun := cfg.SyncEnabled &&
 		serverURL != "" &&
 		userID != "" &&
