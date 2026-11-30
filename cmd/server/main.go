@@ -86,21 +86,31 @@ func runServe(ctx context.Context, getenv func(string) string, logOut io.Writer)
 	}
 	defer func() { _ = pgRepo.Close() }()
 
-	s3, err := s3store.NewMinioStore(s3store.MinioConfig{
-		Endpoint:       cfg.S3Endpoint,
-		PublicEndpoint: cfg.S3PublicEndpoint,
-		Region:         cfg.S3Region,
-		Bucket:         cfg.S3Bucket,
-		AccessKey:      cfg.S3AccessKey,
-		SecretKey:      cfg.S3SecretKey,
-		UseSSL:         cfg.S3UseSSL,
-		PathStyle:      cfg.S3PathStyle,
-	})
+	var objStore s3store.ObjectStore
+	if cfg.StorageDriver == config.StorageDriverLocal {
+		objStore, err = s3store.NewLocalFSStore(s3store.LocalFSConfig{
+			RootDir:        cfg.LocalStorageDir,
+			SigningSecret:  cfg.JWTSecret,
+			PublicBaseURL:  cfg.PublicBaseURL,
+			MaxUploadBytes: cfg.MaxSingleBlobBytes + 4096,
+		})
+	} else {
+		objStore, err = s3store.NewMinioStore(s3store.MinioConfig{
+			Endpoint:       cfg.S3Endpoint,
+			PublicEndpoint: cfg.S3PublicEndpoint,
+			Region:         cfg.S3Region,
+			Bucket:         cfg.S3Bucket,
+			AccessKey:      cfg.S3AccessKey,
+			SecretKey:      cfg.S3SecretKey,
+			UseSSL:         cfg.S3UseSSL,
+			PathStyle:      cfg.S3PathStyle,
+		})
+	}
 	if err != nil {
 		startupCancel()
 		return err
 	}
-	if err := s3.EnsureBucket(startupCtx); err != nil {
+	if err := objStore.EnsureBucket(startupCtx); err != nil {
 		startupCancel()
 		return err
 	}
@@ -113,7 +123,7 @@ func runServe(ctx context.Context, getenv func(string) string, logOut io.Writer)
 	wsHub := hub.NewHub()
 	defer wsHub.Close()
 
-	apiSrv := api.NewServer(cfg, pgRepo, s3, authMgr, wsHub)
+	apiSrv := api.NewServer(cfg, pgRepo, objStore, authMgr, wsHub)
 	defer func() { _ = apiSrv.Close() }()
 	apiSrv.StartBackgroundWorkers(ctx)
 
@@ -128,8 +138,8 @@ func runServe(ctx context.Context, getenv func(string) string, logOut io.Writer)
 	go func() {
 		logger.Info("clipgear-server listening",
 			"addr", cfg.ListenAddr,
+			"storage_driver", string(cfg.StorageDriver),
 			"registration_mode", string(cfg.RegistrationMode),
-			"bucket", cfg.S3Bucket,
 		)
 		if serveErr := httpSrv.ListenAndServe(); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 			errCh <- serveErr

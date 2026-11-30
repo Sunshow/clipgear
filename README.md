@@ -85,23 +85,26 @@ ClipGear 默认作为纯本地离线工具运行，零云端依赖。若需要�
 - **双密码职责隔离**：
   - **账号登录密码（Login Password）**：仅用于向自托管服务端证明账号身份、换取设备级会话令牌（`AccessToken` + 轮换 `RefreshToken`）。
   - **端到端同步主密码（Sync Passphrase）**：**永远只在客户端本地内存中参与计算，绝不发送给服务端**。客户端通过 `Argon2id` 派生密钥包裹随机生成的 256-bit `VaultKey`，解锁后的 `VaultKey` 安全保存在系统钥匙串（macOS Keychain）中。
-- **全量密文与盲化存储**：文本、富文本、链接、颜色、收藏夹结构经 `XChaCha20-Poly1305`（长文本自动 Gzip 压缩）加密存入 PostgreSQL；缩略图与原图/大对象经独立 `HKDF-SHA256` 子密钥加密并以 `HMAC-SHA256` 盲化 `blob_id` 直传 S3 兼容对象存储（MinIO / RustFS / AWS S3 / Cloudflare R2），服务端与存储桶管理员均无法窥探任何明文内容。
+- **全量密文与盲化存储**：文本、富文本、链接、颜色、收藏夹结构经 `XChaCha20-Poly1305`（长文本自动 Gzip 压缩）加密存入 PostgreSQL；缩略图与原图/大对象经独立 `HKDF-SHA256` 子密钥加密并以 `HMAC-SHA256` 盲化 `blob_id` 存储（**默认直接存入服务端本地磁盘挂载目录，无需额外部署 S3**；也可通过环境变量一键切换至 RustFS / MinIO / AWS S3 / Cloudflare R2），服务端管理员无法窥探任何明文内容。
 - **免重传改密与保险库恢复**：修改同步主密码仅重新包裹 `VaultKey` 信封（毫秒级完成，无需重传历史对象）；若遗忘同步主密码，可在客户端执行二次确认的「重置云端保险库」，清空云端旧密文后将本机存活记录以新密钥重新加密上云。
 
-### 2. 使用 Docker Compose 一键部署
+### 2. 使用 Docker Compose 一键部署（仅需 PostgreSQL + Server，S3 可选）
 
-仓库在 [deploy/docker-compose.yml](deploy/docker-compose.yml) 与 [Dockerfile](Dockerfile) 中提供了包含 `PostgreSQL 17`、`MinIO`（可替换为 RustFS 或外部 S3/R2）与 `clipgear-server` 的完整编排清单：
+仓库在 [deploy/docker-compose.yml](deploy/docker-compose.yml) 与 [Dockerfile](Dockerfile) 中提供了极简编排清单（默认仅需 `PostgreSQL 17` + `clipgear-server` 两个容器，加密大对象持久化在本地卷 `/app/data/blobs`，反向代理只需暴露一个域名）：
 
 ```bash
 # 生产部署请务必覆盖默认敏感环境变量（JWT_SECRET 需不少于 32 字节）
 export POSTGRES_PASSWORD="replace_with_strong_db_password"
-export S3_ACCESS_KEY="clipgear_s3_admin"
-export S3_SECRET_KEY="replace_with_strong_s3_secret"
 export JWT_SECRET="$(openssl rand -hex 32)"
-# 客户端通过预签名 URL 直传/直下加密大对象时访问的对象存储公网地址
-export S3_PUBLIC_ENDPOINT="https://s3.your-domain.com"
 # 注册模式：invite_code（默认，需邀请码） | open（开放注册） | closed（仅管理员建号）
 export REGISTRATION_MODE="invite_code"
+
+# （可选）若希望将加密图片/大对象存入外部 S3 / RustFS / R2，额外设置 S3_* 变量即可自动切换：
+# export S3_ENDPOINT="https://rustfs.your-domain.com"
+# export S3_PUBLIC_ENDPOINT="https://rustfs.your-domain.com"
+# export S3_BUCKET="clipgear"
+# export S3_ACCESS_KEY="your_access_key"
+# export S3_SECRET_KEY="your_secret_key"
 
 docker compose -f deploy/docker-compose.yml up -d --build
 ```

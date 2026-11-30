@@ -2069,3 +2069,116 @@ func TestSyncE2E_LazyBlobResetVault_And_ConcurrentShutdownWaitRace(t *testing.T)
 		rwg.Wait()
 	}
 }
+
+
+func TestSyncE2E_LocalFSStorageDriver_ZeroS3Dependency(t *testing.T) {
+	ctx := context.Background()
+	memRepo := repo.NewMemoryRepo()
+	t.Cleanup(func() { _ = memRepo.Close() })
+
+	jwtSecret := []byte("0123456789abcdef0123456789abcdef-localfs-e2e-key")
+	localBlobsDir := filepath.Join(t.TempDir(), "server-blobs")
+	localStore, err := s3store.NewLocalFSStore(s3store.LocalFSConfig{
+		RootDir:        localBlobsDir,
+		SigningSecret:  jwtSecret,
+		PublicBaseURL:  "", // 验证根相对路径 /api/v1/storage/objects/... 自动拼接客户端 ServerURL
+		MaxUploadBytes: 16 * 1024 * 1024,
+	})
+	if err != nil {
+		t.Fatalf("NewLocalFSStore: %v", err)
+	}
+	if err := localStore.EnsureBucket(ctx); err != nil {
+		t.Fatalf("EnsureBucket: %v", err)
+	}
+
+	hasher := auth.NewPasswordHasher(auth.WithArgon2Params(auth.Argon2Params{
+		Time: 1, MemoryKB: 8 * 1024, Threads: 1, KeyLen: 32, SaltLen: 16,
+	}))
+	authMgr, err := auth.NewManager(jwtSecret, auth.WithPasswordHasher(hasher))
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	wsHub := hub.NewHub()
+	t.Cleanup(wsHub.Close)
+
+	srvCfg := &srvconfig.ServeConfig{
+		RegistrationMode:       srvconfig.RegistrationModeOpen,
+		StorageDriver:          srvconfig.StorageDriverLocal,
+		DefaultUserQuotaMB:     64,
+		DefaultUserQuotaBytes:  64 * 1024 * 1024,
+		MaxSingleBlobMB:        16,
+		MaxSingleBlobBytes:     16 * 1024 * 1024,
+		TombstoneRetentionDays: 60,
+	}
+	apiSrv := api.NewServer(srvCfg, memRepo, localStore, authMgr, wsHub)
+	t.Cleanup(func() { _ = apiSrv.Close() })
+	httpSrv := httptest.NewServer(apiSrv.Handler())
+	t.Cleanup(httpSrv.Close)
+
+	clientA := newDesktopTestClient(t, "Mac-LocalFS-A", "dev-lfs-a")
+	clientB := newDesktopTestClient(t, "Mac-LocalFS-B", "dev-lfs-b")
+	_, _ = clientB.cfgMgr.Update(func(c *config.AppConfig) error {
+		c.AutoPrefetchMaxMB = 0 // 强制大原图走按需拉取
+		return nil
+	})
+
+	if _, err := clientA.engine.Register(ctx, model.SyncAuthInput{
+		ServerURL:  httpSrv.URL,
+		Username:   "local_user",
+		Password:   "login-pass-123",
+		DeviceName: "Mac A",
+	}); err != nil {
+		t.Fatalf("Register A: %v", err)
+	}
+	if _, err := clientA.engine.InitVault(ctx, "vault-pass-local"); err != nil {
+		t.Fatalf("InitVault A: %v", err)
+	}
+
+	if _, err := clientB.engine.Login(ctx, model.SyncAuthInput{
+		ServerURL:  httpSrv.URL,
+		Username:   "local_user",
+		Password:   "login-pass-123",
+		DeviceName: "Mac B",
+	}); err != nil {
+		t.Fatalf("Login B: %v", err)
+	}
+	if _, err := clientB.engine.UnlockVault(ctx, "vault-pass-local"); err != nil {
+		t.Fatalf("UnlockVault B: %v", err)
+	}
+
+	// A 采集一张图片（缩略图 + 原图均走服务端本地磁盘 LocalFSStore 预签名路由）
+	rawPNG := makeDeterministicPNG(t, 320, 240, 42)
+	if err := clientA.hist.Ingest(ctx, capture.IngestPayload{
+		PrimaryType:   model.TypeImage,
+		RawImageBytes: rawPNG,
+		SourceApp:     platform.AppInfo{BundleID: "com.apple.Preview", Name: "Preview"},
+	}); err != nil {
+		t.Fatalf("Ingest image on A: %v", err)
+	}
+
+	var syncedImgHash string
+	waitForCondition(t, 6*time.Second, "Client B receives image & thumb via LocalFSStore", func() bool {
+		res, err := clientB.hist.ListItems(ctx, model.ListQuery{Filter: model.FilterImage, Limit: 10})
+		if err != nil || len(res.Items) != 1 {
+			return false
+		}
+		var meta map[string]any
+		_ = json.Unmarshal([]byte(res.Items[0].PreviewMeta), &meta)
+		bh, _ := meta["blobHash"].(string)
+		tr, _ := meta["thumbReady"].(bool)
+		if bh == "" || !tr {
+			return false
+		}
+		if _, statErr := os.Stat(clientB.blobs.ThumbPath(bh)); statErr != nil {
+			return false
+		}
+		syncedImgHash = bh
+		return true
+	})
+
+	// B 按需拉取原图，验证通过根相对预签名 URL 从 LocalFSStore 下载并解密成功
+	fetchedBytes, err := clientB.blobs.GetBytesContext(ctx, syncedImgHash)
+	if err != nil || len(fetchedBytes) == 0 {
+		t.Fatalf("GetBytesContext on B via LocalFSStore failed: len=%d err=%v", len(fetchedBytes), err)
+	}
+}

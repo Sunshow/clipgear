@@ -26,9 +26,9 @@ WORKDIR /app
 # Install ca-certificates, tzdata and healthcheck utilities
 RUN apk add --no-cache ca-certificates tzdata wget curl
 
-# Create non-root user
+# Create non-root user and local blob storage directory
 RUN adduser -D -u 1000 clipgear \
-    && mkdir -p /app/logs \
+    && mkdir -p /app/data/blobs /app/logs \
     && chown -R clipgear:clipgear /app
 
 # Copy binary from builder
@@ -38,17 +38,15 @@ RUN ln -s /usr/local/bin/clipgear-server /app/clipgear-server
 # Switch to non-root user
 USER clipgear
 
-# Default environment variables
+# Default environment variables (STORAGE_DRIVER=auto: uses /app/data/blobs unless S3_ENDPOINT is set)
 ENV TZ=Asia/Shanghai \
     LISTEN_ADDR=":8090" \
     REGISTRATION_MODE="invite_code" \
     DEFAULT_USER_QUOTA_MB="1024" \
     MAX_SINGLE_BLOB_MB="64" \
     TOMBSTONE_RETENTION_DAYS="60" \
-    S3_REGION="us-east-1" \
-    S3_BUCKET="clipgear" \
-    S3_USE_SSL="true" \
-    S3_PATH_STYLE="true"
+    STORAGE_DRIVER="auto" \
+    LOCAL_STORAGE_DIR="/app/data/blobs"
 
 EXPOSE 8090
 

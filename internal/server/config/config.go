@@ -27,11 +27,25 @@ func (m RegistrationMode) IsValid() bool {
 	}
 }
 
+// StorageDriver 定义服务端大对象二进制存储后端类型。
+type StorageDriver string
+
+const (
+	StorageDriverLocal StorageDriver = "local"
+	StorageDriverS3    StorageDriver = "s3"
+)
+
+// IsValid 校验存储驱动枚举是否合法。
+func (d StorageDriver) IsValid() bool {
+	return d == StorageDriverLocal || d == StorageDriverS3
+}
+
 const (
 	DefaultListenAddr             = ":8090"
 	DefaultUserQuotaMB      int64 = 1024
 	DefaultMaxSingleBlobMB  int64 = 64
 	DefaultTombstoneDays          = 60
+	DefaultLocalStorageDir        = "./data/blobs"
 	DefaultS3Region               = "us-east-1"
 	DefaultS3Bucket               = "clipgear"
 	MinJWTSecretBytes             = 32
@@ -49,6 +63,10 @@ type ServeConfig struct {
 	MaxSingleBlobMB        int64
 	MaxSingleBlobBytes     int64
 	TombstoneRetentionDays int
+
+	StorageDriver   StorageDriver
+	LocalStorageDir string
+	PublicBaseURL   string
 
 	S3Endpoint       string
 	S3PublicEndpoint string
@@ -86,8 +104,29 @@ func (c *ServeConfig) Validate() error {
 	if c.TombstoneRetentionDays <= 0 {
 		return fmt.Errorf("TOMBSTONE_RETENTION_DAYS must be positive (got %d)", c.TombstoneRetentionDays)
 	}
+
+	driver := c.StorageDriver
+	if driver == "" {
+		if strings.TrimSpace(c.S3Endpoint) != "" {
+			driver = StorageDriverS3
+		} else {
+			driver = StorageDriverLocal
+		}
+		c.StorageDriver = driver
+	}
+	if !driver.IsValid() {
+		return fmt.Errorf("invalid STORAGE_DRIVER %q (expected local or s3)", driver)
+	}
+
+	if driver == StorageDriverLocal {
+		if strings.TrimSpace(c.LocalStorageDir) == "" {
+			return errors.New("LOCAL_STORAGE_DIR must not be empty when STORAGE_DRIVER=local")
+		}
+		return nil
+	}
+
 	if strings.TrimSpace(c.S3Endpoint) == "" {
-		return errors.New("S3_ENDPOINT is required")
+		return errors.New("S3_ENDPOINT is required when STORAGE_DRIVER=s3")
 	}
 	if strings.TrimSpace(c.S3PublicEndpoint) == "" {
 		return errors.New("S3_PUBLIC_ENDPOINT must not be empty")
@@ -148,6 +187,21 @@ func ParseServeConfig(getenv func(string) string) (*ServeConfig, error) {
 		s3PublicEndpoint = s3Endpoint
 	}
 
+	rawDriver := strings.ToLower(strings.TrimSpace(getenv("STORAGE_DRIVER")))
+	var driver StorageDriver
+	switch rawDriver {
+	case "", "auto":
+		if s3Endpoint != "" {
+			driver = StorageDriverS3
+		} else {
+			driver = StorageDriverLocal
+		}
+	default:
+		driver = StorageDriver(rawDriver)
+	}
+
+	publicBaseURL := strings.TrimRight(strings.TrimSpace(getenv("PUBLIC_BASE_URL")), "/")
+
 	cfg := &ServeConfig{
 		ListenAddr:             envOrDefault(getenv, "LISTEN_ADDR", DefaultListenAddr),
 		DatabaseURL:            strings.TrimSpace(getenv("DATABASE_URL")),
@@ -158,6 +212,9 @@ func ParseServeConfig(getenv func(string) string) (*ServeConfig, error) {
 		MaxSingleBlobMB:        maxBlobMB,
 		MaxSingleBlobBytes:     maxBlobMB * bytesPerMB,
 		TombstoneRetentionDays: int(tombstoneDays),
+		StorageDriver:          driver,
+		LocalStorageDir:        envOrDefault(getenv, "LOCAL_STORAGE_DIR", DefaultLocalStorageDir),
+		PublicBaseURL:          publicBaseURL,
 		S3Endpoint:             s3Endpoint,
 		S3PublicEndpoint:       s3PublicEndpoint,
 		S3Region:               envOrDefault(getenv, "S3_REGION", DefaultS3Region),

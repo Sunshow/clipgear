@@ -147,6 +147,13 @@ func NewServer(
 func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 
+	// 本地磁盘存储模式（STORAGE_DRIVER=local）下直接挂载带 HMAC 签名的对象直传/直下路由
+	if localHandler, ok := s.s3.(interface{ ObjectHTTPHandler() http.Handler }); ok && localHandler.ObjectHTTPHandler() != nil {
+		h := localHandler.ObjectHTTPHandler()
+		s.mux.Handle("PUT "+s3store.LocalObjectRoutePrefix, h)
+		s.mux.Handle("GET "+s3store.LocalObjectRoutePrefix, h)
+	}
+
 	// 公开认证接口
 	s.mux.HandleFunc("POST /api/v1/auth/register", s.handleRegister)
 	s.mux.HandleFunc("POST /api/v1/auth/login", s.handleLogin)

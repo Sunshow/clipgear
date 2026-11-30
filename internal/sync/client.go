@@ -538,9 +538,21 @@ func (c *APIClient) PullChanges(ctx context.Context, gen uint64, vaultEpoch int,
 	return &resp, nil
 }
 
-// PutPresigned 通过预签名 URL 直传加密二进制到 S3 兼容存储（不携带服务端 JWT 头）。
+func (c *APIClient) resolveStorageURL(targetURL string) string {
+	trimmed := strings.TrimSpace(targetURL)
+	if strings.HasPrefix(trimmed, "/") {
+		st := c.snapshotAuth()
+		if st.serverURL != "" {
+			return st.serverURL + trimmed
+		}
+	}
+	return trimmed
+}
+
+// PutPresigned 通过预签名 URL 直传加密二进制到 S3 兼容存储或服务端本地存储路由（不携带服务端 JWT 头）。
 func (c *APIClient) PutPresigned(ctx context.Context, uploadURL string, cipherBytes []byte) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, uploadURL, bytes.NewReader(cipherBytes))
+	resolvedURL := c.resolveStorageURL(uploadURL)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, resolvedURL, bytes.NewReader(cipherBytes))
 	if err != nil {
 		return fmt.Errorf("build presigned put request: %w", err)
 	}
@@ -560,9 +572,10 @@ func (c *APIClient) PutPresigned(ctx context.Context, uploadURL string, cipherBy
 	return nil
 }
 
-// GetPresigned 通过预签名 URL 从 S3 兼容存储直下加密二进制。
+// GetPresigned 通过预签名 URL 从 S3 兼容存储或服务端本地存储路由直下加密二进制。
 func (c *APIClient) GetPresigned(ctx context.Context, downloadURL string) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL, nil)
+	resolvedURL := c.resolveStorageURL(downloadURL)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, resolvedURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("build presigned get request: %w", err)
 	}

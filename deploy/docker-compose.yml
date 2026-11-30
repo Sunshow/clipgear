@@ -14,20 +14,6 @@ services:
       timeout: 5s
       retries: 10
 
-  # S3-compatible object storage (MinIO / RustFS / external AWS S3 / Cloudflare R2)
-  minio:
-    image: minio/minio:latest
-    restart: unless-stopped
-    command: server /data --console-address ":9001"
-    environment:
-      MINIO_ROOT_USER: ${S3_ACCESS_KEY:-clipgear_s3}
-      MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY:-clipgear_s3_secret_change_me}
-    ports:
-      - "${S3_PUBLIC_PORT:-9000}:9000"
-      - "${MINIO_CONSOLE_PORT:-9001}:9001"
-    volumes:
-      - s3_data:/data
-
   clipgear-server:
     image: sunshow/clipgear:latest
     build:
@@ -38,10 +24,11 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      minio:
-        condition: service_started
     ports:
       - "${CLIPGEAR_PORT:-8090}:8090"
+    volumes:
+      # 默认本地文件存储目录（宿主机若自定义绑定目录请确保 uid 1000 可写: chown -R 1000:1000 ./data）
+      - clipgear_blobs:/app/data/blobs
     environment:
       LISTEN_ADDR: ":8090"
       DATABASE_URL: "postgres://${POSTGRES_USER:-clipgear}:${POSTGRES_PASSWORD:-clipgear_change_me}@postgres:5432/${POSTGRES_DB:-clipgear}?sslmode=disable"
@@ -50,14 +37,18 @@ services:
       DEFAULT_USER_QUOTA_MB: "${DEFAULT_USER_QUOTA_MB:-1024}"
       MAX_SINGLE_BLOB_MB: "${MAX_SINGLE_BLOB_MB:-64}"
       TOMBSTONE_RETENTION_DAYS: "${TOMBSTONE_RETENTION_DAYS:-60}"
-      S3_ENDPOINT: "${S3_ENDPOINT:-minio:9000}"
-      S3_PUBLIC_ENDPOINT: "${S3_PUBLIC_ENDPOINT:-localhost:9000}"
-      S3_REGION: "${S3_REGION:-us-east-1}"
-      S3_BUCKET: "${S3_BUCKET:-clipgear}"
-      S3_ACCESS_KEY: "${S3_ACCESS_KEY:-clipgear_s3}"
-      S3_SECRET_KEY: "${S3_SECRET_KEY:-clipgear_s3_secret_change_me}"
-      S3_USE_SSL: "${S3_USE_SSL:-false}"
-      S3_PATH_STYLE: "${S3_PATH_STYLE:-true}"
+      # 存储后端：auto（默认：未配 S3_ENDPOINT 时走本地 /app/data/blobs；配了则走 S3）| local | s3
+      STORAGE_DRIVER: "${STORAGE_DRIVER:-auto}"
+      LOCAL_STORAGE_DIR: "${LOCAL_STORAGE_DIR:-/app/data/blobs}"
+      # --- 可选：若需改用外部 S3 / RustFS / MinIO / R2，取消下方注释或传入环境变量即可 ---
+      # S3_ENDPOINT: "s3.example.com:9000"
+      # S3_PUBLIC_ENDPOINT: "https://s3.example.com"
+      # S3_REGION: "us-east-1"
+      # S3_BUCKET: "clipgear"
+      # S3_ACCESS_KEY: "your_access_key"
+      # S3_SECRET_KEY: "your_secret_key"
+      # S3_USE_SSL: "true"
+      # S3_PATH_STYLE: "true"
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8090/healthz >/dev/null || exit 1"]
       interval: 10s
@@ -66,4 +57,4 @@ services:
 
 volumes:
   postgres_data:
-  s3_data:
+  clipgear_blobs:
