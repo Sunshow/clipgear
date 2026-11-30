@@ -1,7 +1,7 @@
 # ClipGear 子项目 2 设计规范：多用户端到端加密同步服务与客户端引擎
 
 - **日期**：2026-11-30
-- **状态**：Reviewed（已通过规范审查，待用户确认）
+- **状态**：Approved（用户已确认）
 - **所属子项目**：子项目 2 / 共 3 个规划子项目（子项目 1 已完成 macOS 桌面核心；子项目 3 为 Windows / Linux 原生适配）
 - **关联前置规范**：`docs/superpowers/specs/2026-11-29-clipgear-desktop-macos-mvp-design.md`
 
