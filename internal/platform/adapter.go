@@ -50,6 +50,7 @@ type AppDetector interface {
 
 type WindowIntegration interface {
 	ConfigureFloatingPanel(nativeWindowPtr uintptr) error
+	SetSettingsWindowOpen(nativeWindowPtr uintptr, open bool) error
 	CapturePreviousApp(selfBundleID string) error
 	ComputePopupOrigin(pos PopupPosition, winWidth, winHeight int) (x int, y int, err error)
 	IsAccessibilityTrusted(promptUser bool) bool

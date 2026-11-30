@@ -10,6 +10,9 @@
 #include <unistd.h>
 
 static NSRunningApplication *gPreviousExternalApp = nil;
+static NSWindow *gSettingsWindow = nil;
+static int gSettingsWindowOpen = 0;
+static int gPasteTargetIsSettings = 0;
 
 static void run_on_main_sync(dispatch_block_t block) {
     if ([NSThread isMainThread] || NSApp == nil || ![NSApp isRunning]) {
@@ -293,6 +296,56 @@ void cg_configure_floating_panel(uintptr_t ns_window_ptr) {
     });
 }
 
+void cg_set_settings_window_open(uintptr_t ns_window_ptr, int is_open) {
+    run_on_main_sync(^{
+        @autoreleasepool {
+            if (ns_window_ptr != 0) {
+                gSettingsWindow = (NSWindow *)ns_window_ptr;
+            }
+            if (is_open) {
+                gSettingsWindowOpen = 1;
+                if (gSettingsWindow != nil) {
+                    [gSettingsWindow setHidesOnDeactivate:NO];
+                    [gSettingsWindow setCollectionBehavior:
+                        NSWindowCollectionBehaviorMoveToActiveSpace |
+                        NSWindowCollectionBehaviorFullScreenAuxiliary];
+                }
+                if (NSApp != nil) {
+                    [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+                    [NSApp activateIgnoringOtherApps:YES];
+                }
+                if (gSettingsWindow != nil) {
+                    if ([gSettingsWindow isMiniaturized]) {
+                        [gSettingsWindow deminiaturize:nil];
+                    }
+                    [gSettingsWindow makeKeyAndOrderFront:nil];
+                    [gSettingsWindow makeKeyWindow];
+                }
+                // ActivationPolicy 从 Accessory 切换至 Regular 后，下一主队列 tick 二次确保窗口置顶获得键盘焦点
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    @autoreleasepool {
+                        if (gSettingsWindowOpen && gSettingsWindow != nil && [gSettingsWindow isVisible]) {
+                            if (NSApp != nil) {
+                                [NSApp activateIgnoringOtherApps:YES];
+                            }
+                            [gSettingsWindow makeKeyAndOrderFront:nil];
+                            [gSettingsWindow makeKeyWindow];
+                        }
+                    }
+                });
+            } else {
+                gSettingsWindowOpen = 0;
+                @synchronized ([NSWorkspace sharedWorkspace]) {
+                    gPasteTargetIsSettings = 0;
+                }
+                if (NSApp != nil) {
+                    [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+                }
+            }
+        }
+    });
+}
+
 void cg_capture_previous_app(const char *self_bundle_id) {
     run_on_main_sync(^{
         @autoreleasepool {
@@ -301,15 +354,31 @@ void cg_capture_previous_app(const char *self_bundle_id) {
                 selfID = @"";
             }
             NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
+            BOOL isSelfFront = NO;
+            if (front != nil) {
+                // 优先按 PID 识别自身进程（兼容裸二进制开发/单测模式 bundleIdentifier 为 nil 的情况）
+                if (front.processIdentifier == getpid()) {
+                    isSelfFront = YES;
+                } else if ([selfID length] > 0 && front.bundleIdentifier && [front.bundleIdentifier isEqualToString:selfID]) {
+                    isSelfFront = YES;
+                }
+            } else if (NSApp != nil && [NSApp isActive]) {
+                isSelfFront = YES;
+            }
+
+            if (isSelfFront) {
+                BOOL settingsVisible = (gSettingsWindowOpen && gSettingsWindow != nil && [gSettingsWindow isVisible] && ![gSettingsWindow isMiniaturized]);
+                @synchronized ([NSWorkspace sharedWorkspace]) {
+                    if (settingsVisible) {
+                        gPasteTargetIsSettings = 1;
+                    }
+                }
+                return;
+            }
+
             if (!front) return;
-            // 优先按 PID 过滤自身进程（兼容裸二进制开发/单测模式 bundleIdentifier 为 nil 的情况）
-            if (front.processIdentifier == getpid()) {
-                return;
-            }
-            if (front.bundleIdentifier && [front.bundleIdentifier isEqualToString:selfID]) {
-                return;
-            }
             @synchronized ([NSWorkspace sharedWorkspace]) {
+                gPasteTargetIsSettings = 0;
                 if (gPreviousExternalApp != front) {
                     [gPreviousExternalApp release];
                     gPreviousExternalApp = [front retain];
@@ -421,9 +490,57 @@ static void post_cmd_v(void) {
 
 void cg_restore_focus_and_paste(int simulate_cmd_v) {
     NSRunningApplication *target = nil;
+    int pasteToSettings = 0;
     @synchronized ([NSWorkspace sharedWorkspace]) {
-        target = [gPreviousExternalApp retain];
+        pasteToSettings = gPasteTargetIsSettings;
+        if (!pasteToSettings) {
+            target = [gPreviousExternalApp retain];
+        }
     }
+
+    if (pasteToSettings) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+            @autoreleasepool {
+                __block BOOL settingsReady = NO;
+                run_on_main_sync(^{
+                    @autoreleasepool {
+                        if (gSettingsWindowOpen && gSettingsWindow != nil && [gSettingsWindow isVisible]) {
+                            if (NSApp != nil) {
+                                [NSApp activateIgnoringOtherApps:YES];
+                            }
+                            if ([gSettingsWindow isMiniaturized]) {
+                                [gSettingsWindow deminiaturize:nil];
+                            }
+                            [gSettingsWindow makeKeyAndOrderFront:nil];
+                            [gSettingsWindow makeKeyWindow];
+                            if ([gSettingsWindow respondsToSelector:@selector(webView)]) {
+                                id wv = [gSettingsWindow performSelector:@selector(webView)];
+                                if ([wv isKindOfClass:[NSView class]] &&
+                                    ([gSettingsWindow firstResponder] == nil || [gSettingsWindow firstResponder] == gSettingsWindow)) {
+                                    [gSettingsWindow makeFirstResponder:(NSView *)wv];
+                                }
+                            }
+                            settingsReady = YES;
+                        }
+                    }
+                });
+                if (settingsReady) {
+                    usleep(45 * 1000); // 等待设置窗口与 WKWebView 恢复第一响应者焦点
+                    run_on_main_sync(^{
+                        @autoreleasepool {
+                            if (NSApp != nil && gSettingsWindowOpen && gSettingsWindow != nil && [gSettingsWindow isKeyWindow]) {
+                                // 应用内自有设置窗口直接沿 Cocoa Responder Chain 发送 paste:，
+                                // 无需辅助功能权限且绝不会切走焦点到外部应用
+                                [NSApp sendAction:@selector(paste:) to:nil from:nil];
+                            }
+                        }
+                    });
+                }
+            }
+        });
+        return;
+    }
+
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
         @autoreleasepool {
             if (target && ![target isTerminated]) {

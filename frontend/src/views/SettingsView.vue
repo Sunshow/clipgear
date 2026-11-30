@@ -569,11 +569,13 @@ onUnmounted(() => {
       </section>
 
       <!-- 2. 云同步 -->
-      <SyncSettingsPanel
-        v-if="activeTab === 'sync'"
-        :api="props.api"
-        @config-updated="onChildConfigUpdated"
-      />
+      <KeepAlive>
+        <SyncSettingsPanel
+          v-if="activeTab === 'sync'"
+          :api="props.api"
+          @config-updated="onChildConfigUpdated"
+        />
+      </KeepAlive>
 
       <!-- 3. 存储与清理 -->
       <section v-if="activeTab === 'storage'" class="space-y-3.5">
@@ -688,6 +690,10 @@ onUnmounted(() => {
             <input
               v-model="customBundleInput"
               placeholder="手动输入 Bundle ID，如 com.apple.keychainaccess"
+              spellcheck="false"
+              autocorrect="off"
+              autocapitalize="off"
+              autocomplete="off"
               class="flex-1 px-2.5 py-1.5 rounded-lg border border-black/15 dark:border-white/15 bg-white dark:bg-neutral-800 font-mono select-text"
             />
             <button type="submit" class="px-3 py-1.5 rounded-lg bg-blue-600 text-white">添加</button>

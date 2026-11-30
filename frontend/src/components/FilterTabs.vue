@@ -108,6 +108,10 @@ onUnmounted(() => window.removeEventListener('click', closeColMenu))
           :ref="(el) => { renameInputEl = el as HTMLInputElement | null }"
           v-model="renameDraft"
           autofocus
+          spellcheck="false"
+          autocorrect="off"
+          autocapitalize="off"
+          autocomplete="off"
           class="w-20 px-1.5 py-0.5 text-xs rounded border border-blue-500 bg-white dark:bg-neutral-800 text-neutral-900 dark:text-neutral-100 focus:outline-none"
           @blur="submitRename(col.id)"
           @keydown.esc.stop.prevent="cancelRename"
@@ -157,6 +161,10 @@ onUnmounted(() => window.removeEventListener('click', closeColMenu))
         v-model="newName"
         autofocus
         placeholder="分组名"
+        spellcheck="false"
+        autocorrect="off"
+        autocapitalize="off"
+        autocomplete="off"
         class="w-20 px-1.5 py-0.5 text-xs rounded border border-blue-500 bg-white dark:bg-neutral-800 text-neutral-900 dark:text-neutral-100 focus:outline-none"
         @blur="submitCreate"
         @keydown.esc.stop.prevent="cancelCreate"

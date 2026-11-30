@@ -253,20 +253,36 @@ func TestDesktopApp_OpenSettingsTabAndConsumePendingSettingsTab(t *testing.T) {
 		t.Fatalf("expected second ConsumePendingSettingsTab() = %q, got %q", "", second)
 	}
 
-	// OpenSettings() 默认委托跳转 "general"
+	// OpenSettings() 重新聚焦时不强制覆盖已有 tab（避免切回窗口时冲掉正在填写的云同步表单）
 	d.OpenSettings()
+
+	if !mockPlat.SettingsWindowOpen {
+		t.Fatal("expected SettingsWindowOpen to be true while settings window is open")
+	}
 
 	mu.Lock()
 	last := got[len(got)-1]
 	mu.Unlock()
-	if last.name != "settings:shown" || last.payload["tab"] != "general" {
-		t.Fatalf("expected OpenSettings() to emit tab=general, got %+v", last)
+	if last.name != "settings:shown" {
+		t.Fatalf("expected OpenSettings() to emit settings:shown, got %+v", last)
 	}
-	if tab := d.ConsumePendingSettingsTab(); tab != "general" {
-		t.Fatalf("expected ConsumePendingSettingsTab() after OpenSettings() = %q, got %q", "general", tab)
+	if _, hasTab := last.payload["tab"]; hasTab {
+		t.Fatalf("expected OpenSettings() to omit tab override so current tab stays intact, got %+v", last.payload)
 	}
 	if tab := d.ConsumePendingSettingsTab(); tab != "" {
-		t.Fatalf("expected subsequent ConsumePendingSettingsTab() empty, got %q", tab)
+		t.Fatalf("expected ConsumePendingSettingsTab() after OpenSettings() to remain empty, got %q", tab)
+	}
+
+	// 关闭设置窗口时应恢复后台 Accessory 模式并广播 settings:hidden
+	d.closeSettingsWindow()
+	if mockPlat.SettingsWindowOpen {
+		t.Fatal("expected SettingsWindowOpen to be false after closing settings window")
+	}
+	mu.Lock()
+	closedEv := got[len(got)-1]
+	mu.Unlock()
+	if closedEv.name != "settings:hidden" {
+		t.Fatalf("expected settings:hidden on closeSettingsWindow, got %+v", closedEv)
 	}
 }
 

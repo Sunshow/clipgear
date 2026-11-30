@@ -1210,6 +1210,83 @@ describe('SettingsView four tabs & interactions', () => {
 
     wrapper.unmount()
   })
+
+  it('disables spellcheck/autocorrect on inputs, supports password show/hide toggle, and preserves half-typed registration across tab switches', async () => {
+    const { api, eventHandlers, setPendingTab } = createSettingsMockAPI()
+    setPendingTab('sync')
+
+    const wrapper = mount(SettingsView, { props: { api } })
+    await flushPromises()
+
+    await wrapper.find('[data-testid="sync-mode-register"]').trigger('click')
+    await flushPromises()
+
+    const regTestIds = [
+      'sync-input-server',
+      'sync-input-username',
+      'sync-input-password',
+      'sync-input-invite',
+      'sync-input-device-name',
+    ]
+    for (const tid of regTestIds) {
+      const el = wrapper.find(`[data-testid="${tid}"]`).element as HTMLInputElement
+      expect(el.getAttribute('spellcheck')).toBe('false')
+      expect(el.getAttribute('autocorrect')).toBe('off')
+      expect(el.getAttribute('autocapitalize')).toBe('off')
+      expect(el.getAttribute('autocomplete')).toBe('off')
+    }
+
+    await wrapper.find('[data-testid="sync-input-server"]').setValue('https://clip.example.com')
+    await wrapper.find('[data-testid="sync-input-username"]').setValue('sunshow')
+    await wrapper.find('[data-testid="sync-input-password"]').setValue('S3cret!Pass')
+    await wrapper.find('[data-testid="sync-input-invite"]').setValue('INV-9988')
+
+    // 密码显隐眼睛图标切换
+    const passInput = wrapper.find('[data-testid="sync-input-password"]')
+    const passToggle = wrapper.find('[data-testid="sync-input-password-toggle"]')
+    expect((passInput.element as HTMLInputElement).type).toBe('password')
+    await passToggle.trigger('click')
+    expect((passInput.element as HTMLInputElement).type).toBe('text')
+    await passToggle.trigger('click')
+    expect((passInput.element as HTMLInputElement).type).toBe('password')
+    await passToggle.trigger('click')
+    expect((passInput.element as HTMLInputElement).type).toBe('text')
+
+    // 中途切到其他标签页再切回「云同步」，或从外部重唤设置窗口（不含 tab 覆盖），已填表单内容均完整保留
+    await wrapper.findAll('aside nav button')[0].trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="sync-settings-panel"]').exists()).toBe(false)
+
+    await wrapper.findAll('aside nav button')[1].trigger('click')
+    await flushPromises()
+    eventHandlers.get('settings:shown')?.({ accessibilityTrusted: true })
+    await flushPromises()
+
+    expect(
+      (wrapper.find('[data-testid="sync-input-server"]').element as HTMLInputElement).value,
+    ).toBe('https://clip.example.com')
+    expect(
+      (wrapper.find('[data-testid="sync-input-username"]').element as HTMLInputElement).value,
+    ).toBe('sunshow')
+    expect(
+      (wrapper.find('[data-testid="sync-input-password"]').element as HTMLInputElement).value,
+    ).toBe('S3cret!Pass')
+    expect(
+      (wrapper.find('[data-testid="sync-input-invite"]').element as HTMLInputElement).value,
+    ).toBe('INV-9988')
+
+    // 关闭设置窗口收到 settings:hidden 时，密码值清空且显隐状态自动恢复掩码模式
+    eventHandlers.get('settings:hidden')?.(null)
+    await flushPromises()
+    expect(
+      (wrapper.find('[data-testid="sync-input-password"]').element as HTMLInputElement).value,
+    ).toBe('')
+    expect(
+      (wrapper.find('[data-testid="sync-input-password"]').element as HTMLInputElement).type,
+    ).toBe('password')
+
+    wrapper.unmount()
+  })
 })
 
 describe('App.vue query routing and main.ts entrypoint', () => {

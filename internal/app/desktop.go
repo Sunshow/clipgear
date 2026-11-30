@@ -54,6 +54,7 @@ type DesktopApp struct {
 	quitStarted        atomic.Bool
 	shortcutConflict   string
 	pendingSettingsTab string
+	settingsCentered   bool
 	contextMenuOpen    atomic.Bool
 	suppressBlurUntil  atomic.Int64
 }
@@ -250,10 +251,34 @@ func (d *DesktopApp) setupWindows() {
 		URL:    "/?view=settings",
 	})
 	d.settingsWin.RegisterHook(events.Common.WindowClosing, func(e *application.WindowEvent) {
-		d.settingsWin.Hide()
-		d.Emit("settings:hidden", nil)
+		d.closeSettingsWindow()
 		e.Cancel()
 	})
+
+	d.wailsApp.Event.OnApplicationEvent(events.Mac.ApplicationShouldHandleReopen, func(_ *application.ApplicationEvent) {
+		if d.shuttingDown.Load() {
+			return
+		}
+		if d.settingsWin != nil && (d.settingsWin.IsVisible() || d.settingsWin.IsMinimised()) {
+			d.OpenSettings()
+		}
+	})
+}
+
+func (d *DesktopApp) closeSettingsWindow() {
+	if d.settingsWin != nil {
+		d.settingsWin.Hide()
+	}
+	if d.winInt != nil {
+		var nwPtr uintptr
+		if d.settingsWin != nil {
+			if nw := d.settingsWin.NativeWindow(); nw != nil {
+				nwPtr = uintptr(nw)
+			}
+		}
+		_ = d.winInt.SetSettingsWindowOpen(nwPtr, false)
+	}
+	d.Emit("settings:hidden", nil)
 }
 
 func (d *DesktopApp) setupTray(iconBytes []byte) {
@@ -404,36 +429,53 @@ func (d *DesktopApp) HidePopup() {
 }
 
 func (d *DesktopApp) OpenSettings() {
-	d.OpenSettingsTab("general")
+	d.OpenSettingsTab("")
 }
 
 func (d *DesktopApp) OpenSettingsTab(tab string) {
 	targetTab := strings.TrimSpace(tab)
-	if targetTab == "" {
-		targetTab = "general"
-	}
 
 	d.mu.Lock()
-	d.pendingSettingsTab = targetTab
+	if targetTab != "" {
+		d.pendingSettingsTab = targetTab
+	}
 	conflictMsg := d.shortcutConflict
+	firstShow := !d.settingsCentered
+	if d.settingsWin != nil && firstShow {
+		d.settingsCentered = true
+	}
 	d.mu.Unlock()
 
 	d.suppressBlurUntil.Store(time.Now().Add(300 * time.Millisecond).UnixMilli())
 	d.HidePopup()
 	if d.settingsWin != nil {
-		d.settingsWin.Center()
+		if firstShow {
+			d.settingsWin.Center()
+		}
 		d.settingsWin.Show()
 		d.settingsWin.Focus()
+		if d.winInt != nil {
+			var nwPtr uintptr
+			if nw := d.settingsWin.NativeWindow(); nw != nil {
+				nwPtr = uintptr(nw)
+			}
+			_ = d.winInt.SetSettingsWindowOpen(nwPtr, true)
+		}
+	} else if d.winInt != nil {
+		_ = d.winInt.SetSettingsWindowOpen(0, true)
 	}
 
 	trusted := false
 	if d.winInt != nil {
 		trusted = d.winInt.IsAccessibilityTrusted(false)
 	}
-	d.Emit("settings:shown", map[string]any{
+	payload := map[string]any{
 		"accessibilityTrusted": trusted,
-		"tab":                  targetTab,
-	})
+	}
+	if targetTab != "" {
+		payload["tab"] = targetTab
+	}
+	d.Emit("settings:shown", payload)
 
 	if conflictMsg != "" {
 		go func() {

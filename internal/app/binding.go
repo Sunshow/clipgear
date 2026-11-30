@@ -199,7 +199,9 @@ func (b *ClipGearBinding) HidePopup() {
 }
 
 func (b *ClipGearBinding) OpenSettingsWindow() {
-	b.OpenSettingsTab("general")
+	if b.winCtrl != nil {
+		b.winCtrl.OpenSettings()
+	}
 }
 
 func (b *ClipGearBinding) OpenSettingsTab(tab string) {

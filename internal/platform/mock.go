@@ -21,9 +21,10 @@ type MockPlatform struct {
 	frontmost     AppInfo
 	accessibility bool
 	secrets       map[string][]byte
-	LastWrite     WrittenClipboard
-	PasteCalls    int
-	SimulatedCmdV bool
+	LastWrite          WrittenClipboard
+	PasteCalls         int
+	SimulatedCmdV      bool
+	SettingsWindowOpen bool
 }
 
 var (
@@ -133,7 +134,13 @@ func (m *MockPlatform) ExtractAppIconPNG(_ string) ([]byte, error) {
 }
 
 func (m *MockPlatform) ConfigureFloatingPanel(_ uintptr) error { return nil }
-func (m *MockPlatform) CapturePreviousApp(_ string) error      { return nil }
+func (m *MockPlatform) SetSettingsWindowOpen(_ uintptr, open bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.SettingsWindowOpen = open
+	return nil
+}
+func (m *MockPlatform) CapturePreviousApp(_ string) error { return nil }
 func (m *MockPlatform) ComputePopupOrigin(_ PopupPosition, _, _ int) (int, int, error) {
 	return 100, 100, nil
 }

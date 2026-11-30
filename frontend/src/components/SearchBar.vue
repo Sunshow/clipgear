@@ -28,6 +28,10 @@ defineExpose({
         type="text"
         :value="modelValue"
         placeholder="Type to Search..."
+        spellcheck="false"
+        autocorrect="off"
+        autocapitalize="off"
+        autocomplete="off"
         class="w-full pl-7 pr-6 py-1.5 text-xs rounded-lg bg-black/5 dark:bg-white/10 text-neutral-900 dark:text-neutral-100 placeholder:text-neutral-400 focus:outline-none focus:ring-1 focus:ring-blue-500"
         @input="emit('update:modelValue', ($event.target as HTMLInputElement).value)"
       />

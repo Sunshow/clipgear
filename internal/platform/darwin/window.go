@@ -24,6 +24,15 @@ func (a *Adapter) ConfigureFloatingPanel(nativeWindowPtr uintptr) error {
 	return nil
 }
 
+func (a *Adapter) SetSettingsWindowOpen(nativeWindowPtr uintptr, open bool) error {
+	flag := 0
+	if open {
+		flag = 1
+	}
+	C.cg_set_settings_window_open(C.uintptr_t(nativeWindowPtr), C.int(flag))
+	return nil
+}
+
 func (a *Adapter) CapturePreviousApp(selfBundleID string) error {
 	cSelf := C.CString(selfBundleID)
 	defer C.free(unsafe.Pointer(cSelf))

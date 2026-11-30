@@ -119,6 +119,10 @@ const canEdit = computed(() =>
         ref="textareaEl"
         v-model="draftText"
         autofocus
+        spellcheck="false"
+        autocorrect="off"
+        autocapitalize="off"
+        autocomplete="off"
         class="w-full h-full p-2.5 text-xs font-mono rounded-lg border border-blue-500 bg-neutral-50 dark:bg-neutral-800 text-neutral-900 dark:text-neutral-100 focus:outline-none resize-none"
       />
 

@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onActivated, onMounted, onUnmounted, ref } from 'vue'
 import { defaultBackendAPI, type BackendAPI } from '../api/bridge'
+import PasswordInput from './PasswordInput.vue'
 import type {
   AppConfig,
   DeviceInfo,
@@ -66,6 +67,7 @@ const newPass = ref('')
 const confirmNewPass = ref('')
 const editingDeviceId = ref('')
 const editingDeviceName = ref('')
+const passwordMaskResetKey = ref(0)
 
 type SyncViewMode = 'unauth' | 'expired' | 'vault' | 'panel'
 
@@ -193,6 +195,7 @@ function clearResetVaultInputs() {
   resetPass.value = ''
   resetConfirm.value = ''
   showResetBox.value = false
+  passwordMaskResetKey.value++
 }
 
 function toggleResetVaultBox() {
@@ -208,6 +211,7 @@ function clearChangePassInputs() {
   newPass.value = ''
   confirmNewPass.value = ''
   showChangePass.value = false
+  passwordMaskResetKey.value++
 }
 
 function clearSensitiveInputs() {
@@ -219,6 +223,7 @@ function clearSensitiveInputs() {
   clearResetVaultInputs()
   clearChangePassInputs()
   switchConfirmInfo.value = null
+  passwordMaskResetKey.value++
 }
 
 function resetDeviceFetchState(clearList: boolean) {
@@ -740,6 +745,11 @@ onMounted(() => {
   void loadInitial()
 })
 
+onActivated(() => {
+  if (unmounted) return
+  void refreshSyncStatus().catch(() => {})
+})
+
 onUnmounted(() => {
   unmounted = true
   clearSensitiveInputs()
@@ -812,6 +822,10 @@ onUnmounted(() => {
             data-testid="sync-input-server"
             type="text"
             placeholder="https://sync.example.com"
+            spellcheck="false"
+            autocorrect="off"
+            autocapitalize="off"
+            autocomplete="off"
             class="w-full px-2.5 py-1.5 rounded-lg border border-black/15 dark:border-white/15 bg-white dark:bg-neutral-800 select-text"
           />
         </div>
@@ -823,20 +837,21 @@ onUnmounted(() => {
               v-model="usernameInput"
               data-testid="sync-input-username"
               type="text"
-              autocomplete="username"
               placeholder="输入账号用户名"
+              spellcheck="false"
+              autocorrect="off"
+              autocapitalize="off"
+              autocomplete="off"
               class="w-full px-2.5 py-1.5 rounded-lg border border-black/15 dark:border-white/15 bg-white dark:bg-neutral-800 select-text"
             />
           </div>
           <div>
             <label class="block font-medium mb-1">账号登录密码</label>
-            <input
+            <PasswordInput
               v-model="passwordInput"
-              data-testid="sync-input-password"
-              type="password"
-              autocomplete="current-password"
+              input-test-id="sync-input-password"
               placeholder="仅用于服务端身份鉴权"
-              class="w-full px-2.5 py-1.5 rounded-lg border border-black/15 dark:border-white/15 bg-white dark:bg-neutral-800 select-text"
+              :reset-mask-key="passwordMaskResetKey"
             />
           </div>
         </div>
@@ -849,6 +864,10 @@ onUnmounted(() => {
               data-testid="sync-input-invite"
               type="text"
               placeholder="如启用邀请码注册请填写"
+              spellcheck="false"
+              autocorrect="off"
+              autocapitalize="off"
+              autocomplete="off"
               class="w-full px-2.5 py-1.5 rounded-lg border border-black/15 dark:border-white/15 bg-white dark:bg-neutral-800 font-mono select-text"
             />
           </div>
@@ -859,6 +878,10 @@ onUnmounted(() => {
               data-testid="sync-input-device-name"
               type="text"
               placeholder="MacBook Pro"
+              spellcheck="false"
+              autocorrect="off"
+              autocapitalize="off"
+              autocomplete="off"
               class="w-full px-2.5 py-1.5 rounded-lg border border-black/15 dark:border-white/15 bg-white dark:bg-neutral-800 select-text"
               @input="deviceNameTouched = true"
             />
@@ -936,12 +959,11 @@ onUnmounted(() => {
       <form class="space-y-2.5 p-3 rounded-xl border border-black/10 dark:border-white/10" @submit.prevent="onReauthenticate">
         <div>
           <label class="block font-medium mb-1">重新输入账号登录密码</label>
-          <input
+          <PasswordInput
             v-model="reauthPassword"
-            data-testid="sync-reauth-password"
-            type="password"
+            input-test-id="sync-reauth-password"
             placeholder="输入登录密码恢复本机设备会话"
-            class="w-full px-2.5 py-1.5 rounded-lg border border-black/15 dark:border-white/15 bg-white dark:bg-neutral-800 select-text"
+            :reset-mask-key="passwordMaskResetKey"
           />
         </div>
         <div class="flex gap-2">
@@ -998,22 +1020,20 @@ onUnmounted(() => {
         <div class="grid grid-cols-2 gap-2.5">
           <div>
             <label class="block font-medium mb-1">设置同步主密码</label>
-            <input
+            <PasswordInput
               v-model="initPass"
-              data-testid="sync-vault-init-pass"
-              type="password"
+              input-test-id="sync-vault-init-pass"
               placeholder="输入端到端同步主密码"
-              class="w-full px-2.5 py-1.5 rounded-lg border border-black/15 dark:border-white/15 bg-white dark:bg-neutral-800 select-text"
+              :reset-mask-key="passwordMaskResetKey"
             />
           </div>
           <div>
             <label class="block font-medium mb-1">确认同步主密码</label>
-            <input
+            <PasswordInput
               v-model="initConfirm"
-              data-testid="sync-vault-init-confirm"
-              type="password"
+              input-test-id="sync-vault-init-confirm"
               placeholder="再次输入同步主密码"
-              class="w-full px-2.5 py-1.5 rounded-lg border border-black/15 dark:border-white/15 bg-white dark:bg-neutral-800 select-text"
+              :reset-mask-key="passwordMaskResetKey"
             />
           </div>
         </div>
@@ -1042,12 +1062,12 @@ onUnmounted(() => {
             请输入该账号的端到端同步主密码以解封云端密钥环（Epoch #{{ syncStatus.vaultEpoch }}），解锁后将安全保存在系统钥匙串中。
           </div>
           <div class="flex gap-2">
-            <input
+            <PasswordInput
               v-model="unlockPass"
-              data-testid="sync-vault-unlock-pass"
-              type="password"
+              input-test-id="sync-vault-unlock-pass"
               placeholder="输入端到端同步主密码"
-              class="flex-1 px-2.5 py-1.5 rounded-lg border border-black/15 dark:border-white/15 bg-white dark:bg-neutral-800 select-text"
+              wrapper-class="flex-1"
+              :reset-mask-key="passwordMaskResetKey"
             />
             <button
               type="submit"
@@ -1084,19 +1104,17 @@ onUnmounted(() => {
               由于服务端零知识不保存主密码，重置将永久清空云端现有的全部旧加密数据，并使用新密码将本机当前存活的剪贴板记录重新加密上传（其他在线设备需输入新密码重新解锁）。
             </div>
             <div class="grid grid-cols-2 gap-2">
-              <input
+              <PasswordInput
                 v-model="resetPass"
-                data-testid="sync-vault-reset-pass"
-                type="password"
+                input-test-id="sync-vault-reset-pass"
                 placeholder="设置新同步主密码"
-                class="px-2.5 py-1.5 rounded-lg border border-black/15 dark:border-white/15 bg-white dark:bg-neutral-800 select-text"
+                :reset-mask-key="passwordMaskResetKey"
               />
-              <input
+              <PasswordInput
                 v-model="resetConfirm"
-                data-testid="sync-vault-reset-confirm"
-                type="password"
+                input-test-id="sync-vault-reset-confirm"
                 placeholder="确认新同步主密码"
-                class="px-2.5 py-1.5 rounded-lg border border-black/15 dark:border-white/15 bg-white dark:bg-neutral-800 select-text"
+                :reset-mask-key="passwordMaskResetKey"
               />
             </div>
             <div class="flex gap-2">
@@ -1278,27 +1296,24 @@ onUnmounted(() => {
           class="space-y-2 pt-2 border-t border-black/6 dark:border-white/8"
           @submit.prevent="onChangePassphrase"
         >
-          <input
+          <PasswordInput
             v-model="oldPass"
-            data-testid="sync-change-old-pass"
-            type="password"
+            input-test-id="sync-change-old-pass"
             placeholder="当前同步主密码"
-            class="w-full px-2.5 py-1.5 rounded-lg border border-black/15 dark:border-white/15 bg-white dark:bg-neutral-800 select-text"
+            :reset-mask-key="passwordMaskResetKey"
           />
           <div class="grid grid-cols-2 gap-2">
-            <input
+            <PasswordInput
               v-model="newPass"
-              data-testid="sync-change-new-pass"
-              type="password"
+              input-test-id="sync-change-new-pass"
               placeholder="新同步主密码"
-              class="px-2.5 py-1.5 rounded-lg border border-black/15 dark:border-white/15 bg-white dark:bg-neutral-800 select-text"
+              :reset-mask-key="passwordMaskResetKey"
             />
-            <input
+            <PasswordInput
               v-model="confirmNewPass"
-              data-testid="sync-change-confirm-pass"
-              type="password"
+              input-test-id="sync-change-confirm-pass"
               placeholder="确认新同步主密码"
-              class="px-2.5 py-1.5 rounded-lg border border-black/15 dark:border-white/15 bg-white dark:bg-neutral-800 select-text"
+              :reset-mask-key="passwordMaskResetKey"
             />
           </div>
           <div class="flex gap-2">
@@ -1358,6 +1373,10 @@ onUnmounted(() => {
                 v-model="editingDeviceName"
                 data-testid="sync-device-rename-input"
                 type="text"
+                spellcheck="false"
+                autocorrect="off"
+                autocapitalize="off"
+                autocomplete="off"
                 class="flex-1 px-2 py-1 rounded border border-black/15 dark:border-white/15 bg-white dark:bg-neutral-800 select-text"
               />
               <button
