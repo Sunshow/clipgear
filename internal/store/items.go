@@ -40,7 +40,10 @@ func (s *SQLiteStore) UpsertClipItem(ctx context.Context, rec UpsertRecord) (str
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	bound, boundDeviceID := getSyncBoundDeviceTx(ctx, tx)
+	bound, boundDeviceID, err := getSyncBoundDeviceTx(ctx, tx)
+	if err != nil {
+		return "", false, err
+	}
 	devID := rec.DeviceID
 	if devID == "" && bound {
 		devID = boundDeviceID
@@ -140,7 +143,11 @@ func (s *SQLiteStore) UpdateThumbReady(ctx context.Context, itemID string, previ
 		return err
 	}
 
-	if bound, _ := getSyncBoundDeviceTx(ctx, tx); bound && isSyncableItem(pType, appID) {
+	bound, _, err := getSyncBoundDeviceTx(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if bound && isSyncableItem(pType, appID) {
 		if err := enqueueOutboxTx(ctx, tx, syncproto.EntityTypeClipItem, itemID, nextTs); err != nil {
 			return err
 		}
@@ -276,7 +283,10 @@ func (s *SQLiteStore) UpdateItemText(
 		return "", err
 	}
 
-	bound, boundDeviceID := getSyncBoundDeviceTx(ctx, tx)
+	bound, boundDeviceID, err := getSyncBoundDeviceTx(ctx, tx)
+	if err != nil {
+		return "", err
+	}
 	idSyncable := isSyncableItem(string(newType), targetAppID)
 
 	if conflictID != "" {
@@ -432,7 +442,11 @@ func (s *SQLiteStore) SetPinned(ctx context.Context, id string, pinned bool, now
 	); err != nil {
 		return err
 	}
-	if bound, _ := getSyncBoundDeviceTx(ctx, tx); bound && isSyncableItem(pType, appID) {
+	bound, _, err := getSyncBoundDeviceTx(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if bound && isSyncableItem(pType, appID) {
 		if err := enqueueOutboxTx(ctx, tx, syncproto.EntityTypeClipItem, id, nextTs); err != nil {
 			return err
 		}
@@ -467,7 +481,11 @@ func (s *SQLiteStore) TouchCopiedAt(ctx context.Context, id string, nowMs int64)
 	); err != nil {
 		return err
 	}
-	if bound, _ := getSyncBoundDeviceTx(ctx, tx); bound && isSyncableItem(pType, appID) {
+	bound, _, err := getSyncBoundDeviceTx(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if bound && isSyncableItem(pType, appID) {
 		if err := enqueueOutboxTx(ctx, tx, syncproto.EntityTypeClipItem, id, nextTs); err != nil {
 			return err
 		}
@@ -502,7 +520,11 @@ func (s *SQLiteStore) SoftDeleteItem(ctx context.Context, id string, nowMs int64
 	); err != nil {
 		return err
 	}
-	if bound, _ := getSyncBoundDeviceTx(ctx, tx); bound && isSyncableItem(pType, appID) {
+	bound, _, err := getSyncBoundDeviceTx(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if bound && isSyncableItem(pType, appID) {
 		if err := enqueueOutboxTx(ctx, tx, syncproto.EntityTypeClipItem, id, nextTs); err != nil {
 			return err
 		}

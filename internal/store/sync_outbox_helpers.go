@@ -41,13 +41,13 @@ func putSyncMetaTx(ctx context.Context, tx *sql.Tx, key, value string) error {
 	return err
 }
 
-func getSyncBoundDeviceTx(ctx context.Context, tx *sql.Tx) (bound bool, deviceID string) {
+func getSyncBoundDeviceTx(ctx context.Context, tx *sql.Tx) (bound bool, deviceID string, err error) {
 	rows, err := tx.QueryContext(ctx,
 		`SELECT key, value FROM sync_meta WHERE key IN (?, ?)`,
 		syncMetaBoundUserID, syncMetaBoundDeviceID,
 	)
 	if err != nil {
-		return false, ""
+		return false, "", err
 	}
 	defer rows.Close()
 
@@ -55,7 +55,7 @@ func getSyncBoundDeviceTx(ctx context.Context, tx *sql.Tx) (bound bool, deviceID
 	for rows.Next() {
 		var k, v string
 		if err := rows.Scan(&k, &v); err != nil {
-			return false, ""
+			return false, "", err
 		}
 		switch k {
 		case syncMetaBoundUserID:
@@ -64,10 +64,13 @@ func getSyncBoundDeviceTx(ctx context.Context, tx *sql.Tx) (bound bool, deviceID
 			deviceID = v
 		}
 	}
-	if userID == "" {
-		return false, ""
+	if err := rows.Err(); err != nil {
+		return false, "", err
 	}
-	return true, deviceID
+	if userID == "" {
+		return false, "", nil
+	}
+	return true, deviceID, nil
 }
 
 func isSyncableItem(primaryType string, sourceAppID string) bool {
@@ -361,7 +364,9 @@ func (s *SQLiteStore) BindSyncAccount(
 		}
 	}
 
-	if switchedAccount {
+	epochChanged := prev.VaultEpoch > 0 && epoch != prev.VaultEpoch
+
+	if switchedAccount || epochChanged {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM sync_outbox`); err != nil {
 			return err
 		}
@@ -380,6 +385,23 @@ func (s *SQLiteStore) BindSyncAccount(
 			if _, err := tx.ExecContext(ctx, `DELETE FROM synced_blobs WHERE vault_epoch != ?`, epoch); err != nil {
 				return err
 			}
+		}
+		if _, err := tx.ExecContext(ctx, `
+			DELETE FROM sync_collection_links
+			WHERE deleted_at IS NULL
+			  AND NOT EXISTS (
+			      SELECT 1
+			      FROM collection_items ci
+			      JOIN collections c ON c.id = ci.collection_id AND c.deleted_at IS NULL
+			      JOIN clip_items i ON i.id = ci.item_id AND i.deleted_at IS NULL
+			      WHERE ci.collection_id = sync_collection_links.collection_id
+			        AND ci.item_id = sync_collection_links.item_id
+			        AND i.primary_type != ?
+			        AND i.source_app_id != ?
+			  )`,
+			string(model.TypeFile), model.BenchmarkAppBundleID,
+		); err != nil {
+			return err
 		}
 	}
 

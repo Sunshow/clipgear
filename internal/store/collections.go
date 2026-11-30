@@ -77,7 +77,10 @@ func (s *SQLiteStore) CreateCollection(ctx context.Context, id, name, icon strin
 	}
 	order := maxOrder + 1
 
-	bound, boundDeviceID := getSyncBoundDeviceTx(ctx, tx)
+	bound, boundDeviceID, err := getSyncBoundDeviceTx(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
 
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO collections(id, name, icon, sort_order, created_at, updated_at, origin_device_id)
@@ -117,7 +120,10 @@ func (s *SQLiteStore) RenameCollection(ctx context.Context, id, name string, now
 	}
 
 	nextTs := monotonicNextTs(nowMs, prevUpdated)
-	bound, boundDeviceID := getSyncBoundDeviceTx(ctx, tx)
+	bound, boundDeviceID, err := getSyncBoundDeviceTx(ctx, tx)
+	if err != nil {
+		return err
+	}
 
 	if bound && boundDeviceID != "" {
 		if _, err := tx.ExecContext(ctx,
@@ -166,7 +172,10 @@ func (s *SQLiteStore) DeleteCollection(ctx context.Context, id string, nowMs int
 	}
 
 	nextTs := monotonicNextTs(nowMs, prevUpdated)
-	bound, boundDeviceID := getSyncBoundDeviceTx(ctx, tx)
+	bound, boundDeviceID, err := getSyncBoundDeviceTx(ctx, tx)
+	if err != nil {
+		return err
+	}
 
 	if bound {
 		type colItemRow struct {
@@ -379,7 +388,11 @@ func (s *SQLiteStore) SetItemCollections(ctx context.Context, itemID string, col
 	}
 
 	// 4. 绑定态且目标条目可同步时，按增删差集同步维护 sync_collection_links 并入队 sync_outbox
-	if bound, boundDeviceID := getSyncBoundDeviceTx(ctx, tx); bound && (len(addedIDs) > 0 || len(removedIDs) > 0) {
+	bound, boundDeviceID, err := getSyncBoundDeviceTx(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if bound && (len(addedIDs) > 0 || len(removedIDs) > 0) {
 		exists, syncable, chkErr := isSyncableItemByIDTx(ctx, tx, itemID)
 		if chkErr != nil {
 			return chkErr

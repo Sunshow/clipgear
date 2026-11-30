@@ -62,7 +62,10 @@ func (s *SQLiteStore) ClearUnprotectedHistory(ctx context.Context, nowMs int64) 
 		return 0, nil
 	}
 
-	bound, _ := getSyncBoundDeviceTx(ctx, tx)
+	bound, _, err := getSyncBoundDeviceTx(ctx, tx)
+	if err != nil {
+		return 0, err
+	}
 	stmtUpdate, err := tx.PrepareContext(ctx,
 		`UPDATE clip_items SET deleted_at = ?, updated_at = ? WHERE id = ?`,
 	)
