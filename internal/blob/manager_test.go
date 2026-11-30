@@ -2,6 +2,9 @@ package blob_test
 
 import (
 	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"image"
 	"image/color"
@@ -10,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"golang.org/x/image/tiff"
@@ -264,4 +268,106 @@ func TestBlobManager_ConcurrentPutAndThumbnail(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestBlobManager_PutThumbBytesAndEnsureBlobRemoteProvider(t *testing.T) {
+	root := t.TempDir()
+	mgr, err := blob.NewFSManager(
+		filepath.Join(root, "blobs"),
+		filepath.Join(root, "thumbs"),
+		filepath.Join(root, "icons"),
+	)
+	if err != nil {
+		t.Fatalf("NewFSManager() error = %v", err)
+	}
+
+	// 1. PutThumbBytes 原子写入 ThumbPath(imageHash) 且可读，非法输入返回错误
+	img := makeSampleImage(80, 60)
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, img); err != nil {
+		t.Fatalf("png.Encode() error = %v", err)
+	}
+	thumbPNG := pngBuf.Bytes()
+	imageHash := strings.Repeat("c", 64)
+
+	if err := mgr.PutThumbBytes("invalid-hash", thumbPNG); !errors.Is(err, blob.ErrInvalidHash) {
+		t.Fatalf("expected ErrInvalidHash from PutThumbBytes, got %v", err)
+	}
+	if err := mgr.PutThumbBytes(imageHash, nil); err == nil {
+		t.Fatal("expected error from PutThumbBytes with empty bytes")
+	}
+	if err := mgr.PutThumbBytes(imageHash, thumbPNG); err != nil {
+		t.Fatalf("PutThumbBytes() error = %v", err)
+	}
+	gotThumb, err := os.ReadFile(mgr.ThumbPath(imageHash))
+	if err != nil || !bytes.Equal(gotThumb, thumbPNG) {
+		t.Fatalf("expected written thumb readable and identical, err=%v", err)
+	}
+
+	// 2. 未注册 RemoteBlobProvider 时缺失对象返回不存在错误
+	ctx := context.Background()
+	remotePayload := []byte("remote-encrypted-then-decrypted-large-blob-payload")
+	sum := sha256.Sum256(remotePayload)
+	validHash := hex.EncodeToString(sum[:])
+
+	if _, err := mgr.GetBytesContext(ctx, validHash); !os.IsNotExist(err) {
+		t.Fatalf("expected os.IsNotExist without remote provider, got %v", err)
+	}
+
+	// 3. 注册 Mock RemoteBlobProvider：校验不匹配拒绝落盘，匹配落盘且二次调用走本地磁盘
+	tamperedHash := strings.Repeat("d", 64)
+	missingHash := strings.Repeat("e", 64)
+	var fetchCalls atomic.Int32
+
+	mgr.SetRemoteProvider(blob.RemoteBlobProviderFunc(func(_ context.Context, plainSHA256 string) ([]byte, error) {
+		fetchCalls.Add(1)
+		switch plainSHA256 {
+		case validHash:
+			return remotePayload, nil
+		case tamperedHash:
+			return []byte("corrupted-payload-wrong-sha256"), nil
+		default:
+			return nil, errors.New("remote blob not found")
+		}
+	}))
+
+	// 远端返回数据 SHA-256 不匹配：拒绝落盘并返回错误
+	if _, err := mgr.GetBytesContext(ctx, tamperedHash); err == nil {
+		t.Fatal("expected error when remote payload sha256 mismatches")
+	}
+	if _, err := os.Stat(mgr.BlobPath(tamperedHash)); !os.IsNotExist(err) {
+		t.Fatalf("expected mismatched blob not written to disk, stat err=%v", err)
+	}
+
+	// 远端返回错误：透传错误且不落盘
+	if err := mgr.EnsureBlob(ctx, missingHash); err == nil {
+		t.Fatal("expected error when remote fetch fails")
+	}
+	if _, err := os.Stat(mgr.BlobPath(missingHash)); !os.IsNotExist(err) {
+		t.Fatalf("expected failed remote blob not written to disk, stat err=%v", err)
+	}
+
+	// 重置计数，验证合法哈希首次触发远端拉取并落盘，第二次直接走本地磁盘
+	fetchCalls.Store(0)
+	got1, err := mgr.GetBytesContext(ctx, validHash)
+	if err != nil || !bytes.Equal(got1, remotePayload) {
+		t.Fatalf("first GetBytesContext() failed: err=%v", err)
+	}
+	if got := fetchCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 remote fetch call on cold miss, got %d", got)
+	}
+	if _, err := os.Stat(mgr.BlobPath(validHash)); err != nil {
+		t.Fatalf("expected fetched blob persisted on disk, stat err=%v", err)
+	}
+
+	got2, err := mgr.GetBytesContext(ctx, validHash)
+	if err != nil || !bytes.Equal(got2, remotePayload) {
+		t.Fatalf("second GetBytesContext() failed: err=%v", err)
+	}
+	if err := mgr.EnsureBlob(ctx, validHash); err != nil {
+		t.Fatalf("EnsureBlob() on cached blob error = %v", err)
+	}
+	if got := fetchCalls.Load(); got != 1 {
+		t.Fatalf("expected second read to hit local disk with remote calls kept at 1, got %d", got)
+	}
 }

@@ -59,8 +59,14 @@ func NewLocalAssetMiddleware(blobs blob.Manager, next http.Handler) http.Handler
 			}
 			p := blobs.BlobPath(key)
 			if st, err := os.Stat(p); err != nil || st.IsDir() {
-				http.NotFound(w, r)
-				return
+				if ensureErr := blobs.EnsureBlob(r.Context(), key); ensureErr != nil {
+					http.NotFound(w, r)
+					return
+				}
+				if st2, statErr := os.Stat(p); statErr != nil || st2.IsDir() {
+					http.NotFound(w, r)
+					return
+				}
 			}
 			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 			http.ServeFile(w, r, p)

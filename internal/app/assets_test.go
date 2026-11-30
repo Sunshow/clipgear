@@ -3,15 +3,19 @@ package app_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"image"
 	"image/color"
 	"image/png"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"clipgear/internal/app"
@@ -413,5 +417,67 @@ func TestClipGearBinding_FacadeWorkflows_AndConfigGuards(t *testing.T) {
 	}
 	if clearedHist, err := binding.ClearUnprotectedHistory(); err != nil || clearedHist != 1 {
 		t.Fatalf("ClearUnprotectedHistory() expected 1, got %d, err=%v", clearedHist, err)
+	}
+}
+
+func TestAssetMiddleware_RemoteBlobFallback(t *testing.T) {
+	tmp := t.TempDir()
+	blobMgr, err := blob.NewFSManager(
+		filepath.Join(tmp, "blobs"),
+		filepath.Join(tmp, "thumbs"),
+		filepath.Join(tmp, "icons"),
+	)
+	if err != nil {
+		t.Fatalf("NewFSManager() error = %v", err)
+	}
+
+	remotePayload := []byte("remote-on-demand-asset-bytes")
+	sum := sha256.Sum256(remotePayload)
+	validHash := hex.EncodeToString(sum[:])
+	failHash := strings.Repeat("f", 64)
+
+	var remoteCalls atomic.Int32
+	blobMgr.SetRemoteProvider(blob.RemoteBlobProviderFunc(func(_ context.Context, plainSHA256 string) ([]byte, error) {
+		remoteCalls.Add(1)
+		if plainSHA256 == validHash {
+			return remotePayload, nil
+		}
+		return nil, errors.New("network unreachable")
+	}))
+
+	if _, err := os.Stat(blobMgr.BlobPath(validHash)); !os.IsNotExist(err) {
+		t.Fatalf("expected blob absent before HTTP request, stat err=%v", err)
+	}
+
+	handler := app.NewLocalAssetMiddleware(blobMgr, nil)
+
+	// 1. 本地缺失但远端可拉取：返回 200 OK + immutable 缓存头 + 完整内容，且落盘缓存
+	recOK := httptest.NewRecorder()
+	handler.ServeHTTP(recOK, httptest.NewRequest(http.MethodGet, "/local-assets/blob/"+validHash, nil))
+	if recOK.Code != http.StatusOK || !strings.Contains(recOK.Header().Get("Cache-Control"), "immutable") {
+		t.Fatalf("expected 200 OK with immutable Cache-Control, got code=%d cc=%q", recOK.Code, recOK.Header().Get("Cache-Control"))
+	}
+	if !bytes.Equal(recOK.Body.Bytes(), remotePayload) {
+		t.Fatalf("unexpected fetched blob body: %q", recOK.Body.String())
+	}
+	if got := remoteCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 remote fetch call, got %d", got)
+	}
+
+	// 再次请求命中本地磁盘，不再触发远端拉取
+	recCached := httptest.NewRecorder()
+	handler.ServeHTTP(recCached, httptest.NewRequest(http.MethodGet, "/local-assets/blob/"+validHash, nil))
+	if recCached.Code != http.StatusOK || remoteCalls.Load() != 1 {
+		t.Fatalf("expected cached hit without extra remote call, code=%d calls=%d", recCached.Code, remoteCalls.Load())
+	}
+
+	// 2. 本地缺失且远端拉取失败：返回 404
+	recFail := httptest.NewRecorder()
+	handler.ServeHTTP(recFail, httptest.NewRequest(http.MethodGet, "/local-assets/blob/"+failHash, nil))
+	if recFail.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 when remote fetch fails, got %d", recFail.Code)
+	}
+	if strings.Contains(recFail.Header().Get("Cache-Control"), "immutable") {
+		t.Fatalf("expected 404 response not marked immutable, got %q", recFail.Header().Get("Cache-Control"))
 	}
 }

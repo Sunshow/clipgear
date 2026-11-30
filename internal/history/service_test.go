@@ -3,6 +3,10 @@ package history_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -11,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -604,5 +609,185 @@ func TestHistoryService_RunMaintenanceNow_EmitsClipChangedOnRetentionPurge(t *te
 	}
 	if got := emitter.snapshot(); len(got) != 0 {
 		t.Fatalf("expected no clip:changed emitted on failed maintenance, got %+v", got)
+	}
+}
+
+func TestHistoryService_ThumbHash_AndEnsureItemBlobsRemoteFallback(t *testing.T) {
+	tmp := t.TempDir()
+	cfgMgr, err := config.NewFileManager(filepath.Join(tmp, "config.json"))
+	if err != nil {
+		t.Fatalf("NewFileManager() error = %v", err)
+	}
+	blobMgr, err := blob.NewFSManager(filepath.Join(tmp, "blobs"), filepath.Join(tmp, "thumbs"), filepath.Join(tmp, "icons"))
+	if err != nil {
+		t.Fatalf("NewFSManager() error = %v", err)
+	}
+	st, err := store.OpenSQLiteStore(filepath.Join(tmp, "clipgear.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLiteStore() error = %v", err)
+	}
+	defer st.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	mockPlat := platform.NewMockPlatform()
+	mockPlat.SetAccessibilityTrusted(true)
+	emitter := &recordingEmitter{}
+	svc := history.NewService(cfgMgr, st, blobMgr, mockPlat, mockPlat, mockPlat, emitter)
+	defer func() {
+		cancel()
+		svc.Wait()
+	}()
+	svc.StartBackgroundWorkers(ctx)
+
+	// 1. 本地采集图片生成缩略图后，preview_meta 中包含非空 64 位 "thumbHash" 且与磁盘缩略图 SHA-256 一致
+	img := image.NewNRGBA(image.Rect(0, 0, 320, 260))
+	img.SetNRGBA(12, 12, color.NRGBA{R: 200, G: 80, B: 40, A: 255})
+	var tiffBuf bytes.Buffer
+	if err := tiff.Encode(&tiffBuf, img, nil); err != nil {
+		t.Fatalf("tiff.Encode() error = %v", err)
+	}
+
+	if err := svc.Ingest(ctx, capture.IngestPayload{
+		PrimaryType:   model.TypeImage,
+		PlainText:     "Image fallback caption",
+		RawImageBytes: tiffBuf.Bytes(),
+		PreviewMeta:   map[string]any{},
+		SourceApp:     platform.AppInfo{BundleID: "com.apple.Preview", Name: "Preview"},
+	}); err != nil {
+		t.Fatalf("Ingest(image) error = %v", err)
+	}
+
+	var imgItem model.ClipItemSummary
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		list, listErr := svc.ListItems(ctx, model.ListQuery{Filter: model.FilterImage, Limit: 10})
+		if listErr == nil && len(list.Items) == 1 && strings.Contains(list.Items[0].PreviewMeta, `"thumbReady":true`) {
+			imgItem = list.Items[0]
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if imgItem.ID == "" {
+		t.Fatal("timed out waiting for async thumbnail generation")
+	}
+
+	var meta map[string]any
+	if err := json.Unmarshal([]byte(imgItem.PreviewMeta), &meta); err != nil {
+		t.Fatalf("unmarshal preview_meta error = %v", err)
+	}
+	imgBlobHash, _ := meta["blobHash"].(string)
+	thumbHash, _ := meta["thumbHash"].(string)
+	if !blob.IsValidSHA256Hex(thumbHash) {
+		t.Fatalf("expected 64-char lowercase hex thumbHash in preview_meta, got %q (meta=%s)", thumbHash, imgItem.PreviewMeta)
+	}
+	thumbDiskBytes, err := os.ReadFile(blobMgr.ThumbPath(imgBlobHash))
+	if err != nil {
+		t.Fatalf("read disk thumb error = %v", err)
+	}
+	expectedThumbSum := sha256.Sum256(thumbDiskBytes)
+	if thumbHash != hex.EncodeToString(expectedThumbSum[:]) {
+		t.Fatalf("thumbHash %s does not match disk thumb sha256 %x", thumbHash, expectedThumbSum)
+	}
+
+	// 再次采集同一张图片（命中磁盘已有缩略图分支），验证 preview_meta 依然保留相同的 64 位 thumbHash
+	if err := svc.Ingest(ctx, capture.IngestPayload{
+		PrimaryType:   model.TypeImage,
+		PlainText:     "Image fallback caption",
+		RawImageBytes: tiffBuf.Bytes(),
+		PreviewMeta:   map[string]any{},
+		SourceApp:     platform.AppInfo{BundleID: "com.apple.Preview", Name: "Preview"},
+	}); err != nil {
+		t.Fatalf("re-Ingest(image) error = %v", err)
+	}
+	reDetail, err := svc.GetItemDetail(ctx, imgItem.ID)
+	if err != nil {
+		t.Fatalf("GetItemDetail() error = %v", err)
+	}
+	var reMeta map[string]any
+	if err := json.Unmarshal([]byte(reDetail.PreviewMeta), &reMeta); err != nil {
+		t.Fatalf("unmarshal re-ingested preview_meta error = %v", err)
+	}
+	if gotReHash, _ := reMeta["thumbHash"].(string); gotReHash != thumbHash {
+		t.Fatalf("expected re-ingested image to keep thumbHash %q, got %q", thumbHash, gotReHash)
+	}
+
+	// 2. 删除本地原图 Blob 模拟尚未预取的云端大对象，测试 EnsureItemBlobs 与 PasteItem 穿透与失败保护
+	origPNGBytes, err := blobMgr.GetBytes(imgBlobHash)
+	if err != nil {
+		t.Fatalf("GetBytes(imgBlobHash) error = %v", err)
+	}
+	if err := os.Remove(blobMgr.BlobPath(imgBlobHash)); err != nil {
+		t.Fatalf("os.Remove(origBlob) error = %v", err)
+	}
+
+	var remoteCalls atomic.Int32
+	var allowRemote atomic.Bool
+	blobMgr.SetRemoteProvider(blob.RemoteBlobProviderFunc(func(_ context.Context, plainSHA256 string) ([]byte, error) {
+		remoteCalls.Add(1)
+		if !allowRemote.Load() {
+			return nil, errors.New("offline")
+		}
+		if plainSHA256 == imgBlobHash {
+			return origPNGBytes, nil
+		}
+		return nil, errors.New("unknown hash")
+	}))
+
+	// 2a. PastePlainText 模式无需拉取原图直接成功，远端调用次数为 0
+	if err := svc.EnsureItemBlobs(ctx, imgItem.ID, model.PastePlainText); err != nil {
+		t.Fatalf("EnsureItemBlobs(PastePlainText) expected nil error, got %v", err)
+	}
+	if got := remoteCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 remote fetches for PastePlainText, got %d", got)
+	}
+
+	// 2b. PasteOriginal 且远端离线失败时：EnsureItemBlobs 与 PasteItem 均返回错误，且绝不触发 WriteFormats 或 RestoreFocusAndPaste
+	mockPlat.LastWrite = platform.WrittenClipboard{}
+	pasteCallsBefore := mockPlat.PasteCalls
+
+	if err := svc.EnsureItemBlobs(ctx, imgItem.ID, model.PasteOriginal); err == nil {
+		t.Fatal("expected EnsureItemBlobs(PasteOriginal) to fail when remote fetch fails")
+	}
+	if err := svc.PasteItem(ctx, imgItem.ID, model.PasteOriginal); err == nil {
+		t.Fatal("expected PasteItem(PasteOriginal) to fail when remote fetch fails")
+	}
+	if len(mockPlat.LastWrite.Formats) != 0 || len(mockPlat.LastWrite.FileURLs) != 0 {
+		t.Fatalf("expected WriteFormats not invoked on failed remote fetch, got %+v", mockPlat.LastWrite)
+	}
+	if mockPlat.PasteCalls != pasteCallsBefore {
+		t.Fatalf("expected RestoreFocusAndPaste not invoked on failed remote fetch, got %d vs %d", mockPlat.PasteCalls, pasteCallsBefore)
+	}
+
+	// 2c. PasteOriginal 且远端可拉取时：自动拉回落盘并成功完成原图粘贴
+	remoteCalls.Store(0)
+	allowRemote.Store(true)
+	if err := svc.EnsureItemBlobs(ctx, imgItem.ID, model.PasteOriginal); err != nil {
+		t.Fatalf("EnsureItemBlobs(PasteOriginal) online error = %v", err)
+	}
+	if got := remoteCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 remote fetch during EnsureItemBlobs, got %d", got)
+	}
+	if err := svc.PasteItem(ctx, imgItem.ID, model.PasteOriginal); err != nil {
+		t.Fatalf("PasteItem(PasteOriginal) after EnsureItemBlobs error = %v", err)
+	}
+	if got := remoteCalls.Load(); got != 1 {
+		t.Fatalf("expected PasteItem to reuse locally cached blob without extra fetch, got %d", got)
+	}
+	if len(mockPlat.LastWrite.Formats) != 1 || !bytes.Equal(mockPlat.LastWrite.Formats[0].Bytes, origPNGBytes) {
+		t.Fatalf("expected original PNG written to clipboard")
+	}
+	if mockPlat.PasteCalls != pasteCallsBefore+1 {
+		t.Fatalf("expected RestoreFocusAndPaste called once on successful paste, got %d", mockPlat.PasteCalls)
+	}
+
+	// 2d. 对 >16KB 外部 Blob 直接调用 PasteItem(PasteOriginal) 时也能通过 GetBytesContext 透明拉回
+	if err := os.Remove(blobMgr.BlobPath(imgBlobHash)); err != nil {
+		t.Fatalf("os.Remove(origBlob second time) error = %v", err)
+	}
+	if err := svc.PasteItem(ctx, imgItem.ID, model.PasteOriginal); err != nil {
+		t.Fatalf("direct PasteItem(PasteOriginal) remote fetch error = %v", err)
+	}
+	if got := remoteCalls.Load(); got != 2 {
+		t.Fatalf("expected direct PasteItem to fetch missing blob once (total 2), got %d", got)
 	}
 }

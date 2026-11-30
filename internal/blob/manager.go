@@ -1,6 +1,7 @@
 package blob
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -10,11 +11,13 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 )
 
 var (
-	ErrInvalidHash     = errors.New("invalid sha256 hex")
-	ErrInvalidBundleID = errors.New("invalid bundle id")
+	ErrInvalidHash      = errors.New("invalid sha256 hex")
+	ErrInvalidBundleID  = errors.New("invalid bundle id")
+	ErrBlobHashMismatch = errors.New("blob sha256 mismatch")
 
 	sha256HexRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	bundleIDRe  = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
@@ -36,12 +39,26 @@ type ImageMeta struct {
 	ByteSize    int64
 }
 
+type RemoteBlobProvider interface {
+	FetchBlob(ctx context.Context, plainSHA256 string) ([]byte, error)
+}
+
+type RemoteBlobProviderFunc func(ctx context.Context, plainSHA256 string) ([]byte, error)
+
+func (f RemoteBlobProviderFunc) FetchBlob(ctx context.Context, plainSHA256 string) ([]byte, error) {
+	return f(ctx, plainSHA256)
+}
+
 type Manager interface {
 	PutBytes(data []byte) (sha256Hex string, byteSize int64, err error)
 	GetBytes(sha256Hex string) ([]byte, error)
+	GetBytesContext(ctx context.Context, sha256Hex string) ([]byte, error)
+	EnsureBlob(ctx context.Context, sha256Hex string) error
+	SetRemoteProvider(p RemoteBlobProvider)
 	BlobPath(sha256Hex string) string
 	SaveNormalizedImage(rawBytes []byte) (*ImageMeta, error)
 	GenerateThumbnail(blobHash string, maxHeightPx int) (thumbPath string, err error)
+	PutThumbBytes(imageBlobHash string, pngBytes []byte) error
 	ThumbPath(blobHash string) string
 	HasAppIcon(bundleID string) bool
 	SaveAppIcon(bundleID string, pngBytes []byte) (iconPath string, err error)
@@ -54,6 +71,9 @@ type FSManager struct {
 	blobsDir  string
 	thumbsDir string
 	iconsDir  string
+
+	remoteMu sync.RWMutex
+	remote   RemoteBlobProvider
 }
 
 var _ Manager = (*FSManager)(nil)
@@ -142,12 +162,72 @@ func (m *FSManager) putWithHash(hash string, data []byte) (string, int64, error)
 	return hash, int64(len(data)), nil
 }
 
+func (m *FSManager) SetRemoteProvider(p RemoteBlobProvider) {
+	m.remoteMu.Lock()
+	defer m.remoteMu.Unlock()
+	m.remote = p
+}
+
+func (m *FSManager) PutThumbBytes(imageBlobHash string, pngBytes []byte) error {
+	p := m.ThumbPath(imageBlobHash)
+	if p == "" {
+		return ErrInvalidHash
+	}
+	if len(pngBytes) == 0 {
+		return errors.New("empty thumb bytes")
+	}
+	return writeFileAtomic(p, pngBytes, 0o644)
+}
+
+func (m *FSManager) EnsureBlob(ctx context.Context, sha256Hex string) error {
+	target := m.BlobPath(sha256Hex)
+	if target == "" {
+		return ErrInvalidHash
+	}
+	st, statErr := os.Stat(target)
+	if statErr == nil && !st.IsDir() {
+		return nil
+	}
+
+	m.remoteMu.RLock()
+	remote := m.remote
+	m.remoteMu.RUnlock()
+	if remote == nil {
+		if statErr != nil {
+			return statErr
+		}
+		return os.ErrNotExist
+	}
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	data, err := remote.FetchBlob(ctx, sha256Hex)
+	if err != nil {
+		return err
+	}
+	sum := sha256.Sum256(data)
+	actualHex := hex.EncodeToString(sum[:])
+	if actualHex != sha256Hex {
+		return fmt.Errorf("%w: expected %s, got %s", ErrBlobHashMismatch, sha256Hex, actualHex)
+	}
+	_, _, err = m.putWithHash(sha256Hex, data)
+	return err
+}
+
 func (m *FSManager) GetBytes(sha256Hex string) ([]byte, error) {
 	target := m.BlobPath(sha256Hex)
 	if target == "" {
 		return nil, ErrInvalidHash
 	}
 	return os.ReadFile(target)
+}
+
+func (m *FSManager) GetBytesContext(ctx context.Context, sha256Hex string) ([]byte, error) {
+	if err := m.EnsureBlob(ctx, sha256Hex); err != nil {
+		return nil, err
+	}
+	return m.GetBytes(sha256Hex)
 }
 
 func (m *FSManager) HasAppIcon(bundleID string) bool {
