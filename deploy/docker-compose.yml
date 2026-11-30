@@ -29,9 +29,10 @@ services:
       - s3_data:/data
 
   clipgear-server:
+    image: sunshow/clipgear:latest
     build:
       context: ..
-      dockerfile: deploy/Dockerfile
+      dockerfile: Dockerfile
     restart: unless-stopped
     command: ["serve"]
     depends_on:

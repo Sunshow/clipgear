@@ -90,7 +90,7 @@ ClipGear 默认作为纯本地离线工具运行，零云端依赖。若需要�
 
 ### 2. 使用 Docker Compose 一键部署
 
-仓库在 [deploy/docker-compose.yml](deploy/docker-compose.yml) 与 [deploy/Dockerfile](deploy/Dockerfile) 中提供了包含 `PostgreSQL 17`、`MinIO`（可替换为 RustFS 或外部 S3/R2）与 `clipgear-server` 的完整编排清单：
+仓库在 [deploy/docker-compose.yml](deploy/docker-compose.yml) 与 [Dockerfile](Dockerfile) 中提供了包含 `PostgreSQL 17`、`MinIO`（可替换为 RustFS 或外部 S3/R2）与 `clipgear-server` 的完整编排清单：
 
 ```bash
 # 生产部署请务必覆盖默认敏感环境变量（JWT_SECRET 需不少于 32 字节）
