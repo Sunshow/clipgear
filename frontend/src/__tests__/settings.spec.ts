@@ -1031,6 +1031,185 @@ describe('SettingsView four tabs & interactions', () => {
 
     wrapper.unmount()
   })
+
+  it('enforces single-flight device loading, offline->idle recovery, busy re-entrancy guards, secret cleanup, and out-of-order config guard', async () => {
+    const { api, eventHandlers, setPendingTab, setConfig, setSyncStatus } = createSettingsMockAPI()
+    setPendingTab('sync')
+    setConfig({
+      syncEnabled: true,
+      syncServerUrl: 'https://sync.example.com',
+      syncUserId: 'user-1',
+      syncUsername: 'alice',
+    })
+    setSyncStatus({
+      state: 'vault_locked',
+      enabled: true,
+      serverUrl: 'https://sync.example.com',
+      userId: 'user-1',
+      username: 'alice',
+      vaultInitialized: true,
+      vaultEpoch: 1,
+      usedBytes: 0,
+      quotaBytes: 1024 * 1024 * 1024,
+      lastSyncAt: 0,
+      pendingOutboxCount: 0,
+    })
+
+    const wrapper = mount(SettingsView, { props: { api } })
+    await flushPromises()
+
+    // 1. vault_locked 状态下设备列表未渲染，绝不提前浪费请求调用 listSyncDevices
+    expect(wrapper.find('[data-testid="sync-state-vault"]').exists()).toBe(true)
+    expect(api.listSyncDevices).not.toHaveBeenCalled()
+
+    // 2. 重置保险库展开后输入主密码并点击「取消」，再次展开时主密码输入必须已被清空
+    await wrapper.find('[data-testid="sync-vault-reset-toggle"]').trigger('click')
+    await wrapper.find('[data-testid="sync-vault-reset-pass"]').setValue('residual-reset-secret')
+    await wrapper.find('[data-testid="sync-vault-reset-confirm"]').setValue('residual-reset-secret')
+    await wrapper.find('[data-testid="sync-vault-reset-cancel"]').trigger('click')
+    await wrapper.find('[data-testid="sync-vault-reset-toggle"]').trigger('click')
+    expect(
+      (wrapper.find('[data-testid="sync-vault-reset-pass"]').element as HTMLInputElement).value,
+    ).toBe('')
+    expect(
+      (wrapper.find('[data-testid="sync-vault-reset-confirm"]').element as HTMLInputElement).value,
+    ).toBe('')
+
+    // 3. 关闭窗口收到 settings:hidden 时必须清空残留密码输入并收起危险重置框
+    await wrapper.find('[data-testid="sync-vault-unlock-pass"]').setValue('lingering-unlock-pass')
+    await wrapper.find('[data-testid="sync-vault-reset-pass"]').setValue('lingering-reset-pass')
+    eventHandlers.get('settings:hidden')?.(null)
+    await flushPromises()
+    expect(wrapper.find('[data-testid="sync-vault-reset-box"]').exists()).toBe(false)
+    expect(
+      (wrapper.find('[data-testid="sync-vault-unlock-pass"]').element as HTMLInputElement).value,
+    ).toBe('')
+
+    // 4. 同步防重入守卫 + sync:status 与 RPC 返回并发到达时的单飞去重 + 离线恢复自动重试
+    let resolveUnlock!: (st: any) => void
+    vi.mocked(api.syncUnlockVault).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveUnlock = resolve
+        }),
+    )
+    // 第一次拉取设备模拟网络抖动失败，验证后续 offline -> idle 能自动重试恢复
+    let rejectFirstDevices!: (err: Error) => void
+    vi.mocked(api.listSyncDevices).mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectFirstDevices = reject
+        }),
+    )
+
+    await wrapper.find('[data-testid="sync-vault-unlock-pass"]').setValue('unlock-once')
+    const unlockForm = wrapper.find('[data-testid="sync-state-vault"] form')
+    await unlockForm.trigger('submit')
+    // Argon2id 解锁进行中再次触发回车提交或点击，防重入守卫必须拦截第二次请求
+    await unlockForm.trigger('submit')
+    expect(api.syncUnlockVault).toHaveBeenCalledTimes(1)
+
+    const unlockedIdle = {
+      state: 'idle' as const,
+      enabled: true,
+      serverUrl: 'https://sync.example.com',
+      userId: 'user-1',
+      username: 'alice',
+      vaultInitialized: true,
+      vaultEpoch: 1,
+      usedBytes: 0,
+      quotaBytes: 1024 * 1024 * 1024,
+      lastSyncAt: 1000,
+      pendingOutboxCount: 0,
+    }
+    setSyncStatus(unlockedIdle)
+    // 模拟后端在返回 RPC 结果前先广播了 sync:status(idle)，紧接着 RPC resolve，同时 settings:shown 重叠触发
+    eventHandlers.get('sync:status')?.(unlockedIdle)
+    resolveUnlock(unlockedIdle)
+    eventHandlers.get('settings:shown')?.({ accessibilityTrusted: true })
+    await flushPromises()
+
+    // 三路并发信号重叠下，在途 listSyncDevices 严格只发出 1 次请求
+    expect(api.listSyncDevices).toHaveBeenCalledTimes(1)
+
+    // 首次设备拉取因断网失败，且状态先后经历 disabled 与 offline（两者均不盲目自动重刷）
+    rejectFirstDevices(new Error('network down'))
+    await flushPromises()
+    expect(wrapper.findAll('[data-testid="sync-device-item"]')).toHaveLength(0)
+
+    eventHandlers.get('sync:status')?.({
+      ...unlockedIdle,
+      state: 'disabled',
+      enabled: false,
+    })
+    await flushPromises()
+    expect(api.listSyncDevices).toHaveBeenCalledTimes(1)
+
+    eventHandlers.get('sync:status')?.({
+      ...unlockedIdle,
+      state: 'offline',
+      lastError: 'dial tcp timeout',
+    })
+    await flushPromises()
+    expect(api.listSyncDevices).toHaveBeenCalledTimes(1)
+
+    // 网络恢复收到 sync:status(idle) 时自动补拉设备列表成功
+    eventHandlers.get('sync:status')?.(unlockedIdle)
+    await flushPromises()
+    expect(api.listSyncDevices).toHaveBeenCalledTimes(2)
+    expect(wrapper.findAll('[data-testid="sync-device-item"]')).toHaveLength(2)
+
+    // 5. 修改同步主密码展开输入后点「取消」，再次展开必须已清空
+    await wrapper.find('[data-testid="sync-change-pass-toggle"]').trigger('click')
+    await wrapper.find('[data-testid="sync-change-old-pass"]').setValue('old-secret')
+    await wrapper.find('[data-testid="sync-change-new-pass"]').setValue('new-secret')
+    await wrapper.find('[data-testid="sync-change-confirm-pass"]').setValue('new-secret')
+    await wrapper.find('[data-testid="sync-change-pass-cancel"]').trigger('click')
+    await wrapper.find('[data-testid="sync-change-pass-toggle"]').trigger('click')
+    expect(
+      (wrapper.find('[data-testid="sync-change-old-pass"]').element as HTMLInputElement).value,
+    ).toBe('')
+    expect(
+      (wrapper.find('[data-testid="sync-change-new-pass"]').element as HTMLInputElement).value,
+    ).toBe('')
+
+    // 6. 乱序 updateConfig 返回保护：慢旧请求晚于快新请求返回时，不得污染父组件 SettingsView.cfg
+    let resolveSlowCfg!: (c: AppConfig) => void
+    vi.mocked(api.updateConfig).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveSlowCfg = resolve
+        }),
+    )
+    // 请求 #1（慢）：autoRelayClipboard = true
+    await wrapper.find('[data-testid="sync-toggle-relay"]').setValue(true)
+    // 请求 #2（快，立即返回）：autoRelayClipboard = false
+    await wrapper.find('[data-testid="sync-toggle-relay"]').setValue(false)
+    await flushPromises()
+
+    // 此时慢请求 #1 才延迟返回旧快照 (autoRelayClipboard: true)
+    resolveSlowCfg(
+      makeDefaultConfig({
+        syncEnabled: true,
+        syncServerUrl: 'https://sync.example.com',
+        syncUserId: 'user-1',
+        syncUsername: 'alice',
+        autoRelayClipboard: true,
+      }),
+    )
+    await flushPromises()
+
+    // 切到「通用与快捷键」修改主题触发父组件 saveConfig，验证父组件持有的 autoRelayClipboard 仍为最新的 false
+    await wrapper.findAll('aside nav button')[0].trigger('click')
+    await flushPromises()
+    await wrapper.findAll('select')[1].setValue('dark')
+    await flushPromises()
+    expect(api.updateConfig).toHaveBeenLastCalledWith(
+      expect.objectContaining({ theme: 'dark', autoRelayClipboard: false }),
+    )
+
+    wrapper.unmount()
+  })
 })
 
 describe('App.vue query routing and main.ts entrypoint', () => {

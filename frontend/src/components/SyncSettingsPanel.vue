@@ -67,15 +67,19 @@ const confirmNewPass = ref('')
 const editingDeviceId = ref('')
 const editingDeviceName = ref('')
 
+type SyncViewMode = 'unauth' | 'expired' | 'vault' | 'panel'
+
 let unmounted = false
 let noticeTimer: ReturnType<typeof setTimeout> | null = null
 let statusSeq = 0
 let cfgSeq = 0
 let devicesSeq = 0
 let loadedDevicesAccountKey = ''
+let devicesInFlightKey = ''
+let devicesInFlightSeq = 0
+let devicesInFlightPromise: Promise<void> | null = null
 
-const viewMode = computed<'unauth' | 'expired' | 'vault' | 'panel'>(() => {
-  const st = syncStatus.value
+function resolveViewMode(st: SyncStatus): SyncViewMode {
   if (!st.userId) {
     return 'unauth'
   }
@@ -86,7 +90,23 @@ const viewMode = computed<'unauth' | 'expired' | 'vault' | 'panel'>(() => {
     return 'vault'
   }
   return 'panel'
-})
+}
+
+function accountKeyOf(st: SyncStatus): string {
+  return st.userId ? `${st.serverUrl}|${st.userId}` : ''
+}
+
+function isAutoDeviceFetchEligible(st: SyncStatus): boolean {
+  return Boolean(
+    st.userId &&
+      st.state !== 'auth_expired' &&
+      st.state !== 'vault_locked' &&
+      st.state !== 'offline' &&
+      st.state !== 'disabled',
+  )
+}
+
+const viewMode = computed<SyncViewMode>(() => resolveViewMode(syncStatus.value))
 
 const panelStateMeta = computed(() => {
   switch (syncStatus.value.state) {
@@ -169,6 +189,50 @@ function showError(err: unknown) {
   errorMsg.value = err instanceof Error ? err.message : String(err)
 }
 
+function clearResetVaultInputs() {
+  resetPass.value = ''
+  resetConfirm.value = ''
+  showResetBox.value = false
+}
+
+function toggleResetVaultBox() {
+  if (showResetBox.value) {
+    clearResetVaultInputs()
+  } else {
+    showResetBox.value = true
+  }
+}
+
+function clearChangePassInputs() {
+  oldPass.value = ''
+  newPass.value = ''
+  confirmNewPass.value = ''
+  showChangePass.value = false
+}
+
+function clearSensitiveInputs() {
+  passwordInput.value = ''
+  reauthPassword.value = ''
+  initPass.value = ''
+  initConfirm.value = ''
+  unlockPass.value = ''
+  clearResetVaultInputs()
+  clearChangePassInputs()
+  switchConfirmInfo.value = null
+}
+
+function resetDeviceFetchState(clearList: boolean) {
+  ++devicesSeq
+  loadedDevicesAccountKey = ''
+  devicesInFlightKey = ''
+  devicesInFlightSeq = 0
+  devicesInFlightPromise = null
+  devicesLoading.value = false
+  if (clearList) {
+    devices.value = []
+  }
+}
+
 function syncFormDefaultsFromLoaded(st: SyncStatus, loadedCfg: AppConfig | null) {
   if (!serverInput.value) {
     serverInput.value = st.serverUrl || loadedCfg?.syncServerUrl || ''
@@ -179,19 +243,42 @@ function syncFormDefaultsFromLoaded(st: SyncStatus, loadedCfg: AppConfig | null)
 }
 
 function applySyncStatus(next: SyncStatus) {
+  const prevKey = accountKeyOf(syncStatus.value)
+  const nextMode = resolveViewMode(next)
   syncStatus.value = next
   syncFormDefaultsFromLoaded(next, cfg.value)
+
+  if (nextMode !== 'unauth') {
+    passwordInput.value = ''
+    switchConfirmInfo.value = null
+  }
+  if (nextMode !== 'expired') {
+    reauthPassword.value = ''
+  }
+  if (nextMode !== 'vault') {
+    initPass.value = ''
+    initConfirm.value = ''
+    unlockPass.value = ''
+    clearResetVaultInputs()
+  }
+  if (nextMode !== 'panel') {
+    clearChangePassInputs()
+    editingDeviceId.value = ''
+    editingDeviceName.value = ''
+  }
+
   if (!next.userId || next.state === 'auth_expired') {
-    loadedDevicesAccountKey = ''
-    if (!next.userId) {
-      devices.value = []
-    }
+    resetDeviceFetchState(!next.userId)
     return
   }
-  const key = `${next.serverUrl}|${next.userId}`
-  if (key !== loadedDevicesAccountKey) {
-    loadedDevicesAccountKey = key
-    void refreshDevices()
+
+  const key = accountKeyOf(next)
+  if (prevKey && prevKey !== key) {
+    resetDeviceFetchState(true)
+  }
+
+  if (isAutoDeviceFetchEligible(next) && key !== loadedDevicesAccountKey) {
+    void refreshDevices({ force: false })
   }
 }
 
@@ -202,34 +289,71 @@ async function refreshSyncStatus() {
   applySyncStatus(latest)
 }
 
-async function refreshConfig() {
+async function refreshConfig(): Promise<AppConfig | null> {
   const seq = ++cfgSeq
   const latest = await props.api.getConfig()
-  if (unmounted || seq !== cfgSeq || !latest) return
+  if (unmounted || seq !== cfgSeq || !latest) return null
   const norm = normalizeConfig(latest)
   cfg.value = norm
   syncFormDefaultsFromLoaded(syncStatus.value, norm)
+  return norm
 }
 
-async function refreshDevices() {
-  const st = syncStatus.value
-  if (!st.userId || st.state === 'auth_expired') return
-  const seq = ++devicesSeq
-  devicesLoading.value = true
-  try {
-    const list = await props.api.listSyncDevices()
-    if (unmounted || seq !== devicesSeq) return
-    devices.value = list ?? []
-  } catch {
-    // 设备列表拉取失败（如暂时离线）不阻断主面板其他配置项交互
-  } finally {
-    if (!unmounted && seq === devicesSeq) {
-      devicesLoading.value = false
-    }
+async function refreshAndEmitConfig() {
+  const fresh = await refreshConfig()
+  if (fresh && !unmounted) {
+    emit('configUpdated', fresh)
   }
 }
 
-async function loadInitial(forceDevices = false) {
+function refreshDevices(opts: { force?: boolean; afterMutation?: boolean } = {}): Promise<void> {
+  const { force = false, afterMutation = false } = opts
+  const st = syncStatus.value
+  if (!st.userId || st.state === 'auth_expired') {
+    return Promise.resolve()
+  }
+  const key = accountKeyOf(st)
+
+  if (!afterMutation && devicesInFlightPromise && devicesInFlightKey === key) {
+    return devicesInFlightPromise
+  }
+  if (!force && !afterMutation && key === loadedDevicesAccountKey) {
+    return Promise.resolve()
+  }
+
+  const seq = ++devicesSeq
+  devicesLoading.value = true
+  devicesInFlightKey = key
+  devicesInFlightSeq = seq
+
+  const reqPromise = (async () => {
+    try {
+      const list = await props.api.listSyncDevices()
+      if (unmounted || seq !== devicesSeq) return
+      devices.value = list ?? []
+      loadedDevicesAccountKey = key
+    } catch {
+      if (!unmounted && seq === devicesSeq) {
+        loadedDevicesAccountKey = ''
+      }
+      // 设备列表拉取失败（如暂时离线）不阻断主面板其他配置项交互
+    } finally {
+      if (devicesInFlightSeq === seq) {
+        devicesInFlightKey = ''
+        devicesInFlightSeq = 0
+        devicesInFlightPromise = null
+      }
+      if (!unmounted && seq === devicesSeq) {
+        devicesLoading.value = false
+      }
+    }
+  })()
+
+  devicesInFlightPromise = reqPromise
+  return reqPromise
+}
+
+async function loadInitial() {
   const myStatusSeq = ++statusSeq
   const myCfgSeq = ++cfgSeq
   try {
@@ -242,9 +366,6 @@ async function loadInitial(forceDevices = false) {
       cfg.value = normalizeConfig(loadedCfg)
     }
     if (myStatusSeq === statusSeq && loadedStatus) {
-      if (forceDevices) {
-        loadedDevicesAccountKey = ''
-      }
       applySyncStatus(loadedStatus)
     }
   } catch (err) {
@@ -253,12 +374,14 @@ async function loadInitial(forceDevices = false) {
 }
 
 function switchAuthMode(mode: 'login' | 'register') {
+  if (busy.value) return
   authMode.value = mode
   switchConfirmInfo.value = null
   errorMsg.value = ''
 }
 
 async function onSubmitAuth(forceClearLocal = false) {
+  if (busy.value) return
   const serverUrl = serverInput.value.trim()
   const username = usernameInput.value.trim()
   const password = passwordInput.value
@@ -267,6 +390,7 @@ async function onSubmitAuth(forceClearLocal = false) {
     return
   }
 
+  const isRegister = authMode.value === 'register'
   busy.value = true
   errorMsg.value = ''
   try {
@@ -284,7 +408,7 @@ async function onSubmitAuth(forceClearLocal = false) {
       username,
       password,
     }
-    if (authMode.value === 'register') {
+    if (isRegister) {
       if (inviteCodeInput.value.trim()) {
         payload.inviteCode = inviteCodeInput.value.trim()
       }
@@ -296,23 +420,18 @@ async function onSubmitAuth(forceClearLocal = false) {
       payload.clearLocalOnSwitch = true
     }
 
-    const nextStatus =
-      authMode.value === 'register'
-        ? await props.api.syncRegister(payload)
-        : await props.api.syncLogin(payload)
+    const nextStatus = isRegister
+      ? await props.api.syncRegister(payload)
+      : await props.api.syncLogin(payload)
     if (unmounted) return
 
     ++statusSeq
     switchConfirmInfo.value = null
     passwordInput.value = ''
     inviteCodeInput.value = ''
-    loadedDevicesAccountKey = ''
     applySyncStatus(nextStatus)
-    await refreshConfig()
-    if (cfg.value) {
-      emit('configUpdated', cfg.value)
-    }
-    showNotice(authMode.value === 'register' ? '注册成功，请设置同步主密码' : '登录成功')
+    await refreshAndEmitConfig()
+    showNotice(isRegister ? '注册成功，请设置同步主密码' : '登录成功')
   } catch (err) {
     showError(err)
   } finally {
@@ -323,6 +442,7 @@ async function onSubmitAuth(forceClearLocal = false) {
 }
 
 async function onReauthenticate() {
+  if (busy.value) return
   if (!reauthPassword.value) {
     showError('请输入账号登录密码')
     return
@@ -338,12 +458,8 @@ async function onReauthenticate() {
     if (unmounted) return
     ++statusSeq
     reauthPassword.value = ''
-    loadedDevicesAccountKey = ''
     applySyncStatus(nextStatus)
-    await refreshConfig()
-    if (cfg.value) {
-      emit('configUpdated', cfg.value)
-    }
+    await refreshAndEmitConfig()
     showNotice('已恢复登录会话')
   } catch (err) {
     showError(err)
@@ -355,28 +471,20 @@ async function onReauthenticate() {
 }
 
 async function onLogout() {
+  if (busy.value) return
   busy.value = true
   errorMsg.value = ''
   try {
     const nextStatus = await props.api.syncLogout()
     if (unmounted) return
     ++statusSeq
-    reauthPassword.value = ''
-    initPass.value = ''
-    initConfirm.value = ''
-    unlockPass.value = ''
-    resetPass.value = ''
-    resetConfirm.value = ''
-    showResetBox.value = false
-    showChangePass.value = false
+    clearSensitiveInputs()
+    inviteCodeInput.value = ''
     editingDeviceId.value = ''
-    loadedDevicesAccountKey = ''
-    devices.value = []
+    editingDeviceName.value = ''
+    resetDeviceFetchState(true)
     applySyncStatus(nextStatus)
-    await refreshConfig()
-    if (cfg.value) {
-      emit('configUpdated', cfg.value)
-    }
+    await refreshAndEmitConfig()
     showNotice('已退出登录')
   } catch (err) {
     showError(err)
@@ -388,6 +496,7 @@ async function onLogout() {
 }
 
 async function onInitVault() {
+  if (busy.value) return
   if (!initPass.value) {
     showError('请输入端到端同步主密码')
     return
@@ -404,7 +513,6 @@ async function onInitVault() {
     ++statusSeq
     initPass.value = ''
     initConfirm.value = ''
-    loadedDevicesAccountKey = ''
     applySyncStatus(nextStatus)
     showNotice('已初始化零知识加密保险库')
   } catch (err) {
@@ -417,6 +525,7 @@ async function onInitVault() {
 }
 
 async function onUnlockVault() {
+  if (busy.value) return
   if (!unlockPass.value) {
     showError('请输入端到端同步主密码')
     return
@@ -428,8 +537,7 @@ async function onUnlockVault() {
     if (unmounted) return
     ++statusSeq
     unlockPass.value = ''
-    showResetBox.value = false
-    loadedDevicesAccountKey = ''
+    clearResetVaultInputs()
     applySyncStatus(nextStatus)
     showNotice('已解锁加密保险库')
   } catch (err) {
@@ -442,6 +550,7 @@ async function onUnlockVault() {
 }
 
 async function onResetVault() {
+  if (busy.value) return
   if (!resetPass.value) {
     showError('请输入新的同步主密码')
     return
@@ -456,10 +565,7 @@ async function onResetVault() {
     const nextStatus = await props.api.syncResetVault(resetPass.value)
     if (unmounted) return
     ++statusSeq
-    resetPass.value = ''
-    resetConfirm.value = ''
-    showResetBox.value = false
-    loadedDevicesAccountKey = ''
+    clearResetVaultInputs()
     applySyncStatus(nextStatus)
     showNotice('云端保险库已重置并重新建立加密同步')
   } catch (err) {
@@ -486,8 +592,8 @@ async function onUpdateSyncConfig() {
     const norm = normalizeConfig(updated)
     if (seq === cfgSeq) {
       cfg.value = norm
+      emit('configUpdated', norm)
     }
-    emit('configUpdated', norm)
     await refreshSyncStatus()
     showNotice('已更新同步设置')
   } catch (err) {
@@ -497,6 +603,7 @@ async function onUpdateSyncConfig() {
 }
 
 async function onTriggerSyncNow() {
+  if (busy.value) return
   busy.value = true
   errorMsg.value = ''
   try {
@@ -516,6 +623,7 @@ async function onTriggerSyncNow() {
 }
 
 async function onChangePassphrase() {
+  if (busy.value) return
   if (!oldPass.value || !newPass.value) {
     showError('请填写当前同步主密码与新同步主密码')
     return
@@ -529,10 +637,7 @@ async function onChangePassphrase() {
   try {
     await props.api.syncChangePassphrase(oldPass.value, newPass.value)
     if (unmounted) return
-    oldPass.value = ''
-    newPass.value = ''
-    confirmNewPass.value = ''
-    showChangePass.value = false
+    clearChangePassInputs()
     showNotice('同步主密码已更新')
   } catch (err) {
     showError(err)
@@ -544,16 +649,19 @@ async function onChangePassphrase() {
 }
 
 function startRenameDevice(dev: DeviceInfo) {
+  if (busy.value) return
   editingDeviceId.value = dev.deviceId
   editingDeviceName.value = dev.deviceName
 }
 
 function cancelRenameDevice() {
+  if (busy.value) return
   editingDeviceId.value = ''
   editingDeviceName.value = ''
 }
 
 async function saveRenameDevice(dev: DeviceInfo) {
+  if (busy.value) return
   const trimmed = editingDeviceName.value.trim()
   if (!trimmed) {
     showError('设备名称不能为空')
@@ -566,12 +674,9 @@ async function saveRenameDevice(dev: DeviceInfo) {
     if (unmounted) return
     editingDeviceId.value = ''
     editingDeviceName.value = ''
-    await refreshDevices()
+    await refreshDevices({ force: true, afterMutation: true })
     if (dev.isCurrent) {
-      await refreshConfig()
-      if (cfg.value) {
-        emit('configUpdated', cfg.value)
-      }
+      await refreshAndEmitConfig()
     }
     showNotice('设备名称已更新')
   } catch (err) {
@@ -584,12 +689,13 @@ async function saveRenameDevice(dev: DeviceInfo) {
 }
 
 async function onRevokeDevice(dev: DeviceInfo) {
+  if (busy.value) return
   busy.value = true
   errorMsg.value = ''
   try {
     await props.api.revokeSyncDevice(dev.deviceId)
     if (unmounted) return
-    await refreshDevices()
+    await refreshDevices({ force: true, afterMutation: true })
     showNotice(`已移除设备 ${dev.deviceName}`)
   } catch (err) {
     showError(err)
@@ -618,14 +724,25 @@ onMounted(() => {
     }),
     props.api.onEvent('settings:shown', () => {
       if (unmounted) return
-      void loadInitial(true)
+      if (!devicesInFlightPromise) {
+        loadedDevicesAccountKey = ''
+      }
+      void loadInitial()
+    }),
+    props.api.onEvent('settings:hidden', () => {
+      if (unmounted) return
+      clearSensitiveInputs()
+      editingDeviceId.value = ''
+      editingDeviceName.value = ''
+      errorMsg.value = ''
     }),
   )
-  void loadInitial(true)
+  void loadInitial()
 })
 
 onUnmounted(() => {
   unmounted = true
+  clearSensitiveInputs()
   if (noticeTimer) {
     clearTimeout(noticeTimer)
     noticeTimer = null
@@ -949,7 +1066,7 @@ onUnmounted(() => {
             type="button"
             data-testid="sync-vault-reset-toggle"
             class="text-[11px] text-neutral-500 hover:text-red-600 dark:hover:text-red-400 underline"
-            @click="showResetBox = !showResetBox"
+            @click="toggleResetVaultBox"
           >
             忘记同步密码？重置云端保险库
           </button>
@@ -997,7 +1114,7 @@ onUnmounted(() => {
                 data-testid="sync-vault-reset-cancel"
                 :disabled="busy"
                 class="px-3 py-1.5 rounded-lg bg-neutral-200 dark:bg-neutral-700"
-                @click="showResetBox = false"
+                @click="clearResetVaultInputs"
               >
                 取消
               </button>
@@ -1199,7 +1316,7 @@ onUnmounted(() => {
               data-testid="sync-change-pass-cancel"
               :disabled="busy"
               class="px-3 py-1.5 rounded-lg bg-neutral-200 dark:bg-neutral-700"
-              @click="showChangePass = false"
+              @click="clearChangePassInputs"
             >
               取消
             </button>
@@ -1219,7 +1336,7 @@ onUnmounted(() => {
             data-testid="sync-devices-refresh"
             :disabled="devicesLoading"
             class="text-[11px] text-blue-600 dark:text-blue-400 hover:underline disabled:opacity-50"
-            @click="refreshDevices"
+            @click="refreshDevices({ force: true })"
           >
             {{ devicesLoading ? '刷新中...' : '刷新列表' }}
           </button>
