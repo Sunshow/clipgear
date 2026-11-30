@@ -177,6 +177,7 @@ type Engine struct {
 	localChangeCh   chan struct{}
 	pokeWakeCh      chan struct{}
 	wsEventCh       chan struct{}
+	wsWakeBackoffCh chan struct{}
 	cfgChangeCh     chan struct{}
 	immediateWakeCh chan struct{}
 	manualReqCh     chan manualSyncRequest
@@ -218,6 +219,7 @@ func NewEngine(
 		localChangeCh:   make(chan struct{}, 1),
 		pokeWakeCh:      make(chan struct{}, 1),
 		wsEventCh:       make(chan struct{}, 1),
+		wsWakeBackoffCh: make(chan struct{}, 1),
 		cfgChangeCh:     make(chan struct{}, 1),
 		immediateWakeCh: make(chan struct{}, 1),
 		manualReqCh:     make(chan manualSyncRequest, 16),
@@ -561,6 +563,10 @@ func (e *Engine) reconcileWS() {
 
 	if e.wsCancel != nil && e.wsGen == e.gen {
 		e.mu.Unlock()
+		select {
+		case e.wsWakeBackoffCh <- struct{}{}:
+		default:
+		}
 		return
 	}
 
@@ -747,9 +753,16 @@ func (e *Engine) authenticateSession(ctx context.Context, input model.SyncAuthIn
 	}
 
 	e.stopWS()
-	e.blobTransfer.ClearPrefetchQueue()
 
 	e.cycleMu.Lock()
+	// 先递增会话代数并排他冲刷后台单飞提交栅栏，确保旧账号进行中的下载绝不可能在清盘后写入新会话磁盘或数据库。
+	e.mu.Lock()
+	e.gen++
+	newGen := e.gen
+	e.keyRing = nil
+	e.mu.Unlock()
+	e.blobTransfer.ClearSessionState()
+
 	oldCfg := e.cfgMgr.Get()
 	if switchedByUID && oldCfg.SyncUserID != "" && e.creds != nil {
 		_ = e.creds.DeleteSecret(platform.FormatCredentialAccount(oldCfg.SyncServerURL, oldCfg.SyncUserID))
@@ -807,8 +820,6 @@ func (e *Engine) authenticateSession(ctx context.Context, input model.SyncAuthIn
 	}
 
 	e.mu.Lock()
-	e.gen++
-	newGen := e.gen
 	e.vaultMeta = authResp.Vault
 	e.keyRing = restoredKR
 	e.usedBytes = authResp.UsedBytes
@@ -853,12 +864,23 @@ func (e *Engine) Logout(ctx context.Context) (*model.SyncStatus, error) {
 	defer e.sessionOpMu.Unlock()
 
 	e.stopWS()
-	e.blobTransfer.ClearPrefetchQueue()
+
+	e.mu.RLock()
+	prevGen := e.gen
+	prevCircuit := e.circuit
+	e.mu.RUnlock()
 
 	authSnap := e.client.snapshotAuth()
 	cfg := e.cfgMgr.Get()
 	serverURL := platform.NormalizeServerURL(cfg.SyncServerURL)
 	userID := strings.TrimSpace(cfg.SyncUserID)
+
+	// 在清空客户端凭据前尽最大努力执行带自动 RefreshToken 续期的服务端注销，确保冷启动或 AccessToken 过期后退登也能吊销云端设备记录。
+	if prevCircuit != circuitAuthExpired && authSnap.serverURL != "" && (authSnap.accessToken != "" || authSnap.refreshToken != "") {
+		logoutCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		_ = e.client.Logout(logoutCtx, prevGen)
+		cancel()
+	}
 
 	e.cycleMu.Lock()
 	e.mu.Lock()
@@ -874,6 +896,8 @@ func (e *Engine) Logout(ctx context.Context) (*model.SyncStatus, error) {
 	e.lastPulledSeq = 0
 	e.lastSyncAt = 0
 	e.mu.Unlock()
+
+	e.blobTransfer.ClearSessionState()
 
 	e.pokeMu.Lock()
 	e.maxSeenPokeSeq = 0
@@ -898,12 +922,6 @@ func (e *Engine) Logout(ctx context.Context) (*model.SyncStatus, error) {
 		return nil, err
 	}
 	e.cycleMu.Unlock()
-
-	if authSnap.serverURL != "" && authSnap.accessToken != "" {
-		logoutCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		_ = e.client.LogoutWithToken(logoutCtx, authSnap.serverURL, authSnap.accessToken)
-		cancel()
-	}
 
 	e.emitStatusAsync()
 	return e.GetStatus(ctx)
@@ -1237,6 +1255,7 @@ func (e *Engine) ResetVault(ctx context.Context, newPassphrase string) (*model.S
 		e.state = model.SyncStateDisabled
 	}
 	e.mu.Unlock()
+	e.blobTransfer.ClearSessionState()
 
 	e.pokeMu.Lock()
 	e.maxSeenPokeSeq = 0

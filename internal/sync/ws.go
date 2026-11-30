@@ -119,7 +119,7 @@ func (e *Engine) runWSLoop(wsCtx context.Context, gen uint64, serverURL string) 
 				return
 			}
 			e.onWSDisconnected(gen, tokErr)
-			if !sleepWithContext(wsCtx, computeJitteredBackoff(e.wsBaseBackoff, e.wsMaxBackoff, attempt)) {
+			if !e.sleepWSBackoff(wsCtx, computeJitteredBackoff(e.wsBaseBackoff, e.wsMaxBackoff, attempt)) {
 				return
 			}
 			attempt++
@@ -150,7 +150,7 @@ func (e *Engine) runWSLoop(wsCtx context.Context, gen uint64, serverURL string) 
 						return
 					}
 					e.onWSDisconnected(gen, refErr)
-					if !sleepWithContext(wsCtx, computeJitteredBackoff(e.wsBaseBackoff, e.wsMaxBackoff, attempt)) {
+					if !e.sleepWSBackoff(wsCtx, computeJitteredBackoff(e.wsBaseBackoff, e.wsMaxBackoff, attempt)) {
 						return
 					}
 					attempt++
@@ -171,7 +171,7 @@ func (e *Engine) runWSLoop(wsCtx context.Context, gen uint64, serverURL string) 
 						return
 					}
 					e.onWSDisconnected(gen, dialErr)
-					if !sleepWithContext(wsCtx, computeJitteredBackoff(e.wsBaseBackoff, e.wsMaxBackoff, attempt)) {
+					if !e.sleepWSBackoff(wsCtx, computeJitteredBackoff(e.wsBaseBackoff, e.wsMaxBackoff, attempt)) {
 						return
 					}
 					attempt++
@@ -179,7 +179,7 @@ func (e *Engine) runWSLoop(wsCtx context.Context, gen uint64, serverURL string) 
 				}
 			} else {
 				e.onWSDisconnected(gen, dialErr)
-				if !sleepWithContext(wsCtx, computeJitteredBackoff(e.wsBaseBackoff, e.wsMaxBackoff, attempt)) {
+				if !e.sleepWSBackoff(wsCtx, computeJitteredBackoff(e.wsBaseBackoff, e.wsMaxBackoff, attempt)) {
 					return
 				}
 				attempt++
@@ -249,7 +249,7 @@ func (e *Engine) readWSConn(wsCtx context.Context, gen uint64, conn *websocket.C
 	}
 }
 
-func sleepWithContext(ctx context.Context, d time.Duration) bool {
+func (e *Engine) sleepWSBackoff(ctx context.Context, d time.Duration) bool {
 	if d <= 0 {
 		return ctx.Err() == nil
 	}
@@ -258,6 +258,8 @@ func sleepWithContext(ctx context.Context, d time.Duration) bool {
 	select {
 	case <-ctx.Done():
 		return false
+	case <-e.wsWakeBackoffCh:
+		return ctx.Err() == nil
 	case <-timer.C:
 		return true
 	}

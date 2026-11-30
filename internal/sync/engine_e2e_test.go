@@ -40,9 +40,10 @@ import (
 )
 
 type netGate struct {
-	offline atomic.Bool
-	mu      stdsync.Mutex
-	conns   map[net.Conn]struct{}
+	offline        atomic.Bool
+	failNextS3Gets atomic.Int32
+	mu             stdsync.Mutex
+	conns          map[net.Conn]struct{}
 }
 
 func newNetGate() *netGate {
@@ -83,6 +84,26 @@ func (g *netGate) SetOffline(down bool) {
 	}
 }
 
+type gatedRoundTripper struct {
+	base http.RoundTripper
+	gate *netGate
+}
+
+func (rt *gatedRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/objects/") {
+		for {
+			rem := rt.gate.failNextS3Gets.Load()
+			if rem <= 0 {
+				break
+			}
+			if rt.gate.failNextS3Gets.CompareAndSwap(rem, rem-1) {
+				return nil, errors.New("simulated transient s3 get failure")
+			}
+		}
+	}
+	return rt.base.RoundTrip(r)
+}
+
 func (g *netGate) newHTTPClient() *http.Client {
 	dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
 	tr := &http.Transport{
@@ -108,7 +129,7 @@ func (g *netGate) newHTTPClient() *http.Client {
 			return &trackedConn{Conn: conn, gate: g}, nil
 		},
 	}
-	return &http.Client{Transport: tr}
+	return &http.Client{Transport: &gatedRoundTripper{base: tr, gate: g}}
 }
 
 type statusRecorderWriter struct {
@@ -962,13 +983,15 @@ func TestSyncE2E_DualPasswordVault_AllFormats_LazyLargeBlob_AndZeroWasteCounters
 	}()
 	syncWG.Wait()
 
-	// 允许跨 ID 对称合并生成的败出方墓碑再完成一轮收敛
-	waitForCondition(t, 6*time.Second, "both A and B converge on surviving min(idA, idB)", func() bool {
-		_, _ = clientA.engine.TriggerSyncNow(ctx)
-		_, _ = clientB.engine.TriggerSyncNow(ctx)
+	// 仅依赖 WS 重连与 poke 自动串联 Pull -> 对称碰撞墓碑入队 -> 自动当轮 Push -> 对端 WS poke 自动收敛（不在 waitForCondition 中轮询 TriggerSyncNow！）
+	waitForCondition(t, 6*time.Second, "both A and B automatically converge on surviving min(idA, idB) and drain outbox via WS poke", func() bool {
 		remA := findItemBySnippet(clientA, dupOfflineText)
 		remB := findItemBySnippet(clientB, dupOfflineText)
-		return len(remA) == 1 && len(remB) == 1 && remA[0] == expectedWinnerID && remB[0] == expectedWinnerID
+		outA, _ := clientA.store.CountOutbox(ctx)
+		outB, _ := clientB.store.CountOutbox(ctx)
+		return len(remA) == 1 && len(remB) == 1 &&
+			remA[0] == expectedWinnerID && remB[0] == expectedWinnerID &&
+			outA == 0 && outB == 0
 	})
 
 	// 7. 模拟服务端清理未引用 sync_blobs 后客户端重推遇到 400 ERR_MISSING_BLOB，验证自动清除本地 synced_blobs 补传自愈成功
@@ -1516,5 +1539,328 @@ func TestSyncE2E_ColdRestart_RefreshSingleflight_WSVaultReset_AndSnapshotReconci
 	}
 	if _, err := restartedEngine.TriggerSyncNow(ctx); err != nil {
 		t.Fatalf("TriggerSyncNow on B after v2 unlock: %v", err)
+	}
+}
+
+func TestSyncE2E_SpecReviewRegressions(t *testing.T) {
+	srv := newSyncTestServer(t)
+	clientA := newDesktopTestClient(t, "A", "dev-a")
+	clientB := newDesktopTestClient(t, "B", "dev-b")
+	ctx := context.Background()
+	sourceApp := platform.AppInfo{BundleID: "com.apple.Notes", Name: "Notes"}
+
+	regA, err := clientA.engine.Register(ctx, model.SyncAuthInput{
+		ServerURL:  srv.httpSrv.URL,
+		Username:   "dave",
+		Password:   "dave-pass-123",
+		DeviceName: "Dave Primary",
+	})
+	if err != nil {
+		t.Fatalf("Register dave: %v", err)
+	}
+	if _, err := clientA.engine.InitVault(ctx, "dave-vault-secret"); err != nil {
+		t.Fatalf("InitVault dave: %v", err)
+	}
+
+	if _, err := clientB.engine.Login(ctx, model.SyncAuthInput{
+		ServerURL:  srv.httpSrv.URL,
+		Username:   "dave",
+		Password:   "dave-pass-123",
+		DeviceName: "Dave Secondary",
+	}); err != nil {
+		t.Fatalf("Login dave on B: %v", err)
+	}
+	if _, err := clientB.engine.UnlockVault(ctx, "dave-vault-secret"); err != nil {
+		t.Fatalf("UnlockVault dave on B: %v", err)
+	}
+
+	waitForCondition(t, 5*time.Second, "A and B idle on WS hub", func() bool {
+		stA, _ := clientA.engine.GetStatus(ctx)
+		stB, _ := clientB.engine.GetStatus(ctx)
+		return srv.wsHub.ActiveDeviceCount(regA.UserID) == 2 &&
+			stA != nil && stA.State == model.SyncStateIdle &&
+			stB != nil && stB.State == model.SyncStateIdle
+	})
+
+	// 1. [Issue 1] 纯空闲态收到 WS poke 触发跨 ID 对称去重时，自动串联当轮 Push 清空败出方墓碑（零手动干预）
+	clientA.gate.SetOffline(true)
+	if err := clientA.hist.Ingest(ctx, capture.IngestPayload{
+		PrimaryType: model.TypeText,
+		PlainText:   "idle-ws-poke-symmetric-dedup",
+		SourceApp:   sourceApp,
+	}); err != nil {
+		t.Fatalf("offline ingest on A: %v", err)
+	}
+	time.Sleep(5 * time.Millisecond)
+	// B 在线但暂缓推送或让 B 先离线写入同文后保持 B 在线空闲、由 A 上线推送发 poke 唤醒空闲态 B
+	clientB.gate.SetOffline(true)
+	if err := clientB.hist.Ingest(ctx, capture.IngestPayload{
+		PrimaryType: model.TypeText,
+		PlainText:   "idle-ws-poke-symmetric-dedup",
+		SourceApp:   sourceApp,
+	}); err != nil {
+		t.Fatalf("offline ingest on B: %v", err)
+	}
+	// 先让 B 恢复网络完成自身上线同步并回到完全空闲态（pendingPush == false）
+	clientB.gate.SetOffline(false)
+	if _, err := clientB.engine.TriggerSyncNow(ctx); err != nil {
+		t.Fatalf("B initial online push: %v", err)
+	}
+	waitForCondition(t, 3*time.Second, "B idle with 0 outbox", func() bool {
+		cnt, _ := clientB.store.CountOutbox(ctx)
+		st, _ := clientB.engine.GetStatus(ctx)
+		return cnt == 0 && st != nil && st.State == model.SyncStateIdle && srv.wsHub.ActiveDeviceCount(regA.UserID) >= 1
+	})
+	// 现在恢复 A 上线推送，观察纯靠 WS poke 唤醒空闲端自动收敛至同一 min ID 且双端 Outbox 归零
+	clientA.gate.SetOffline(false)
+	if _, err := clientA.engine.TriggerSyncNow(ctx); err != nil {
+		t.Fatalf("A online push: %v", err)
+	}
+	waitForCondition(t, 5*time.Second, "idle B woken by WS poke converges and drains outbox to 0 without manual trigger", func() bool {
+		outA, _ := clientA.store.CountOutbox(ctx)
+		outB, _ := clientB.store.CountOutbox(ctx)
+		if outA != 0 || outB != 0 {
+			return false
+		}
+		resA, _ := clientA.hist.ListItems(ctx, model.ListQuery{Filter: model.FilterAll, Keyword: "idle-ws-poke-symmetric-dedup", Limit: 10})
+		resB, _ := clientB.hist.ListItems(ctx, model.ListQuery{Filter: model.FilterAll, Keyword: "idle-ws-poke-symmetric-dedup", Limit: 10})
+		return len(resA.Items) == 1 && len(resB.Items) == 1 && resA.Items[0].ID == resB.Items[0].ID
+	})
+
+	// 2. [Issue 3] 远端游标已推进后 DownloadThumbnails 遇瞬时 S3 错误，后续退避重试自动补下缩略图并置 thumbReady=true
+	if _, err := clientB.cfgMgr.Update(func(c *config.AppConfig) error {
+		c.AutoPrefetchMaxMB = 0
+		return nil
+	}); err != nil {
+		t.Fatalf("disable prefetch on B: %v", err)
+	}
+	clientB.engine.OnConfigChanged()
+	clientB.gate.failNextS3Gets.Store(1) // 令首次缩略图 S3 GET 失败（此时 PullChanges 游标已落库推进）
+
+	thumbTestPNG := makeDeterministicPNG(t, 200, 160, 55)
+	if err := clientA.hist.Ingest(ctx, capture.IngestPayload{
+		PrimaryType:   model.TypeImage,
+		RawImageBytes: thumbTestPNG,
+		SourceApp:     sourceApp,
+	}); err != nil {
+		t.Fatalf("ingest thumbTestPNG on A: %v", err)
+	}
+
+	var thumbRetryHash, thumbRetryID string
+	imgsA, _ := clientA.hist.ListItems(ctx, model.ListQuery{Filter: model.FilterImage, Limit: 10})
+	if len(imgsA.Items) > 0 {
+		thumbRetryID = imgsA.Items[0].ID
+		thumbRetryHash = extractBlobHashFromMeta(imgsA.Items[0].PreviewMeta)
+	}
+	if thumbRetryHash == "" {
+		t.Fatalf("expected image item on A")
+	}
+
+	waitForCondition(t, 6*time.Second, "B automatically retries failed thumbnail after cursor advance and marks thumbReady", func() bool {
+		detailB, err := clientB.hist.GetItemDetail(ctx, thumbRetryID)
+		if err != nil || !isThumbReadyInMeta(detailB.PreviewMeta) {
+			return false
+		}
+		st, statErr := os.Stat(clientB.blobs.ThumbPath(thumbRetryHash))
+		return statErr == nil && st.Size() > 0
+	})
+
+	// 3. [Issue 2] 混合批次（就绪文本 + 处于 <3000ms 宽限期且永不生成缩略图的异常图片）：
+	//    就绪文本先行推送后不丢弃调度定时器，宽限期届满自动放行推送原图且 Outbox 归零
+	rawImgBytes := makeDeterministicPNG(t, 64, 64, 91)
+	rawHash, rawSz, err := clientA.blobs.PutBytes(rawImgBytes)
+	if err != nil {
+		t.Fatalf("PutBytes raw image: %v", err)
+	}
+	unreadyID, _ := model.NewID()
+	// 设置 NowMs = 当前 - 2300ms，使初始处于 <3000ms 缩略图等待窗口，约 700ms 后自动过窗放行
+	almostExpiredMs := time.Now().UnixMilli() - 2300
+	if _, _, err := clientA.store.UpsertClipItem(ctx, store.UpsertRecord{
+		ID:            unreadyID,
+		ContentHash:   "img-grace-" + unreadyID,
+		PrimaryType:   model.TypeImage,
+		PlainText:     "",
+		ByteSize:      rawSz,
+		PreviewMeta:   fmt.Sprintf(`{"blobHash":%q,"thumbReady":false,"width":64,"height":64,"format":"png"}`, rawHash),
+		SourceAppID:   sourceApp.BundleID,
+		SourceAppName: sourceApp.Name,
+		DeviceID:      clientA.deviceID,
+		NowMs:         almostExpiredMs,
+		Formats: []store.FormatRecord{{
+			UTIType:  "public.png",
+			ByteSize: rawSz,
+			BlobHash: rawHash,
+		}},
+	}); err != nil {
+		t.Fatalf("UpsertClipItem unready image: %v", err)
+	}
+	// 同时写入一条立即可推的普通文本，构成 0 < len(candidates) < MaxPushBatchSize 混合批次
+	if err := clientA.hist.Ingest(ctx, capture.IngestPayload{
+		PrimaryType: model.TypeText,
+		PlainText:   "companion-ready-text-item",
+		SourceApp:   sourceApp,
+	}); err != nil {
+		t.Fatalf("ingest companion text: %v", err)
+	}
+
+	waitForCondition(t, 5*time.Second, "unready image automatically pushed after 3s grace window without manual trigger", func() bool {
+		outA, _ := clientA.store.CountOutbox(ctx)
+		if outA != 0 {
+			return false
+		}
+		_, _, err := clientB.store.GetItemByID(ctx, unreadyID)
+		return err == nil
+	})
+
+	// 4. [Issue 4] 超过 100 条（跨多页）首次全量拉取时，即便本机 DeviceID 与云端历史写入设备相同，第 2 页仍完整拉回绝不漏数据
+	for i := 0; i < 110; i++ {
+		id, _ := model.NewID()
+		txt := fmt.Sprintf("bulk-multipage-item-%03d", i)
+		if _, _, err := clientA.store.UpsertClipItem(ctx, store.UpsertRecord{
+			ID:            id,
+			ContentHash:   model.HashText(txt),
+			PrimaryType:   model.TypeText,
+			PlainText:     txt,
+			CharCount:     len(txt),
+			ByteSize:      int64(len(txt)),
+			PreviewMeta:   "{}",
+			SourceAppID:   sourceApp.BundleID,
+			SourceAppName: sourceApp.Name,
+			DeviceID:      "dev-a",
+			NowMs:         time.Now().UnixMilli(),
+			Formats: []store.FormatRecord{{
+				UTIType:    "public.utf8-plain-text",
+				ByteSize:   int64(len(txt)),
+				InlineData: []byte(txt),
+			}},
+		}); err != nil {
+			t.Fatalf("seed bulk item %d: %v", i, err)
+		}
+	}
+	if _, err := clientA.engine.TriggerSyncNow(ctx); err != nil {
+		t.Fatalf("push 110+ items from A: %v", err)
+	}
+	totalOnResA, _ := clientA.hist.ListItems(ctx, model.ListQuery{Filter: model.FilterAll, Limit: 1, IncludeTotal: true})
+
+	// 停止旧 clientA 并在全新空目录以相同 DeviceID ("dev-a") 重新登录拉取全量多页数据
+	clientA.cancel()
+	clientA.engine.Wait()
+	clientA.hist.Wait()
+
+	reinstallA := newDesktopTestClient(t, "ReinstallA", "dev-a")
+	if _, err := reinstallA.engine.Login(ctx, model.SyncAuthInput{
+		ServerURL:  srv.httpSrv.URL,
+		Username:   "dave",
+		Password:   "dave-pass-123",
+		DeviceName: "Dave Reinstalled",
+	}); err != nil {
+		t.Fatalf("reinstallA Login: %v", err)
+	}
+	if _, err := reinstallA.engine.UnlockVault(ctx, "dave-vault-secret"); err != nil {
+		t.Fatalf("reinstallA UnlockVault: %v", err)
+	}
+	waitForCondition(t, 6*time.Second, "reinstallA with same DeviceID pulls all >110 items across multiple pages", func() bool {
+		res, err := reinstallA.hist.ListItems(ctx, model.ListQuery{Filter: model.FilterAll, Limit: 1, IncludeTotal: true})
+		return err == nil && res.TotalCount == totalOnResA.TotalCount && res.TotalCount >= 112
+	})
+
+	// 5. [Issue 5] 跨账号切换 ClearLocalOnSwitch=true 时，前账号仍在后台 DoChan 下载中的慢速 S3 对象完成后绝不落盘污染新账号
+	evaSeeder := newDesktopTestClient(t, "EvaSeed", "dev-eva-seed")
+	if _, err := evaSeeder.engine.Register(ctx, model.SyncAuthInput{
+		ServerURL:  srv.httpSrv.URL,
+		Username:   "eva",
+		Password:   "eva-pass-456",
+		DeviceName: "Eva Seed",
+	}); err != nil {
+		t.Fatalf("seed eva: %v", err)
+	}
+
+	srv.s3.SetGetDelay(180 * time.Millisecond)
+	shortCtx, shortCancel := context.WithTimeout(ctx, 10*time.Millisecond)
+	_, _ = clientB.blobs.GetBytesContext(shortCtx, thumbRetryHash) // 10ms 取消 callerCtx，底层 DoChan 继续跑 180ms
+	shortCancel()
+
+	// 在旧账号 dave 的后台 DoChan 仍在下载途中，立即切换登录 eva 并执行 ClearLocalOnSwitch=true 清盘
+	if _, err := clientB.engine.Login(ctx, model.SyncAuthInput{
+		ServerURL:          srv.httpSrv.URL,
+		Username:           "eva",
+		Password:           "eva-pass-456",
+		ClearLocalOnSwitch: true,
+	}); err != nil {
+		t.Fatalf("switch clientB to eva: %v", err)
+	}
+	// 等待旧 DoChan 完整跑完，断言旧账号明文文件与 synced_blobs 绝未写入新会话
+	time.Sleep(260 * time.Millisecond)
+	srv.s3.SetGetDelay(0)
+	bBytes, tBytes, err := clientB.blobs.DirSizes()
+	if err != nil || bBytes != 0 || tBytes != 0 {
+		t.Fatalf("stale DoChan polluted switched account disk: blobs=%d thumbs=%d err=%v", bBytes, tBytes, err)
+	}
+
+	// 6. [Issue 6] 冷启动且 SyncEnabled=false（内存中无 AccessToken、仅 Keychain 存有 RefreshToken）时调用 Logout()，
+	//    仍能通过自动刷新令牌完成服务端注销，从其他设备的在线设备列表中彻底移除
+	clientD := newDesktopTestClient(t, "D", "dev-d")
+	if _, err := clientD.engine.Login(ctx, model.SyncAuthInput{
+		ServerURL:  srv.httpSrv.URL,
+		Username:   "dave",
+		Password:   "dave-pass-123",
+		DeviceName: "Dave ColdLogout",
+	}); err != nil {
+		t.Fatalf("clientD Login: %v", err)
+	}
+	if _, err := clientD.cfgMgr.Update(func(c *config.AppConfig) error {
+		c.SyncEnabled = false
+		return nil
+	}); err != nil {
+		t.Fatalf("disable sync on D before cold restart: %v", err)
+	}
+	clientD.cancel()
+	clientD.engine.Wait()
+	clientD.hist.Wait()
+
+	coldGateD := newNetGate()
+	coldEngineD := gosync.NewEngine(
+		clientD.cfgMgr,
+		clientD.store,
+		clientD.blobs,
+		clientD.mockPlat,
+		clientD.clipboard,
+		clientD.bus,
+		gosync.WithKDFParams(crypto.FastTestKDFParams),
+		gosync.WithHTTPClient(coldGateD.newHTTPClient()),
+	)
+	dCtx2, dCancel2 := context.WithCancel(context.Background())
+	t.Cleanup(func() {
+		dCancel2()
+		coldEngineD.Wait()
+	})
+	coldEngineD.Start(dCtx2) // SyncEnabled=false 且 vault_locked：内存中 accessToken 为空！
+
+	devsBefore, err := reinstallA.engine.ListDevices(ctx)
+	if err != nil {
+		t.Fatalf("ListDevices before cold logout: %v", err)
+	}
+	hasDevDBefore := false
+	for _, dv := range devsBefore {
+		if dv.DeviceID == "dev-d" {
+			hasDevDBefore = true
+		}
+	}
+	if !hasDevDBefore {
+		t.Fatalf("expected dev-d to be active on server before cold logout, got %+v", devsBefore)
+	}
+
+	if _, err := coldEngineD.Logout(ctx); err != nil {
+		t.Fatalf("coldEngineD Logout: %v", err)
+	}
+
+	devsAfter, err := reinstallA.engine.ListDevices(ctx)
+	if err != nil {
+		t.Fatalf("ListDevices after cold logout: %v", err)
+	}
+	for _, dv := range devsAfter {
+		if dv.DeviceID == "dev-d" {
+			t.Fatalf("expected dev-d session to be revoked on server after cold-start Logout, still present in %+v", devsAfter)
+		}
 	}
 }

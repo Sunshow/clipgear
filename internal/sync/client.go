@@ -436,6 +436,10 @@ func (c *APIClient) Login(ctx context.Context, serverURL string, req syncproto.L
 	return &resp, nil
 }
 
+func (c *APIClient) Logout(ctx context.Context, gen uint64) error {
+	return c.doAuthedJSON(ctx, gen, http.MethodPost, "/api/v1/auth/logout", map[string]any{}, nil)
+}
+
 func (c *APIClient) LogoutWithToken(ctx context.Context, serverURL, accessToken string) error {
 	if serverURL == "" || accessToken == "" {
 		return nil

@@ -16,6 +16,7 @@ import (
 	"clipgear/internal/config"
 	"clipgear/internal/history"
 	"clipgear/internal/store"
+	"clipgear/pkg/crypto"
 	"clipgear/pkg/syncproto"
 )
 
@@ -45,6 +46,12 @@ type prefetchTask struct {
 	byteSize int64
 }
 
+type pendingThumbEntry struct {
+	gen   uint64
+	epoch int
+	thumb store.PendingThumbDownload
+}
+
 // BlobTransferManager 负责抗取消传染 singleflight 上传/下载去重、批量预签名与后台低优预取队列。
 type BlobTransferManager struct {
 	cfgMgr config.Manager
@@ -61,12 +68,17 @@ type BlobTransferManager struct {
 	stopped   bool
 	bgWG      *stdsync.WaitGroup
 
+	commitMu stdsync.RWMutex
+
 	downloadFlight singleflight.Group
 	uploadFlight   singleflight.Group
 
 	flightMu        stdsync.Mutex
 	inFlightDl      map[string]struct{}
 	presignGetCache map[string]cachedPresignURL
+
+	thumbMu       stdsync.Mutex
+	pendingThumbs map[string]pendingThumbEntry
 
 	prefetchMu     stdsync.Mutex
 	prefetchQueue  []prefetchTask
@@ -96,6 +108,7 @@ func newBlobTransferManager(
 		bgWG:            bgWG,
 		inFlightDl:      make(map[string]struct{}),
 		presignGetCache: make(map[string]cachedPresignURL),
+		pendingThumbs:   make(map[string]pendingThumbEntry),
 		prefetchQueued:  make(map[string]struct{}),
 		prefetchWakeCh:  make(chan struct{}, 1),
 	}
@@ -118,7 +131,7 @@ func (m *BlobTransferManager) markStopping() {
 	m.lifeMu.Lock()
 	m.stopped = true
 	m.lifeMu.Unlock()
-	m.ClearPrefetchQueue()
+	m.ClearSessionState()
 }
 
 func (m *BlobTransferManager) tryTrackBG() (context.Context, func(), bool) {
@@ -286,14 +299,24 @@ func (m *BlobTransferManager) DownloadBlob(
 			return nil, err
 		}
 
+		// 提交落盘与写入 synced_blobs 前加读锁二次核验当前会话代数与 epoch，
+		// 杜绝旧账号/旧 epoch 的后台单飞下载在账号切换清盘或保险库重置后污染新会话磁盘与数据库。
+		m.commitMu.RLock()
+		curr := m.getSession()
+		if curr.gen != sess.gen || curr.vaultEpoch != sess.vaultEpoch || curr.userID != sess.userID {
+			m.commitMu.RUnlock()
+			return nil, context.Canceled
+		}
 		if kind == syncproto.BlobKindBlob {
 			// 在 DoChan 内部直接原子落盘，即使所有调用方的 callerCtx 均已中途取消，后续粘贴/预览依然零网络直接命中本地缓存。
 			if _, _, putErr := m.blobs.PutBytes(plainBytes); putErr != nil {
+				m.commitMu.RUnlock()
 				return nil, putErr
 			}
 		}
-
 		_ = m.store.MarkBlobsSynced(dlCtx, sess.vaultEpoch, []string{blobID}, time.Now().UnixMilli())
+		m.commitMu.RUnlock()
+
 		return plainBytes, nil
 	})
 
@@ -317,13 +340,73 @@ func fileExistsNonEmpty(path string) bool {
 	return err == nil && !st.IsDir() && st.Size() > 0
 }
 
-// DownloadThumbnails 过滤本地已就绪或已在单飞中的缩略图，合并批量预签名后以最多 3 并发下载落盘并通知前端。
+func isPermanentThumbError(err error) bool {
+	if errors.Is(err, crypto.ErrDecryptionFailed) ||
+		errors.Is(err, crypto.ErrBlobHashMismatch) ||
+		errors.Is(err, crypto.ErrCiphertextTooShort) ||
+		errors.Is(err, crypto.ErrUnsupportedVersion) {
+		return true
+	}
+	if apiErr, ok := asAPIError(err); ok {
+		if apiErr.StatusCode == 404 || apiErr.Code == syncproto.ErrCodeMissingBlob {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *BlobTransferManager) mergeAndSnapshotPendingThumbs(
+	sess sessionSnapshot,
+	incoming []store.PendingThumbDownload,
+) []store.PendingThumbDownload {
+	m.thumbMu.Lock()
+	defer m.thumbMu.Unlock()
+
+	for id, entry := range m.pendingThumbs {
+		if entry.gen != sess.gen || entry.epoch != sess.vaultEpoch {
+			delete(m.pendingThumbs, id)
+		}
+	}
+	for _, t := range incoming {
+		if t.ItemID == "" || t.ImageBlobHash == "" || t.ThumbPlainSHA == "" {
+			continue
+		}
+		m.pendingThumbs[t.ItemID] = pendingThumbEntry{
+			gen:   sess.gen,
+			epoch: sess.vaultEpoch,
+			thumb: t,
+		}
+	}
+	if len(m.pendingThumbs) == 0 {
+		return nil
+	}
+	out := make([]store.PendingThumbDownload, 0, len(m.pendingThumbs))
+	for _, entry := range m.pendingThumbs {
+		out = append(out, entry.thumb)
+	}
+	return out
+}
+
+func (m *BlobTransferManager) removePendingThumb(gen uint64, itemID string) {
+	m.thumbMu.Lock()
+	if entry, ok := m.pendingThumbs[itemID]; ok && entry.gen == gen {
+		delete(m.pendingThumbs, itemID)
+	}
+	m.thumbMu.Unlock()
+}
+
+// DownloadThumbnails 合并会话级待重试缩略图队列，过滤本地已就绪或已在单飞中的项，批量预签名后以最多 3 并发下载落盘并通知前端。
 func (m *BlobTransferManager) DownloadThumbnails(
 	ctx context.Context,
 	sess sessionSnapshot,
 	thumbs []store.PendingThumbDownload,
 ) error {
-	if len(thumbs) == 0 || sess.keyRing == nil {
+	if sess.keyRing == nil {
+		return nil
+	}
+
+	candidates := m.mergeAndSnapshotPendingThumbs(sess, thumbs)
+	if len(candidates) == 0 {
 		return nil
 	}
 
@@ -331,16 +414,16 @@ func (m *BlobTransferManager) DownloadThumbnails(
 	var needPresignIDs []string
 	seenPresign := make(map[string]struct{})
 
-	for _, t := range thumbs {
-		if t.ItemID == "" || t.ImageBlobHash == "" || t.ThumbPlainSHA == "" {
-			continue
-		}
+	for _, t := range candidates {
 		if fileExistsNonEmpty(m.blobs.ThumbPath(t.ImageBlobHash)) {
-			if err := m.store.MarkRemoteThumbReady(ctx, t.ItemID); err == nil && m.events != nil {
-				m.events.Emit("clip:changed", map[string]any{
-					"reason": "remote_thumb_ready",
-					"itemId": t.ItemID,
-				})
+			if err := m.store.MarkRemoteThumbReady(ctx, t.ItemID); err == nil {
+				m.removePendingThumb(sess.gen, t.ItemID)
+				if m.events != nil {
+					m.events.Emit("clip:changed", map[string]any{
+						"reason": "remote_thumb_ready",
+						"itemId": t.ItemID,
+					})
+				}
 			}
 			continue
 		}
@@ -400,6 +483,10 @@ func (m *BlobTransferManager) DownloadThumbnails(
 
 			pngBytes, dlErr := m.DownloadBlob(ctx, sess, syncproto.BlobKindThumb, td.ThumbPlainSHA, "")
 			if dlErr != nil {
+				if isPermanentThumbError(dlErr) {
+					m.removePendingThumb(sess.gen, td.ItemID)
+					return
+				}
 				errMu.Lock()
 				if firstErr == nil {
 					firstErr = dlErr
@@ -408,9 +495,23 @@ func (m *BlobTransferManager) DownloadThumbnails(
 				return
 			}
 			if putErr := m.blobs.PutThumbBytes(td.ImageBlobHash, pngBytes); putErr != nil {
+				errMu.Lock()
+				if firstErr == nil {
+					firstErr = putErr
+				}
+				errMu.Unlock()
 				return
 			}
-			if markErr := m.store.MarkRemoteThumbReady(ctx, td.ItemID); markErr == nil && m.events != nil {
+			if markErr := m.store.MarkRemoteThumbReady(ctx, td.ItemID); markErr != nil {
+				errMu.Lock()
+				if firstErr == nil {
+					firstErr = markErr
+				}
+				errMu.Unlock()
+				return
+			}
+			m.removePendingThumb(sess.gen, td.ItemID)
+			if m.events != nil {
 				m.events.Emit("clip:changed", map[string]any{
 					"reason": "remote_thumb_ready",
 					"itemId": td.ItemID,
@@ -648,6 +749,22 @@ func (m *BlobTransferManager) ClearPrefetchQueue() {
 	m.prefetchQueue = nil
 	m.prefetchQueued = make(map[string]struct{})
 	m.prefetchMu.Unlock()
+}
+
+// ClearSessionState 在退登、切换账号、重置保险库或鉴权失效时排他栅栏式清理预取队列、待重试缩略图与预签名缓存。
+func (m *BlobTransferManager) ClearSessionState() {
+	m.commitMu.Lock()
+	defer m.commitMu.Unlock()
+
+	m.ClearPrefetchQueue()
+
+	m.thumbMu.Lock()
+	m.pendingThumbs = make(map[string]pendingThumbEntry)
+	m.thumbMu.Unlock()
+
+	m.flightMu.Lock()
+	m.presignGetCache = make(map[string]cachedPresignURL)
+	m.flightMu.Unlock()
 }
 
 func (m *BlobTransferManager) popPrefetchBatch(maxCount int) []prefetchTask {

@@ -49,7 +49,7 @@ func (e *Engine) handleAuthExpired(gen uint64, reason string) {
 	if wsCancel != nil {
 		wsCancel()
 	}
-	e.blobTransfer.ClearPrefetchQueue()
+	e.blobTransfer.ClearSessionState()
 	e.emitStatusAsync()
 }
 
@@ -79,7 +79,7 @@ func (e *Engine) handleVaultEpochMismatch(gen uint64, newEpoch int, reason strin
 	if wsCancel != nil {
 		wsCancel()
 	}
-	e.blobTransfer.ClearPrefetchQueue()
+	e.blobTransfer.ClearSessionState()
 
 	if e.creds != nil && cfg.SyncUserID != "" && cfg.SyncServerURL != "" {
 		if sc, err := e.loadStoredCredential(cfg.SyncServerURL, cfg.SyncUserID); err == nil {
@@ -497,6 +497,12 @@ func (e *Engine) executeSyncCycle(
 	var cycleErr error
 	if doPull {
 		cycleErr = e.runPull(ctx, sess)
+		// 若远端增量合入在跨 ID 同 content_hash 对称合并中向本地 sync_outbox 写入了败出方墓碑/合并更新，当轮立即串联执行 runPush 收敛。
+		if cycleErr == nil && !doPush {
+			if cnt, cntErr := e.store.CountOutbox(ctx); cntErr == nil && cnt > 0 {
+				doPush = true
+			}
+		}
 	}
 	if cycleErr == nil && doPush {
 		// 重新快照以拿到 runPull 更新后的最新 lastPulledSeq
@@ -650,7 +656,7 @@ func (e *Engine) runPull(ctx context.Context, sess sessionSnapshot) error {
 		}
 
 		excludeDev := ""
-		if afterSeq > 0 {
+		if wasInitialSyncDone && afterSeq > 0 {
 			excludeDev = sess.deviceID
 		}
 
@@ -722,10 +728,9 @@ func (e *Engine) runPull(ctx context.Context, sess sessionSnapshot) error {
 		})
 	}
 
-	if len(allThumbs) > 0 {
-		if thumbErr := e.blobTransfer.DownloadThumbnails(ctx, sess, allThumbs); thumbErr != nil {
-			return thumbErr
-		}
+	// 始终走 DownloadThumbnails：当无新增且无前序遗留项时 O(1) 内存返回；若有前序瞬断遗留缩略图则即便游标已推进也能自动补下自愈。
+	if thumbErr := e.blobTransfer.DownloadThumbnails(ctx, sess, allThumbs); thumbErr != nil {
+		return thumbErr
 	}
 
 	if len(allPrefetch) > 0 {
@@ -1138,10 +1143,11 @@ func (e *Engine) runPush(ctx context.Context, sess sessionSnapshot) (deferredThu
 		}
 		e.mu.Unlock()
 
-		if len(candidates) < syncproto.MaxPushBatchSize {
+		if len(candidates) < syncproto.MaxPushBatchSize && len(pushResp.Conflicts) == 0 {
 			break
 		}
 	}
 
-	return false, nil
+	remCount, _ := e.store.CountOutbox(ctx)
+	return remCount > 0, nil
 }
