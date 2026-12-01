@@ -96,7 +96,7 @@ func (m *FSManager) GenerateThumbnail(blobHash string, maxHeightPx int) (string,
 	if err := png.Encode(&buf, outImg); err != nil {
 		return "", fmt.Errorf("encode thumbnail: %w", err)
 	}
-	if err := writeFileAtomic(thumbTarget, buf.Bytes(), 0o644); err != nil {
+	if err := m.writeFileAtomic(thumbTarget, buf.Bytes(), 0o644, true); err != nil {
 		return "", err
 	}
 	return thumbTarget, nil

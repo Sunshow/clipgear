@@ -10,8 +10,10 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
+	"time"
 )
 
 var (
@@ -72,6 +74,7 @@ type FSManager struct {
 	thumbsDir string
 	iconsDir  string
 
+	writeMu  sync.Mutex
 	remoteMu sync.RWMutex
 	remote   RemoteBlobProvider
 }
@@ -118,11 +121,17 @@ func (m *FSManager) PutBytes(data []byte) (string, int64, error) {
 	return m.putWithHash(hash, data)
 }
 
-func writeFileAtomic(target string, data []byte, perm os.FileMode) error {
+func (m *FSManager) writeFileAtomic(target string, data []byte, perm os.FileMode, immutable bool) error {
 	dir := filepath.Dir(target)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
+	if immutable {
+		if st, err := os.Stat(target); err == nil && !st.IsDir() && st.Size() == int64(len(data)) {
+			return nil
+		}
+	}
+
 	f, err := os.CreateTemp(dir, ".tmp-*")
 	if err != nil {
 		return err
@@ -141,11 +150,44 @@ func writeFileAtomic(target string, data []byte, perm os.FileMode) error {
 		_ = os.Remove(tmpName)
 		return err
 	}
-	if err := os.Rename(tmpName, target); err != nil {
-		_ = os.Remove(tmpName)
-		return err
+
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
+
+	if immutable {
+		// Re-check under lock: on Windows NTFS, overwriting a file that another goroutine
+		// is concurrently reading returns ERROR_ACCESS_DENIED; content-addressed files are identical.
+		if st, err := os.Stat(target); err == nil && !st.IsDir() && st.Size() == int64(len(data)) {
+			_ = os.Remove(tmpName)
+			return nil
+		}
 	}
-	return nil
+
+	var lastErr error
+	attempts := 1
+	if runtime.GOOS == "windows" {
+		attempts = 6
+	}
+	for i := 0; i < attempts; i++ {
+		if err := os.Rename(tmpName, target); err == nil {
+			return nil
+		} else {
+			lastErr = err
+		}
+		if immutable {
+			if st, statErr := os.Stat(target); statErr == nil && !st.IsDir() && st.Size() == int64(len(data)) {
+				_ = os.Remove(tmpName)
+				return nil
+			}
+		}
+		if i+1 < attempts && errors.Is(lastErr, os.ErrPermission) {
+			time.Sleep(time.Duration(i+1) * 8 * time.Millisecond)
+		} else {
+			break
+		}
+	}
+	_ = os.Remove(tmpName)
+	return lastErr
 }
 
 func (m *FSManager) putWithHash(hash string, data []byte) (string, int64, error) {
@@ -156,7 +198,7 @@ func (m *FSManager) putWithHash(hash string, data []byte) (string, int64, error)
 	if st, err := os.Stat(target); err == nil && !st.IsDir() && st.Size() == int64(len(data)) {
 		return hash, st.Size(), nil
 	}
-	if err := writeFileAtomic(target, data, 0o644); err != nil {
+	if err := m.writeFileAtomic(target, data, 0o644, true); err != nil {
 		return "", 0, fmt.Errorf("write blob: %w", err)
 	}
 	return hash, int64(len(data)), nil
@@ -176,7 +218,7 @@ func (m *FSManager) PutThumbBytes(imageBlobHash string, pngBytes []byte) error {
 	if len(pngBytes) == 0 {
 		return errors.New("empty thumb bytes")
 	}
-	return writeFileAtomic(p, pngBytes, 0o644)
+	return m.writeFileAtomic(p, pngBytes, 0o644, false)
 }
 
 func (m *FSManager) EnsureBlob(ctx context.Context, sha256Hex string) error {
@@ -247,7 +289,7 @@ func (m *FSManager) SaveAppIcon(bundleID string, pngBytes []byte) (string, error
 	if len(pngBytes) == 0 {
 		return "", errors.New("empty icon bytes")
 	}
-	if err := writeFileAtomic(p, pngBytes, 0o644); err != nil {
+	if err := m.writeFileAtomic(p, pngBytes, 0o644, false); err != nil {
 		return "", err
 	}
 	return p, nil
