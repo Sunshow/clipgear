@@ -38,6 +38,7 @@ type AppConfig struct {
 	DeviceName          string   `json:"deviceName"`
 	AutoRelayClipboard  bool     `json:"autoRelayClipboard"`
 	AutoPrefetchMaxMB   int      `json:"autoPrefetchMaxMB"`
+	AutoCheckUpdates    bool     `json:"autoCheckUpdates"`
 }
 
 func defaultDeviceName() string {
@@ -90,6 +91,7 @@ func DefaultConfigForOS(goos string) AppConfig {
 		DeviceName:         defaultDeviceName(),
 		AutoRelayClipboard: false,
 		AutoPrefetchMaxMB:  2,
+		AutoCheckUpdates:   true,
 	}
 }
 

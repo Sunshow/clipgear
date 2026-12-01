@@ -5,7 +5,7 @@ param(
     [ValidateSet("x64", "amd64", "arm64")]
     [string]$Arch = "x64",
 
-    [string]$Version = "0.1.1"
+    [string]$Version = "0.1.2"
 )
 
 $ErrorActionPreference = "Stop"
@@ -47,7 +47,7 @@ function Invoke-PackageArch([string]$RawArch, [string]$CleanVer) {
         $env:CGO_ENABLED = "0"
         $env:GOOS = "windows"
         $env:GOARCH = $GoArch
-        go build -trimpath -ldflags="-s -w -H=windowsgui" -o $ExePath ./cmd/desktop
+        go build -trimpath -ldflags="-s -w -H=windowsgui -X clipgear/pkg/model.Version=$CleanVer" -o $ExePath ./cmd/desktop
         if ($LASTEXITCODE -ne 0) { throw "go build failed" }
         Remove-Item Env:\GOOS, Env:\GOARCH, Env:\CGO_ENABLED -ErrorAction SilentlyContinue
         Remove-Item -Force $SysoPath -ErrorAction SilentlyContinue
@@ -106,7 +106,7 @@ try {
                 $env:CGO_ENABLED = "0"
                 $env:GOOS = "windows"
                 $env:GOARCH = $GoArch
-                go build -trimpath -ldflags="-s -w -H=windowsgui" -o "bin\ClipGear.exe" ./cmd/desktop
+                go build -trimpath -ldflags="-s -w -H=windowsgui -X clipgear/pkg/model.Version=$CleanVersion" -o "bin\ClipGear.exe" ./cmd/desktop
                 if ($LASTEXITCODE -ne 0) { throw "go build failed" }
             } finally {
                 Remove-Item Env:\GOOS, Env:\GOARCH, Env:\CGO_ENABLED -ErrorAction SilentlyContinue

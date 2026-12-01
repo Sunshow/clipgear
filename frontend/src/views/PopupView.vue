@@ -14,7 +14,7 @@ import {
   matchesShortcut,
   withDefaultShortcuts,
 } from '../utils/shortcuts'
-import type { ClipItemSummary, PasteMode, SyncStatus } from '../types/models'
+import type { ClipItemSummary, PasteMode, SyncStatus, UpdateStatus } from '../types/models'
 
 const props = withDefaults(defineProps<{ api?: BackendAPI }>(), {
   api: () => defaultBackendAPI,
@@ -26,9 +26,11 @@ const state = useClipboardPopup(props.api)
 const searchBarRef = ref<InstanceType<typeof SearchBar> | null>(null)
 const contextMenu = ref<{ item: ClipItemSummary; x: number; y: number } | null>(null)
 const syncStatus = ref<SyncStatus | null>(null)
+const updateStatus = ref<UpdateStatus | null>(null)
 
 let toastTimer: ReturnType<typeof setTimeout> | null = null
 let syncStatusSeq = 0
+let updateStatusSeq = 0
 let unmounted = false
 
 const themeMode = computed(() => state.config.value?.theme ?? 'system')
@@ -105,6 +107,34 @@ async function refreshSyncStatus() {
     }
   } catch {
     // 非阻塞忽略同步状态查询错误，不干扰主弹窗列表渲染
+  }
+}
+
+const popupUpdateLabel = computed(() => {
+  const st = updateStatus.value
+  if (!st) return ''
+  if (st.state === 'available' && st.latestVersion) {
+    return `新版本 v${st.latestVersion}`
+  }
+  if (st.state === 'downloading') {
+    return `下载更新 ${st.progressPercent ?? 0}%`
+  }
+  if (st.state === 'verifying' || st.state === 'installing') {
+    return '正在安装更新...'
+  }
+  return ''
+})
+
+async function refreshUpdateStatus() {
+  if (!props.api.getUpdateStatus) return
+  const seq = ++updateStatusSeq
+  try {
+    const latest = await props.api.getUpdateStatus()
+    if (!unmounted && seq === updateStatusSeq && latest) {
+      updateStatus.value = latest
+    }
+  } catch {
+    // 非阻塞忽略版本状态查询异常
   }
 }
 
@@ -309,6 +339,10 @@ function onOpenSettings() {
 
 function onOpenSyncSettings() {
   void props.api.openSettingsTab('sync').catch(reportError)
+}
+
+function onOpenUpdateSettings() {
+  void props.api.openSettingsTab('about').catch(reportError)
 }
 
 function pasteFromPreview(mode: PasteMode) {
@@ -559,11 +593,17 @@ onMounted(async () => {
         state.refreshFirstPageSafe()
       }
       void refreshSyncStatus()
+      void refreshUpdateStatus()
     }),
     props.api.onEvent('sync:status', (next: SyncStatus) => {
       if (unmounted || !next) return
       ++syncStatusSeq
       syncStatus.value = next
+    }),
+    props.api.onEvent('update:status', (next: UpdateStatus) => {
+      if (unmounted || !next) return
+      ++updateStatusSeq
+      updateStatus.value = next
     }),
     props.api.onEvent('config:changed', (cfg: any) => {
       if (unmounted) return
@@ -576,6 +616,7 @@ onMounted(async () => {
   )
 
   void refreshSyncStatus()
+  void refreshUpdateStatus()
 
   try {
     const cfg = await props.api.getConfig()
@@ -731,14 +772,25 @@ onUnmounted(() => {
           <span class="truncate">{{ syncBadgeInfo.label }}</span>
         </button>
       </div>
-      <button
-        v-if="!state.accessibilityTrusted.value"
-        type="button"
-        class="shrink-0 text-blue-600 dark:text-blue-400 hover:underline"
-        @click="onRequestAccessibility"
-      >
-        开启自动粘贴权限
-      </button>
+      <div class="flex items-center gap-2 shrink-0">
+        <button
+          v-if="popupUpdateLabel"
+          type="button"
+          data-testid="popup-update-badge"
+          class="px-1.5 py-0.5 rounded-md bg-blue-500/12 text-blue-600 dark:text-blue-400 hover:bg-blue-500/20 font-medium transition-colors"
+          @click="onOpenUpdateSettings"
+        >
+          {{ popupUpdateLabel }}
+        </button>
+        <button
+          v-if="!state.accessibilityTrusted.value"
+          type="button"
+          class="shrink-0 text-blue-600 dark:text-blue-400 hover:underline"
+          @click="onRequestAccessibility"
+        >
+          开启自动粘贴权限
+        </button>
+      </div>
     </div>
 
     <!-- 右键操作菜单 -->

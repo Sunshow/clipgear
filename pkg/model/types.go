@@ -163,3 +163,33 @@ type DeviceInfo struct {
 	LastSeenAt int64  `json:"lastSeenAt"`
 	IsCurrent  bool   `json:"isCurrent"`
 }
+
+type UpdateState string
+
+const (
+	UpdateStateIdle        UpdateState = "idle"
+	UpdateStateChecking    UpdateState = "checking"
+	UpdateStateUpToDate    UpdateState = "up_to_date"
+	UpdateStateAvailable   UpdateState = "available"
+	UpdateStateDownloading UpdateState = "downloading"
+	UpdateStateVerifying   UpdateState = "verifying"
+	UpdateStateInstalling  UpdateState = "installing"
+	UpdateStateError       UpdateState = "error"
+)
+
+type UpdateStatus struct {
+	State           UpdateState `json:"state"`
+	CurrentVersion  string      `json:"currentVersion"`
+	LatestVersion   string      `json:"latestVersion,omitempty"`
+	ReleaseNotes    string      `json:"releaseNotes,omitempty"`
+	ReleaseURL      string      `json:"releaseUrl,omitempty"`
+	PublishedAt     string      `json:"publishedAt,omitempty"`
+	AssetName       string      `json:"assetName,omitempty"`
+	AssetSize       int64       `json:"assetSize,omitempty"`
+	DownloadedBytes int64       `json:"downloadedBytes,omitempty"`
+	TotalBytes      int64       `json:"totalBytes,omitempty"`
+	ProgressPercent int         `json:"progressPercent,omitempty"`
+	CanAutoInstall  bool        `json:"canAutoInstall"`
+	LastCheckedAt   int64       `json:"lastCheckedAt,omitempty"`
+	LastError       string      `json:"lastError,omitempty"`
+}

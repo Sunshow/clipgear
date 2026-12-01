@@ -18,6 +18,7 @@ import type {
   BenchmarkReport,
   SourceAppSummary,
   StorageStats,
+  UpdateStatus,
 } from '../types/models'
 
 type SettingsTab = 'general' | 'shortcuts' | 'sync' | 'storage' | 'privacy' | 'about'
@@ -91,7 +92,7 @@ const BUILTIN_SHORTCUT_HINTS: Array<{ keys: string; label: string }> = isWin
       { keys: 'Esc', label: '退出编辑 / 预览 / 清空搜索 / 收起' },
     ]
 
-const appVersion = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.1.1'
+const appVersion = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.1.2'
 
 const activeTab = ref<SettingsTab>('general')
 const cfg = ref<AppConfig | null>(null)
@@ -103,6 +104,8 @@ const recordingField = ref<ShortcutField | null>(null)
 const customBundleInput = ref('')
 const benchRunning = ref(false)
 const benchReport = ref<BenchmarkReport | null>(null)
+const updateStatus = ref<UpdateStatus | null>(null)
+const updateBusy = ref(false)
 const actionNotice = ref('')
 const errorNotice = ref('')
 
@@ -115,6 +118,7 @@ let tabExplicitlySet = false
 let cfgSeq = 0
 let loadSeq = 0
 let clipDataSeq = 0
+let updateSeq = 0
 let unmounted = false
 
 const themeMode = computed(() => cfg.value?.theme ?? 'system')
@@ -130,6 +134,7 @@ const hasCustomShortcutChanges = computed(() => {
 function normalizeConfig(raw: AppConfig): AppConfig {
   return {
     ...withDefaultShortcuts(raw, isWin),
+    autoCheckUpdates: raw.autoCheckUpdates !== false,
     ignoredAppBundleIDs: Array.isArray(raw.ignoredAppBundleIDs)
       ? [...raw.ignoredAppBundleIDs]
       : [],
@@ -208,11 +213,13 @@ async function loadAll() {
   const myCfgSeq = ++cfgSeq
   const myLoadSeq = ++loadSeq
   const myClipSeq = ++clipDataSeq
-  const [loadedCfg, trusted, loadedStats, apps] = await Promise.all([
+  const myUpdSeq = ++updateSeq
+  const [loadedCfg, trusted, loadedStats, apps, loadedUpdate] = await Promise.all([
     props.api.getConfig(),
     props.api.getAccessibilityStatus(),
     props.api.getStorageStats(),
     props.api.listRecentSourceApps(),
+    props.api.getUpdateStatus ? props.api.getUpdateStatus().catch(() => null) : Promise.resolve(null),
   ])
   if (unmounted) return
   if (myCfgSeq === cfgSeq) {
@@ -224,6 +231,9 @@ async function loadAll() {
   if (myClipSeq === clipDataSeq) {
     stats.value = loadedStats
     recentApps.value = apps ?? []
+  }
+  if (myUpdSeq === updateSeq && loadedUpdate) {
+    updateStatus.value = loadedUpdate
   }
 }
 
@@ -383,6 +393,118 @@ async function onOpenDataDirectory() {
   }
 }
 
+const hasAvailableUpdate = computed(() => {
+  const st = updateStatus.value?.state
+  return st === 'available' || st === 'downloading' || st === 'verifying' || st === 'installing'
+})
+
+const isUpdateActionRunning = computed(() => {
+  const st = updateStatus.value?.state
+  return (
+    updateBusy.value ||
+    st === 'checking' ||
+    st === 'downloading' ||
+    st === 'verifying' ||
+    st === 'installing'
+  )
+})
+
+const updateSubtitleText = computed(() => {
+  const st = updateStatus.value
+  if (!st || st.state === 'idle') {
+    return 'Go + Wails v3 + Vue 3 本地优先剪贴板管理器'
+  }
+  switch (st.state) {
+    case 'checking':
+      return '正在连接 GitHub 检查最新版本...'
+    case 'up_to_date':
+      return '当前已是最新版本'
+    case 'available':
+      return `发现新版本 v${st.latestVersion}`
+    case 'downloading':
+      return `正在下载新版本 v${st.latestVersion} (${st.progressPercent ?? 0}%)`
+    case 'verifying':
+      return '下载完成，正在校验安装包完整性...'
+    case 'installing':
+      return '校验通过，正在启动安装程序并自动重启...'
+    case 'error':
+      return st.lastError || '检查或下载更新失败'
+  }
+})
+
+async function onCheckForUpdates() {
+  if (!props.api.checkForUpdates || isUpdateActionRunning.value) return
+  updateBusy.value = true
+  errorNotice.value = ''
+  const seq = ++updateSeq
+  try {
+    const next = await props.api.checkForUpdates()
+    if (!unmounted && seq === updateSeq && next) {
+      updateStatus.value = next
+      if (next.state === 'up_to_date') {
+        showNotice(`当前 v${next.currentVersion} 已是最新版本`)
+      }
+    }
+  } catch (err) {
+    if (!unmounted) {
+      if (props.api.getUpdateStatus) {
+        const latest = await props.api.getUpdateStatus().catch(() => null)
+        if (latest && !unmounted) {
+          updateStatus.value = latest
+        }
+      }
+      reportError(err)
+    }
+  } finally {
+    if (!unmounted) {
+      updateBusy.value = false
+    }
+  }
+}
+
+async function onDownloadAndInstallUpdate() {
+  if (!props.api.downloadAndInstallUpdate) return
+  updateBusy.value = true
+  errorNotice.value = ''
+  const seq = ++updateSeq
+  try {
+    const next = await props.api.downloadAndInstallUpdate()
+    if (!unmounted && seq === updateSeq && next) {
+      updateStatus.value = next
+    }
+  } catch (err) {
+    reportError(err)
+  } finally {
+    if (!unmounted) {
+      updateBusy.value = false
+    }
+  }
+}
+
+async function onCancelUpdateDownload() {
+  if (!props.api.cancelUpdateDownload) return
+  const seq = ++updateSeq
+  try {
+    const next = await props.api.cancelUpdateDownload()
+    if (!unmounted && seq === updateSeq && next) {
+      updateStatus.value = next
+      showNotice('已取消下载更新')
+    }
+  } catch (err) {
+    reportError(err)
+  }
+}
+
+async function onOpenReleasePage() {
+  const url = updateStatus.value?.releaseUrl || 'https://github.com/Sunshow/clipgear/releases'
+  if (!props.api.openExternalURL) return
+  try {
+    await props.api.openExternalURL(url)
+  } catch (err) {
+    reportError(err)
+  }
+}
+
 async function onQuitApp() {
   try {
     await props.api.quitApp()
@@ -489,6 +611,11 @@ onMounted(async () => {
       ++cfgSeq
       cfg.value = normalizeConfig(next)
     }),
+    props.api.onEvent('update:status', (next: UpdateStatus) => {
+      if (unmounted || !next) return
+      ++updateSeq
+      updateStatus.value = next
+    }),
     props.api.onEvent('shortcut:conflict', (payload: any) => {
       if (unmounted) return
       shortcutError.value = payload?.message || '全局快捷键冲突'
@@ -541,11 +668,11 @@ onUnmounted(() => {
             { id: 'sync', label: '云同步' },
             { id: 'storage', label: '存储与清理' },
             { id: 'privacy', label: '隐私与过滤' },
-            { id: 'about', label: '关于与压测' },
+            { id: 'about', label: '关于与更新' },
           ]"
           :key="t.id"
           type="button"
-          class="w-full px-3 py-2 rounded-lg text-left transition-colors"
+          class="w-full px-3 py-2 rounded-lg text-left transition-colors flex items-center justify-between"
           :class="
             activeTab === t.id
               ? 'bg-blue-600 text-white font-medium'
@@ -553,7 +680,13 @@ onUnmounted(() => {
           "
           @click="selectTab(t.id as SettingsTab)"
         >
-          {{ t.label }}
+          <span>{{ t.label }}</span>
+          <span
+            v-if="t.id === 'about' && hasAvailableUpdate"
+            data-testid="sidebar-update-dot"
+            class="w-2 h-2 rounded-full shrink-0"
+            :class="activeTab === 'about' ? 'bg-white' : 'bg-blue-500'"
+          />
         </button>
       </nav>
 
@@ -887,20 +1020,157 @@ onUnmounted(() => {
         </div>
       </section>
 
-      <!-- 4. 关于与压测 -->
+      <!-- 4. 关于与更新 -->
       <section v-if="activeTab === 'about'" class="space-y-3.5">
-        <div class="flex items-center justify-between p-3 rounded-xl border border-black/10 dark:border-white/10">
-          <div>
-            <div class="font-semibold text-sm">ClipGear v{{ appVersion }}</div>
-            <div class="text-neutral-500 mt-0.5">Go + Wails v3 + Vue 3 本地优先剪贴板管理器</div>
+        <div class="p-3.5 rounded-xl border border-black/10 dark:border-white/10 space-y-3">
+          <div class="flex items-center justify-between gap-3">
+            <div class="min-w-0">
+              <div class="font-semibold text-sm flex items-center gap-2">
+                <span>ClipGear v{{ updateStatus?.currentVersion || appVersion }}</span>
+                <span
+                  v-if="updateStatus?.state === 'up_to_date'"
+                  class="px-1.5 py-0.5 text-[10px] rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-normal"
+                >
+                  最新
+                </span>
+              </div>
+              <div
+                class="mt-0.5 truncate"
+                :class="
+                  updateStatus?.state === 'error'
+                    ? 'text-red-600 dark:text-red-400'
+                    : hasAvailableUpdate
+                      ? 'text-blue-600 dark:text-blue-400 font-medium'
+                      : 'text-neutral-500'
+                "
+              >
+                {{ updateSubtitleText }}
+              </div>
+            </div>
+            <div class="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                data-testid="btn-check-updates"
+                :disabled="isUpdateActionRunning"
+                class="px-3 py-1.5 rounded-lg bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50 transition-colors"
+                @click="onCheckForUpdates"
+              >
+                {{ updateStatus?.state === 'checking' ? '检查中...' : '检查更新' }}
+              </button>
+              <button
+                type="button"
+                class="px-3 py-1.5 rounded-lg bg-neutral-200 dark:bg-neutral-700"
+                @click="onOpenDataDirectory"
+              >
+                打开本地数据目录
+              </button>
+            </div>
           </div>
-          <button
-            type="button"
-            class="px-3 py-1.5 rounded-lg bg-neutral-200 dark:bg-neutral-700"
-            @click="onOpenDataDirectory"
+
+          <label class="flex items-center gap-2 pt-2 border-t border-black/8 dark:border-white/10">
+            <input
+              v-model="cfg.autoCheckUpdates"
+              data-testid="toggle-auto-check-updates"
+              type="checkbox"
+              @change="saveConfig"
+            />
+            <span>启动后及后台定期自动检查新版本</span>
+          </label>
+
+          <!-- 发现新版本 / 下载进度 / 一键升级面板 -->
+          <div
+            v-if="
+              updateStatus?.latestVersion &&
+              (hasAvailableUpdate || updateStatus.state === 'error')
+            "
+            data-testid="update-available-card"
+            class="p-3 rounded-lg bg-blue-500/8 dark:bg-blue-500/12 border border-blue-500/20 space-y-2.5"
           >
-            打开本地数据目录
-          </button>
+            <div class="flex items-center justify-between gap-2">
+              <div class="font-medium text-blue-700 dark:text-blue-300">
+                新版本 v{{ updateStatus.latestVersion }}
+                <span v-if="updateStatus.assetSize" class="text-[11px] font-normal text-neutral-500 ml-1">
+                  ({{ formatMB(updateStatus.assetSize) }})
+                </span>
+              </div>
+              <button
+                type="button"
+                data-testid="btn-open-release-url"
+                class="text-[11px] text-blue-600 dark:text-blue-400 hover:underline shrink-0"
+                @click="onOpenReleasePage"
+              >
+                前往发布页下载
+              </button>
+            </div>
+
+            <div
+              v-if="updateStatus.releaseNotes"
+              class="p-2 rounded bg-white/70 dark:bg-neutral-900/50 text-[11px] text-neutral-700 dark:text-neutral-300 max-h-28 overflow-y-auto whitespace-pre-wrap select-text"
+            >
+              {{ updateStatus.releaseNotes }}
+            </div>
+
+            <div
+              v-if="
+                updateStatus.state === 'downloading' ||
+                updateStatus.state === 'verifying' ||
+                updateStatus.state === 'installing'
+              "
+              class="space-y-1"
+            >
+              <div class="w-full h-1.5 rounded-full bg-black/10 dark:bg-white/15 overflow-hidden">
+                <div
+                  class="h-full bg-blue-600 transition-all duration-150"
+                  :style="{ width: `${Math.min(100, Math.max(0, updateStatus.progressPercent ?? 0))}%` }"
+                />
+              </div>
+              <div class="flex justify-between text-[10px] text-neutral-500 font-mono">
+                <span>{{ updateStatus.progressPercent ?? 0 }}%</span>
+                <span v-if="updateStatus.totalBytes">
+                  {{ formatMB(updateStatus.downloadedBytes ?? 0) }} / {{ formatMB(updateStatus.totalBytes) }}
+                </span>
+              </div>
+            </div>
+
+            <div class="flex items-center gap-2">
+              <button
+                v-if="
+                  updateStatus.canAutoInstall &&
+                  updateStatus.state !== 'downloading' &&
+                  updateStatus.state !== 'verifying' &&
+                  updateStatus.state !== 'installing'
+                "
+                type="button"
+                data-testid="btn-install-update"
+                :disabled="updateBusy"
+                class="px-3 py-1.5 rounded-lg bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50"
+                @click="onDownloadAndInstallUpdate"
+              >
+                {{ updateStatus.state === 'error' ? '重试下载并更新' : '立即下载并更新重启' }}
+              </button>
+              <span
+                v-else-if="
+                  !updateStatus.canAutoInstall &&
+                  updateStatus.state !== 'downloading' &&
+                  updateStatus.state !== 'verifying' &&
+                  updateStatus.state !== 'installing'
+                "
+                class="text-[11px] text-neutral-500"
+              >
+                当前运行环境不支持原地覆盖安装，请点击右上角「前往发布页下载」手动升级
+              </span>
+
+              <button
+                v-if="updateStatus.state === 'downloading'"
+                type="button"
+                data-testid="btn-cancel-update"
+                class="px-3 py-1.5 rounded-lg bg-neutral-200 dark:bg-neutral-700 hover:bg-neutral-300 dark:hover:bg-neutral-600"
+                @click="onCancelUpdateDownload"
+              >
+                取消下载
+              </button>
+            </div>
+          </div>
         </div>
 
         <div class="p-3 rounded-xl border border-black/10 dark:border-white/10 space-y-2.5">

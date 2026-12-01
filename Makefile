@@ -1,5 +1,5 @@
 APP_NAME := ClipGear
-VERSION ?= 0.1.1
+VERSION ?= 0.1.2
 CLEAN_VERSION := $(patsubst v%,%,$(VERSION))
 HOST_ARCH := $(shell uname -m)
 BINARY := bin/clipgear
@@ -26,7 +26,7 @@ frontend: $(FRONTEND_STAMP)
 
 build: frontend
 	@mkdir -p bin
-	go build -trimpath -ldflags="-s -w" -o $(BINARY) ./cmd/desktop
+	go build -trimpath -ldflags="-s -w -X clipgear/pkg/model.Version=$(CLEAN_VERSION)" -o $(BINARY) ./cmd/desktop
 
 build-server:
 	@mkdir -p bin

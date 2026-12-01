@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
 	"os/exec"
 	"runtime"
 	"strings"
@@ -15,12 +16,16 @@ import (
 	"clipgear/internal/history"
 	"clipgear/internal/platform"
 	"clipgear/internal/sync"
+	"clipgear/internal/updater"
 	"clipgear/pkg/model"
 )
 
 const pasteEnsureBlobTimeout = 12 * time.Second
 
-var errSyncControllerUnavailable = errors.New("sync controller is not initialized")
+var (
+	errSyncControllerUnavailable   = errors.New("sync controller is not initialized")
+	errUpdateControllerUnavailable = errors.New("update controller is not initialized")
+)
 
 type WindowController interface {
 	HidePopup()
@@ -43,6 +48,9 @@ type ClipGearBinding struct {
 
 	syncMu   stdsync.RWMutex
 	syncCtrl sync.Controller
+
+	updateMu   stdsync.RWMutex
+	updateCtrl updater.Controller
 }
 
 func NewClipGearBinding(
@@ -79,6 +87,26 @@ func (b *ClipGearBinding) requireSyncController() (sync.Controller, error) {
 	ctrl := b.getSyncController()
 	if ctrl == nil {
 		return nil, errSyncControllerUnavailable
+	}
+	return ctrl, nil
+}
+
+func (b *ClipGearBinding) SetUpdateController(ctrl updater.Controller) {
+	b.updateMu.Lock()
+	b.updateCtrl = ctrl
+	b.updateMu.Unlock()
+}
+
+func (b *ClipGearBinding) getUpdateController() updater.Controller {
+	b.updateMu.RLock()
+	defer b.updateMu.RUnlock()
+	return b.updateCtrl
+}
+
+func (b *ClipGearBinding) requireUpdateController() (updater.Controller, error) {
+	ctrl := b.getUpdateController()
+	if ctrl == nil {
+		return nil, errUpdateControllerUnavailable
 	}
 	return ctrl, nil
 }
@@ -338,8 +366,10 @@ func (b *ClipGearBinding) UpdateConfig(next config.AppConfig) (config.AppConfig,
 		}
 	}
 	var syncEnabledChanged bool
+	var autoUpdateChanged bool
 	updated, err := b.cfgMgr.Update(func(c *config.AppConfig) error {
 		syncEnabledChanged = next.SyncEnabled != c.SyncEnabled
+		autoUpdateChanged = next.AutoCheckUpdates != c.AutoCheckUpdates
 		next.DeviceID = c.DeviceID
 		next.SyncServerURL = c.SyncServerURL
 		next.SyncUserID = c.SyncUserID
@@ -353,6 +383,11 @@ func (b *ClipGearBinding) UpdateConfig(next config.AppConfig) (config.AppConfig,
 	if syncEnabledChanged {
 		if ctrl := b.getSyncController(); ctrl != nil {
 			ctrl.OnConfigChanged()
+		}
+	}
+	if autoUpdateChanged {
+		if uCtrl := b.getUpdateController(); uCtrl != nil {
+			uCtrl.OnConfigChanged()
 		}
 	}
 	return updated, nil
@@ -576,4 +611,77 @@ func (b *ClipGearBinding) RunBenchmark(count int) (*model.BenchmarkReport, error
 
 func (b *ClipGearBinding) ClearBenchmarkData() (int64, error) {
 	return b.svc.ClearBenchmarkData(context.Background())
+}
+
+func (b *ClipGearBinding) GetUpdateStatus() (*model.UpdateStatus, error) {
+	ctrl := b.getUpdateController()
+	if ctrl == nil {
+		return &model.UpdateStatus{
+			State:          model.UpdateStateIdle,
+			CurrentVersion: updater.NormalizeVersion(model.Version),
+			ReleaseURL:     updater.DefaultReleasesPageURL,
+		}, nil
+	}
+	st := ctrl.GetStatus()
+	return &st, nil
+}
+
+func (b *ClipGearBinding) CheckForUpdates() (*model.UpdateStatus, error) {
+	ctrl, err := b.requireUpdateController()
+	if err != nil {
+		return nil, err
+	}
+	st, err := ctrl.CheckForUpdates(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	return &st, nil
+}
+
+func (b *ClipGearBinding) DownloadAndInstallUpdate() (*model.UpdateStatus, error) {
+	ctrl, err := b.requireUpdateController()
+	if err != nil {
+		return nil, err
+	}
+	st, err := ctrl.StartDownloadAndInstall()
+	if err != nil {
+		return nil, err
+	}
+	return &st, nil
+}
+
+func (b *ClipGearBinding) CancelUpdateDownload() (*model.UpdateStatus, error) {
+	ctrl, err := b.requireUpdateController()
+	if err != nil {
+		return nil, err
+	}
+	st := ctrl.CancelDownload()
+	return &st, nil
+}
+
+func validateExternalHTTPSURL(rawURL string) (string, error) {
+	trimmed := strings.TrimSpace(rawURL)
+	u, err := url.Parse(trimmed)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" {
+		return "", errors.New("仅允许打开安全的 HTTPS 外部链接")
+	}
+	return u.String(), nil
+}
+
+func (b *ClipGearBinding) OpenExternalURL(rawURL string) error {
+	cleanURL, err := validateExternalHTTPSURL(rawURL)
+	if err != nil {
+		return err
+	}
+	if b.openCmd != "" {
+		return startAndReapCommand(b.openCmd, cleanURL)
+	}
+	switch runtime.GOOS {
+	case "windows":
+		return startAndReapCommand("rundll32", "url.dll,FileProtocolHandler", cleanURL)
+	case "darwin":
+		return startAndReapCommand("open", cleanURL)
+	default:
+		return startAndReapCommand("xdg-open", cleanURL)
+	}
 }

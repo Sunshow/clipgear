@@ -79,6 +79,7 @@ export interface AppConfig {
   deviceName: string
   autoRelayClipboard: boolean
   autoPrefetchMaxMB: number
+  autoCheckUpdates?: boolean
 }
 
 export type SyncState =
@@ -147,4 +148,31 @@ export interface BenchmarkReport {
   trigramSearchP95Ms: number
   shortSearchP95Ms: number
   firstPageP95Ms: number
+}
+
+export type UpdateState =
+  | 'idle'
+  | 'checking'
+  | 'up_to_date'
+  | 'available'
+  | 'downloading'
+  | 'verifying'
+  | 'installing'
+  | 'error'
+
+export interface UpdateStatus {
+  state: UpdateState
+  currentVersion: string
+  latestVersion?: string
+  releaseNotes?: string
+  releaseUrl?: string
+  publishedAt?: string
+  assetName?: string
+  assetSize?: number
+  downloadedBytes?: number
+  totalBytes?: number
+  progressPercent?: number
+  canAutoInstall: boolean
+  lastCheckedAt?: number
+  lastError?: string
 }

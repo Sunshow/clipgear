@@ -2,7 +2,7 @@
 set -euo pipefail
 
 RAW_ARCH="${1:-}"
-RAW_VERSION="${2:-0.1.1}"
+RAW_VERSION="${2:-0.1.2}"
 ICON_PATH="${3:-}"
 
 _CLI_IDENTITY="${CODESIGN_IDENTITY:-}"
@@ -55,7 +55,7 @@ mkdir -p "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Resources"
 
 echo "==> Building ClipGear binary (darwin/${GOARCH}, v${VERSION})..."
 CGO_ENABLED=1 GOOS=darwin GOARCH="$GOARCH" \
-  go build -trimpath -ldflags="-s -w" \
+  go build -trimpath -ldflags="-s -w -X clipgear/pkg/model.Version=${VERSION}" \
   -o "${APP_BUNDLE}/Contents/MacOS/clipgear" \
   ./cmd/desktop
 

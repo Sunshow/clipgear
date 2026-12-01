@@ -13,6 +13,7 @@ import type {
   SyncAccountSwitchCheck,
   SyncAuthInput,
   SyncStatus,
+  UpdateStatus,
 } from '../types/models'
 
 const BINDING_PREFIX = 'clipgear/internal/app.ClipGearBinding.'
@@ -60,6 +61,11 @@ export interface BackendAPI {
   runMaintenanceNow(): Promise<void>
   runBenchmark(count: number): Promise<BenchmarkReport>
   clearBenchmarkData(): Promise<number>
+  getUpdateStatus?(): Promise<UpdateStatus>
+  checkForUpdates?(): Promise<UpdateStatus>
+  downloadAndInstallUpdate?(): Promise<UpdateStatus>
+  cancelUpdateDownload?(): Promise<UpdateStatus>
+  openExternalURL?(url: string): Promise<void>
   onEvent(name: string, cb: (data: any) => void): () => void
 }
 
@@ -111,5 +117,10 @@ export const defaultBackendAPI: BackendAPI = {
   runMaintenanceNow: () => Call.ByName(BINDING_PREFIX + 'RunMaintenanceNow'),
   runBenchmark: (count) => Call.ByName(BINDING_PREFIX + 'RunBenchmark', count),
   clearBenchmarkData: () => Call.ByName(BINDING_PREFIX + 'ClearBenchmarkData'),
+  getUpdateStatus: () => Call.ByName(BINDING_PREFIX + 'GetUpdateStatus'),
+  checkForUpdates: () => Call.ByName(BINDING_PREFIX + 'CheckForUpdates'),
+  downloadAndInstallUpdate: () => Call.ByName(BINDING_PREFIX + 'DownloadAndInstallUpdate'),
+  cancelUpdateDownload: () => Call.ByName(BINDING_PREFIX + 'CancelUpdateDownload'),
+  openExternalURL: (url) => Call.ByName(BINDING_PREFIX + 'OpenExternalURL', url),
   onEvent: (name, cb) => Events.On(name, (ev: any) => cb(ev?.data ?? ev)),
 }

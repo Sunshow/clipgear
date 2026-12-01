@@ -20,6 +20,7 @@ import (
 	"clipgear/internal/platform"
 	"clipgear/internal/store"
 	"clipgear/internal/sync"
+	"clipgear/internal/updater"
 )
 
 type desktopPlatform interface {
@@ -122,6 +123,7 @@ func main() {
 
 	var histSvc *history.DefaultService
 	var syncEngine *sync.Engine
+	var updateSvc *updater.Service
 	var coordWg stdsync.WaitGroup
 	var cleanupOnce stdsync.Once
 	ctx, cancel := context.WithCancel(context.Background())
@@ -137,6 +139,9 @@ func main() {
 			}
 			if syncEngine != nil && !waitWithTimeout(syncEngine.Wait, 2*time.Second) {
 				log.Printf("timed out waiting for sync engine shutdown")
+			}
+			if updateSvc != nil && !waitWithTimeout(updateSvc.Wait, time.Second) {
+				log.Printf("timed out waiting for update service shutdown")
 			}
 			_ = sqliteStore.Close()
 			releaseSingleInstance()
@@ -164,6 +169,10 @@ func main() {
 	blobMgr.SetRemoteProvider(syncEngine)
 	desktop.SetSyncController(syncEngine)
 	syncEngine.Start(ctx)
+
+	updateSvc = updater.NewService(paths.Root, cfgMgr, desktop, desktop.Quit)
+	desktop.SetUpdateController(updateSvc)
+	updateSvc.Start(ctx)
 
 	histSvc.StartBackgroundWorkers(ctx)
 	coord := capture.NewCoordinator(cfgMgr, plat, plat, histSvc, 250)

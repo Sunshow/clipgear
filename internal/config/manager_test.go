@@ -79,7 +79,7 @@ func TestFileManager_DefaultsPersistenceAndSubscribe(t *testing.T) {
 
 	def := config.DefaultConfig()
 	got := mgr.Get()
-	if got.GlobalShortcut != def.GlobalShortcut || got.PrevTabShortcut != def.PrevTabShortcut || got.NextTabShortcut != def.NextTabShortcut || got.PlainPasteShortcut != def.PlainPasteShortcut || got.MaxBlobSizeMB != 50 || got.DeviceID == "" {
+	if !got.AutoCheckUpdates || got.GlobalShortcut != def.GlobalShortcut || got.PrevTabShortcut != def.PrevTabShortcut || got.NextTabShortcut != def.NextTabShortcut || got.PlainPasteShortcut != def.PlainPasteShortcut || got.MaxBlobSizeMB != 50 || got.DeviceID == "" {
 		t.Fatalf("unexpected defaults: %+v", got)
 	}
 

@@ -2,6 +2,7 @@ package app
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"image"
 	"image/color"
@@ -25,6 +26,7 @@ import (
 	"clipgear/internal/history"
 	"clipgear/internal/platform"
 	"clipgear/internal/sync"
+	"clipgear/internal/updater"
 	"clipgear/pkg/model"
 )
 
@@ -41,6 +43,7 @@ type DesktopApp struct {
 	winInt     platform.WindowIntegration
 	binding    *ClipGearBinding
 	syncCtrl   sync.Controller
+	updateCtrl updater.Controller
 	onShutdown func()
 	unsubCfg   func()
 	quitWails  func()
@@ -51,6 +54,7 @@ type DesktopApp struct {
 	settingsWin *application.WebviewWindow
 	showItem    *application.MenuItem
 	pauseItem   *application.MenuItem
+	updateItem  *application.MenuItem
 
 	mu                 stdsync.Mutex
 	shutdownOnce       stdsync.Once
@@ -79,6 +83,36 @@ func (d *DesktopApp) SetSyncController(ctrl sync.Controller) {
 	}
 }
 
+func formatUpdateMenuLabel(st model.UpdateStatus) string {
+	switch st.State {
+	case model.UpdateStateAvailable:
+		if st.LatestVersion != "" {
+			return fmt.Sprintf("发现新版本 v%s...", st.LatestVersion)
+		}
+		return "发现新版本..."
+	case model.UpdateStateDownloading:
+		return fmt.Sprintf("正在下载更新 (%d%%)...", st.ProgressPercent)
+	case model.UpdateStateVerifying, model.UpdateStateInstalling:
+		return "正在安装更新..."
+	default:
+		return "检查更新..."
+	}
+}
+
+func (d *DesktopApp) SetUpdateController(ctrl updater.Controller) {
+	d.mu.Lock()
+	d.updateCtrl = ctrl
+	binding := d.binding
+	updItem := d.updateItem
+	d.mu.Unlock()
+	if binding != nil {
+		binding.SetUpdateController(ctrl)
+	}
+	if updItem != nil && ctrl != nil {
+		updItem.SetLabel(formatUpdateMenuLabel(ctrl.GetStatus()))
+	}
+}
+
 func isRemoteSyncClipChange(payload any) bool {
 	switch m := payload.(type) {
 	case map[string]any:
@@ -102,6 +136,21 @@ func (d *DesktopApp) Emit(eventName string, payload any) {
 		d.mu.Unlock()
 		if ctrl != nil && !isRemoteSyncClipChange(payload) {
 			ctrl.NotifyLocalChange()
+		}
+	}
+	if eventName == "update:status" {
+		d.mu.Lock()
+		updItem := d.updateItem
+		d.mu.Unlock()
+		if updItem != nil {
+			switch st := payload.(type) {
+			case model.UpdateStatus:
+				updItem.SetLabel(formatUpdateMenuLabel(st))
+			case *model.UpdateStatus:
+				if st != nil {
+					updItem.SetLabel(formatUpdateMenuLabel(*st))
+				}
+			}
 		}
 	}
 	if d.emitFn != nil {
@@ -568,6 +617,18 @@ func (d *DesktopApp) setupTray(iconBytes []byte) {
 	menu.AddSeparator()
 	menu.Add("偏好设置...").OnClick(func(_ *application.Context) {
 		d.OpenSettings()
+	})
+	d.updateItem = menu.Add("检查更新...")
+	d.updateItem.OnClick(func(_ *application.Context) {
+		d.OpenSettingsTab("about")
+		go func() {
+			d.mu.Lock()
+			ctrl := d.updateCtrl
+			d.mu.Unlock()
+			if ctrl != nil {
+				_, _ = ctrl.CheckForUpdates(context.Background())
+			}
+		}()
 	})
 	menu.AddSeparator()
 	menu.Add("退出 ClipGear").OnClick(func(_ *application.Context) {

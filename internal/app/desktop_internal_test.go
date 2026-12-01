@@ -9,6 +9,7 @@ import (
 
 	"clipgear/internal/config"
 	"clipgear/internal/platform"
+	"clipgear/pkg/model"
 )
 
 func TestDesktopApp_QuitDrainsMainThreadDependentWorkerBeforeWailsQuit(t *testing.T) {
@@ -296,5 +297,26 @@ func TestNormalizeWailsAcceleratorAndFormatShowMenuLabel(t *testing.T) {
 	winTrayPNG := makeWindowsTrayIconPNG()
 	if len(winTrayPNG) < 8 || !bytes.Equal(winTrayPNG[:8], []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}) {
 		t.Fatalf("expected valid PNG header from makeWindowsTrayIconPNG, got len=%d", len(winTrayPNG))
+	}
+
+	// Verify tray update menu label formatting across states
+	if got := formatUpdateMenuLabel(model.UpdateStatus{State: model.UpdateStateIdle}); got != "检查更新..." {
+		t.Fatalf("formatUpdateMenuLabel(idle) = %q", got)
+	}
+	if got := formatUpdateMenuLabel(model.UpdateStatus{State: model.UpdateStateAvailable, LatestVersion: "0.2.0"}); got != "发现新版本 v0.2.0..." {
+		t.Fatalf("formatUpdateMenuLabel(available) = %q", got)
+	}
+	if got := formatUpdateMenuLabel(model.UpdateStatus{State: model.UpdateStateDownloading, ProgressPercent: 64}); got != "正在下载更新 (64%)..." {
+		t.Fatalf("formatUpdateMenuLabel(downloading) = %q", got)
+	}
+
+	// Verify OpenExternalURL strictly rejects non-HTTPS schemes
+	for _, bad := range []string{"", "http://example.com/a", "file:///etc/passwd", "javascript:alert(1)"} {
+		if _, err := validateExternalHTTPSURL(bad); err == nil {
+			t.Fatalf("expected validateExternalHTTPSURL(%q) to fail", bad)
+		}
+	}
+	if u, err := validateExternalHTTPSURL("https://github.com/Sunshow/clipgear/releases/tag/v0.2.0"); err != nil || u == "" {
+		t.Fatalf("expected valid HTTPS URL to pass, got %q (err=%v)", u, err)
 	}
 }

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 RAW_ARCH="${1:-}"
-RAW_VERSION="${2:-0.1.1}"
+RAW_VERSION="${2:-0.1.2}"
 ICON_PATH="${3:-}"
 
 if [[ -z "$RAW_ARCH" ]]; then
@@ -62,7 +62,7 @@ fi
 EXE_STAGE="${STAGE_DIR}/ClipGear.exe"
 echo "==> Building ClipGear executable (windows/${GOARCH}, v${VERSION})..."
 CGO_ENABLED=0 GOOS=windows GOARCH="$GOARCH" \
-  go build -trimpath -ldflags="-s -w -H=windowsgui" \
+  go build -trimpath -ldflags="-s -w -H=windowsgui -X clipgear/pkg/model.Version=${VERSION}" \
   -o "$EXE_STAGE" \
   ./cmd/desktop
 
