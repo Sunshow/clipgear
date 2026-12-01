@@ -296,6 +296,18 @@ void cg_configure_floating_panel(uintptr_t ns_window_ptr) {
     });
 }
 
+int cg_is_window_visible(uintptr_t ns_window_ptr) {
+    if (ns_window_ptr == 0) return 0;
+    __block int vis = 0;
+    run_on_main_sync(^{
+        @autoreleasepool {
+            NSWindow *win = (NSWindow *)ns_window_ptr;
+            vis = [win isVisible] ? 1 : 0;
+        }
+    });
+    return vis;
+}
+
 void cg_set_settings_window_open(uintptr_t ns_window_ptr, int is_open) {
     run_on_main_sync(^{
         @autoreleasepool {
@@ -417,7 +429,7 @@ void cg_compute_popup_origin(int mode, int win_w, int win_h, int *out_x, int *ou
             CGFloat x = 0;
             CGFloat y = 0;
             if (mode == 0) {
-                x = mouse.x - (win_w / 2.0);
+                x = maxX;
                 y = topScreenY;
             } else if (mode == 1) {
                 x = mouse.x + 12;
@@ -428,6 +440,79 @@ void cg_compute_popup_origin(int mode, int win_w, int win_h, int *out_x, int *ou
             }
 
             // 先夹紧右下界，再夹紧左上界（确保小屏幕下窗口顶部绝不越过菜单栏）
+            if (x > maxX) x = maxX;
+            if (x < minX) x = minX;
+            if (y > maxScreenY) y = maxScreenY;
+            if (y < topScreenY) y = topScreenY;
+
+            rx = (int)x;
+            ry = (int)y;
+        }
+    });
+    *out_x = rx;
+    *out_y = ry;
+}
+
+void cg_compute_tray_popup_origin(int from_tray_click, int win_w, int win_h, int *out_x, int *out_y) {
+    __block int rx = 100;
+    __block int ry = 60;
+    run_on_main_sync(^{
+        @autoreleasepool {
+            NSPoint mouse = [NSEvent mouseLocation];
+            NSArray<NSScreen *> *screens = [NSScreen screens];
+            if (!screens || [screens count] == 0) {
+                return;
+            }
+            NSScreen *primary = screens[0];
+            CGFloat primaryH = primary.frame.size.height;
+            NSScreen *target = primary;
+            for (NSScreen *sc in screens) {
+                if (NSPointInRect(mouse, sc.frame)) {
+                    target = sc;
+                    break;
+                }
+            }
+
+            NSRect tf = target.frame;
+            NSRect vf = target.visibleFrame;
+            CGFloat minX = vf.origin.x + 8;
+            CGFloat maxX = vf.origin.x + vf.size.width - win_w - 8;
+            CGFloat topScreenY = primaryH - (vf.origin.y + vf.size.height) + 8;
+            CGFloat maxScreenY = primaryH - vf.origin.y - win_h - 8;
+
+            NSRect statusRect = NSZeroRect;
+            BOOL hasVisibleStatusWinOnTarget = NO;
+            Class sbWinClass = NSClassFromString(@"NSStatusBarWindow");
+            if (sbWinClass != nil && NSApp != nil) {
+                for (NSWindow *w in [NSApp windows]) {
+                    if ([w isKindOfClass:sbWinClass]) {
+                        NSRect wf = [w frame];
+                        BOOL isVis = [w isVisible] &&
+                                     ((([w occlusionState] & NSWindowOcclusionStateVisible) != 0) || from_tray_click);
+                        CGFloat centerX = wf.origin.x + (wf.size.width / 2.0);
+                        BOOL onTargetX = centerX >= tf.origin.x && centerX <= (tf.origin.x + tf.size.width);
+                        // macOS 状态栏图标位于屏幕上方右侧区域，排除冷启动未布局的 (0,0) 或被折叠隐藏到屏幕外/刘海后的无效坐标
+                        BOOL inStatusAreaX = wf.size.width > 0 && wf.origin.x >= (tf.origin.x + tf.size.width * 0.25);
+                        BOOL inMenuBarY = wf.origin.y >= (vf.origin.y + vf.size.height - 8) &&
+                                          wf.origin.y <= (tf.origin.y + tf.size.height + 8);
+                        if (isVis && onTargetX && inStatusAreaX && inMenuBarY) {
+                            statusRect = wf;
+                            hasVisibleStatusWinOnTarget = YES;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            CGFloat x = maxX; // 默认兜底：当前屏幕右上角菜单栏下方靠边位置
+            if (hasVisibleStatusWinOnTarget) {
+                x = statusRect.origin.x + (statusRect.size.width - win_w) / 2.0;
+            } else if (from_tray_click) {
+                // 在副屏点击菜单栏镜像状态图标（NSStatusBarReplicant）时，以点击处水平居中
+                x = mouse.x - (win_w / 2.0);
+            }
+            CGFloat y = topScreenY;
+
             if (x > maxX) x = maxX;
             if (x < minX) x = minX;
             if (y > maxScreenY) y = maxScreenY;

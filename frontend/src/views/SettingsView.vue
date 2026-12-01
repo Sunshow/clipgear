@@ -3,6 +3,14 @@ import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { defaultBackendAPI, type BackendAPI } from '../api/bridge'
 import { useTheme } from '../composables/useTheme'
 import SyncSettingsPanel from '../components/SyncSettingsPanel.vue'
+import {
+  DEFAULT_SHORTCUTS,
+  formatShortcutDisplay,
+  recordShortcutFromEvent,
+  validateShortcutCandidate,
+  withDefaultShortcuts,
+  type ShortcutField,
+} from '../utils/shortcuts'
 import type {
   AppConfig,
   BenchmarkReport,
@@ -10,11 +18,12 @@ import type {
   StorageStats,
 } from '../types/models'
 
-type SettingsTab = 'general' | 'sync' | 'storage' | 'privacy' | 'about'
+type SettingsTab = 'general' | 'shortcuts' | 'sync' | 'storage' | 'privacy' | 'about'
 
 function isValidSettingsTab(val: unknown): val is SettingsTab {
   return (
     val === 'general' ||
+    val === 'shortcuts' ||
     val === 'sync' ||
     val === 'storage' ||
     val === 'privacy' ||
@@ -22,11 +31,49 @@ function isValidSettingsTab(val: unknown): val is SettingsTab {
   )
 }
 
+const CUSTOMIZABLE_SHORTCUTS: Array<{
+  field: ShortcutField
+  label: string
+  desc: string
+}> = [
+  {
+    field: 'globalShortcut',
+    label: '全局唤起 / 隐藏弹窗',
+    desc: '在任意应用中快速呼出或收起剪贴板悬浮窗',
+  },
+  {
+    field: 'plainPasteShortcut',
+    label: '纯文本粘贴选中项',
+    desc: '选中记录或预览时剥离富文本样式粘贴（同时保留 ⇧↩）',
+  },
+  {
+    field: 'prevTabShortcut',
+    label: '切换到左侧标签',
+    desc: '在弹窗顶部筛选标签与收藏分组间向左切换',
+  },
+  {
+    field: 'nextTabShortcut',
+    label: '切换到右侧标签',
+    desc: '在弹窗顶部筛选标签与收藏分组间向右切换',
+  },
+]
+
+const BUILTIN_SHORTCUT_HINTS: Array<{ keys: string; label: string }> = [
+  { keys: '↩', label: '原格式粘贴选中项' },
+  { keys: '⌘1 ~ ⌘9', label: '直接粘贴前 1~9 项' },
+  { keys: 'Space / ⌘Y', label: '快速预览 / 编辑文本' },
+  { keys: 'Tab / ⇧Tab', label: '循环切换顶部标签' },
+  { keys: '⌘P', label: '置顶 / 取消置顶记录' },
+  { keys: '⌘⌫', label: '删除当前选中记录' },
+  { keys: '⌘F', label: '聚焦顶部搜索框' },
+  { keys: 'Esc', label: '退出编辑 / 预览 / 清空搜索 / 收起' },
+]
+
 const props = withDefaults(defineProps<{ api?: BackendAPI }>(), {
   api: () => defaultBackendAPI,
 })
 
-const appVersion = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.1.0'
+const appVersion = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.1.1'
 
 const activeTab = ref<SettingsTab>('general')
 const cfg = ref<AppConfig | null>(null)
@@ -34,7 +81,7 @@ const stats = ref<StorageStats | null>(null)
 const recentApps = ref<SourceAppSummary[]>([])
 const axTrusted = ref(true)
 const shortcutError = ref('')
-const recordingShortcut = ref(false)
+const recordingField = ref<ShortcutField | null>(null)
 const customBundleInput = ref('')
 const benchRunning = ref(false)
 const benchReport = ref<BenchmarkReport | null>(null)
@@ -55,9 +102,16 @@ let unmounted = false
 const themeMode = computed(() => cfg.value?.theme ?? 'system')
 useTheme(themeMode)
 
+const hasCustomShortcutChanges = computed(() => {
+  if (!cfg.value) return false
+  return (Object.keys(DEFAULT_SHORTCUTS) as ShortcutField[]).some(
+    (k) => cfg.value![k] !== DEFAULT_SHORTCUTS[k],
+  )
+})
+
 function normalizeConfig(raw: AppConfig): AppConfig {
   return {
-    ...raw,
+    ...withDefaultShortcuts(raw),
     ignoredAppBundleIDs: Array.isArray(raw.ignoredAppBundleIDs)
       ? [...raw.ignoredAppBundleIDs]
       : [],
@@ -87,7 +141,7 @@ function reportError(err: unknown) {
 
 function selectTab(tab: SettingsTab) {
   tabExplicitlySet = true
-  recordingShortcut.value = false
+  recordingField.value = null
   activeTab.value = tab
 }
 
@@ -183,7 +237,7 @@ async function saveConfig(): Promise<boolean> {
   } catch (err: any) {
     if (unmounted) return false
     const msg = err?.message || String(err)
-    if (activeTab.value === 'general') {
+    if (activeTab.value === 'shortcuts') {
       shortcutError.value = msg
     } else {
       errorNotice.value = msg
@@ -201,23 +255,33 @@ async function saveConfig(): Promise<boolean> {
   }
 }
 
-function extractMainKey(e: KeyboardEvent): string {
-  if (e.code.startsWith('Key') && e.code.length === 4) {
-    return e.code.slice(3).toUpperCase()
-  }
-  if (e.code.startsWith('Digit') && e.code.length === 6) {
-    return e.code.slice(5)
-  }
-  if (e.code === 'Space' || e.key === ' ') {
-    return 'Space'
-  }
-  return e.key.length === 1 ? e.key.toUpperCase() : e.key
+function toggleRecordShortcut(field: ShortcutField) {
+  shortcutError.value = ''
+  recordingField.value = recordingField.value === field ? null : field
+}
+
+function clearShortcut(field: ShortcutField) {
+  if (!cfg.value) return
+  recordingField.value = null
+  cfg.value[field] = ''
+  void saveConfig()
+}
+
+function resetDefaultShortcuts() {
+  if (!cfg.value) return
+  recordingField.value = null
+  cfg.value.globalShortcut = DEFAULT_SHORTCUTS.globalShortcut
+  cfg.value.plainPasteShortcut = DEFAULT_SHORTCUTS.plainPasteShortcut
+  cfg.value.prevTabShortcut = DEFAULT_SHORTCUTS.prevTabShortcut
+  cfg.value.nextTabShortcut = DEFAULT_SHORTCUTS.nextTabShortcut
+  void saveConfig()
 }
 
 function onRecordKey(e: KeyboardEvent) {
   if (e.isComposing || e.keyCode === 229) return
 
-  if (!recordingShortcut.value) {
+  const field = recordingField.value
+  if (!field) {
     if (e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'q') {
       e.preventDefault()
       void onQuitApp()
@@ -227,21 +291,21 @@ function onRecordKey(e: KeyboardEvent) {
   if (!cfg.value) return
   e.preventDefault()
   if (e.key === 'Escape') {
-    recordingShortcut.value = false
+    recordingField.value = null
     return
   }
-  if (['Meta', 'Shift', 'Alt', 'Control', 'CapsLock'].includes(e.key)) return
-  const parts: string[] = []
-  if (e.ctrlKey) parts.push('Ctrl')
-  if (e.altKey) parts.push('Alt')
-  if (e.shiftKey) parts.push('Shift')
-  if (e.metaKey) parts.push('Super')
-  if (parts.length === 0) return
-  const mainKey = extractMainKey(e)
-  if (!mainKey || mainKey === 'Dead' || mainKey === 'Unidentified') return
-  parts.push(mainKey)
-  cfg.value.globalShortcut = parts.join('+')
-  recordingShortcut.value = false
+  const combo = recordShortcutFromEvent(e)
+  if (!combo) return
+
+  const conflictMsg = validateShortcutCandidate(field, combo, cfg.value)
+  if (conflictMsg) {
+    shortcutError.value = conflictMsg
+    recordingField.value = null
+    return
+  }
+
+  cfg.value[field] = combo
+  recordingField.value = null
   void saveConfig()
 }
 
@@ -382,7 +446,7 @@ onMounted(async () => {
     props.api.onEvent('settings:shown', (payload: any) => {
       if (unmounted) return
       windowHiddenByHost = false
-      recordingShortcut.value = false
+      recordingField.value = null
       if (isValidSettingsTab(payload?.tab)) {
         selectTab(payload.tab)
       }
@@ -395,7 +459,7 @@ onMounted(async () => {
     props.api.onEvent('settings:hidden', () => {
       if (unmounted) return
       windowHiddenByHost = true
-      recordingShortcut.value = false
+      recordingField.value = null
       clearClipRefreshTimer()
     }),
     props.api.onEvent('clip:changed', () => {
@@ -454,7 +518,8 @@ onUnmounted(() => {
       <nav class="space-y-1">
         <button
           v-for="t in [
-            { id: 'general', label: '通用与快捷键' },
+            { id: 'general', label: '通用' },
+            { id: 'shortcuts', label: '快捷键' },
             { id: 'sync', label: '云同步' },
             { id: 'storage', label: '存储与清理' },
             { id: 'privacy', label: '隐私与过滤' },
@@ -491,28 +556,22 @@ onUnmounted(() => {
       <div v-if="errorNotice" class="px-3 py-1.5 rounded-lg bg-red-500/15 text-red-700 dark:text-red-300">
         {{ errorNotice }}
       </div>
+      <div
+        v-if="shortcutError && activeTab !== 'shortcuts'"
+        class="px-3 py-1.5 rounded-lg bg-red-500/15 text-red-700 dark:text-red-300 flex items-center justify-between gap-2"
+      >
+        <span>{{ shortcutError }}</span>
+        <button
+          type="button"
+          class="shrink-0 underline font-medium"
+          @click="selectTab('shortcuts')"
+        >
+          前往设置
+        </button>
+      </div>
 
-      <!-- 1. 通用与快捷键 -->
+      <!-- 1. 通用 -->
       <section v-if="activeTab === 'general'" class="space-y-3.5">
-        <div>
-          <label class="block font-medium mb-1">全局唤起快捷键</label>
-          <div class="flex items-center gap-2">
-            <button
-              type="button"
-              class="px-3 py-1.5 rounded-lg border font-mono"
-              :class="
-                recordingShortcut
-                  ? 'border-blue-500 bg-blue-500/10 text-blue-600'
-                  : 'border-black/15 dark:border-white/15 bg-white dark:bg-neutral-800'
-              "
-              @click="recordingShortcut = !recordingShortcut"
-            >
-              {{ recordingShortcut ? '请按下组合键...' : cfg.globalShortcut || '未设置' }}
-            </button>
-          </div>
-          <p v-if="shortcutError" class="mt-1 text-red-600 dark:text-red-400">{{ shortcutError }}</p>
-        </div>
-
         <div class="grid grid-cols-2 gap-3">
           <div>
             <label class="block font-medium mb-1">弹窗唤起位置</label>
@@ -565,6 +624,93 @@ onUnmounted(() => {
           >
             前往系统设置授权
           </button>
+        </div>
+      </section>
+
+      <!-- 2. 快捷键 -->
+      <section v-if="activeTab === 'shortcuts'" data-testid="shortcuts-settings-panel" class="space-y-3">
+        <div class="flex items-center justify-between">
+          <div>
+            <div class="font-medium">自定义快捷键</div>
+            <div class="text-[11px] text-neutral-500">点击右侧按钮后按下组合键即可录制，按 Esc 取消</div>
+          </div>
+          <button
+            type="button"
+            data-testid="shortcuts-reset-defaults"
+            :disabled="!hasCustomShortcutChanges"
+            class="px-2.5 py-1 rounded-lg border border-black/12 dark:border-white/15 bg-white dark:bg-neutral-800 hover:bg-black/5 dark:hover:bg-white/10 disabled:opacity-45 disabled:pointer-events-none transition-opacity"
+            @click="resetDefaultShortcuts"
+          >
+            恢复默认
+          </button>
+        </div>
+
+        <p
+          v-if="shortcutError"
+          data-testid="shortcut-error"
+          class="px-3 py-1.5 rounded-lg bg-red-500/15 text-red-700 dark:text-red-300"
+        >
+          {{ shortcutError }}
+        </p>
+
+        <div class="rounded-xl border border-black/10 dark:border-white/10 divide-y divide-black/8 dark:divide-white/10 bg-white/70 dark:bg-neutral-800/50">
+          <div
+            v-for="item in CUSTOMIZABLE_SHORTCUTS"
+            :key="item.field"
+            class="px-3.5 py-2.5 flex items-center justify-between gap-3"
+          >
+            <div class="min-w-0">
+              <div class="font-medium">{{ item.label }}</div>
+              <div class="text-[11px] text-neutral-500 truncate">{{ item.desc }}</div>
+            </div>
+
+            <div class="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                :data-testid="`shortcut-record-${item.field}`"
+                :title="cfg[item.field] || '未设置'"
+                class="min-w-[84px] px-2.5 py-1 rounded-lg border font-mono text-center transition-colors"
+                :class="
+                  recordingField === item.field
+                    ? 'border-blue-500 bg-blue-500/10 text-blue-600 dark:text-blue-400'
+                    : 'border-black/15 dark:border-white/15 bg-white dark:bg-neutral-800 hover:border-black/30 dark:hover:border-white/30'
+                "
+                @click="toggleRecordShortcut(item.field)"
+              >
+                {{
+                  recordingField === item.field
+                    ? '请按下组合键...'
+                    : formatShortcutDisplay(cfg[item.field]) || '未设置'
+                }}
+              </button>
+              <button
+                v-if="cfg[item.field] && recordingField !== item.field"
+                type="button"
+                :data-testid="`shortcut-clear-${item.field}`"
+                title="清除快捷键"
+                class="px-1.5 py-1 rounded-md text-neutral-400 hover:text-red-500 hover:bg-black/5 dark:hover:bg-white/10 transition-colors"
+                @click="clearShortcut(item.field)"
+              >
+                ✕
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="p-3 rounded-xl border border-black/8 dark:border-white/10 bg-black/[0.02] dark:bg-white/[0.03] space-y-1.5">
+          <div class="text-[11px] font-medium text-neutral-500">弹窗内置快捷键速查</div>
+          <div class="grid grid-cols-2 gap-x-4 gap-y-1 text-[11px] text-neutral-600 dark:text-neutral-400">
+            <div
+              v-for="hint in BUILTIN_SHORTCUT_HINTS"
+              :key="hint.keys"
+              class="flex items-center justify-between gap-2"
+            >
+              <span class="truncate">{{ hint.label }}</span>
+              <kbd class="px-1.5 py-0.5 rounded bg-black/6 dark:bg-white/10 font-mono text-[10px] shrink-0">
+                {{ hint.keys }}
+              </kbd>
+            </div>
+          </div>
         </div>
       </section>
 

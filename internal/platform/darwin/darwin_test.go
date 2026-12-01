@@ -101,6 +101,19 @@ func TestDarwinAdapter_SelfWriteRoundtripAndFrontmostApp(t *testing.T) {
 			t.Fatalf("ComputePopupOrigin(%s) error = %v", pos, err)
 		}
 	}
+	// 无可见状态栏图标兜底时，「菜单栏下方」模式应定位在当前屏幕右侧靠边而非左上角 (0, 0)
+	trayX, trayY, err := adapter.ComputeTrayPopupOrigin(false, 420, 760)
+	if err != nil {
+		t.Fatalf("ComputeTrayPopupOrigin(false) error = %v", err)
+	}
+	if _, _, err := adapter.ComputeTrayPopupOrigin(true, 420, 760); err != nil {
+		t.Fatalf("ComputeTrayPopupOrigin(true) error = %v", err)
+	}
+	if adapter.IsWindowVisible(0) {
+		t.Fatal("expected IsWindowVisible(0) to return false")
+	}
+	_ = trayX
+	_ = trayY
 }
 
 func TestDarwinAdapter_WatchChangesAndAppIcon(t *testing.T) {

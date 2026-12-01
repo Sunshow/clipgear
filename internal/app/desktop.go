@@ -122,9 +122,98 @@ func (d *DesktopApp) runShutdown() {
 }
 
 func normalizeWailsAccelerator(sc string) string {
-	s := strings.TrimSpace(sc)
-	s = strings.ReplaceAll(s, "Super", "CmdOrCtrl")
-	return s
+	trimmed := strings.TrimSpace(sc)
+	if trimmed == "" {
+		return ""
+	}
+	parts := strings.Split(trimmed, "+")
+	for i := 0; i < len(parts)-1; i++ {
+		if strings.EqualFold(strings.TrimSpace(parts[i]), "Super") {
+			parts[i] = "CmdOrCtrl"
+		}
+	}
+	last := strings.TrimSpace(parts[len(parts)-1])
+	switch last {
+	case "ArrowUp":
+		parts[len(parts)-1] = "Up"
+	case "ArrowDown":
+		parts[len(parts)-1] = "Down"
+	case "ArrowLeft":
+		parts[len(parts)-1] = "Left"
+	case "ArrowRight":
+		parts[len(parts)-1] = "Right"
+	case "PageUp":
+		parts[len(parts)-1] = "Page Up"
+	case "PageDown":
+		parts[len(parts)-1] = "Page Down"
+	default:
+		parts[len(parts)-1] = last
+	}
+	return strings.Join(parts, "+")
+}
+
+func formatShortcutMac(sc string) string {
+	trimmed := strings.TrimSpace(sc)
+	if trimmed == "" {
+		return ""
+	}
+	parts := strings.Split(trimmed, "+")
+	var hasCtrl, hasAlt, hasShift, hasSuper bool
+	for i := 0; i < len(parts)-1; i++ {
+		switch strings.ToLower(strings.TrimSpace(parts[i])) {
+		case "ctrl", "control":
+			hasCtrl = true
+		case "alt", "option", "optionoralt":
+			hasAlt = true
+		case "shift":
+			hasShift = true
+		case "super", "cmd", "command", "cmdorctrl":
+			hasSuper = true
+		}
+	}
+	var b strings.Builder
+	if hasCtrl {
+		b.WriteString("⌃")
+	}
+	if hasAlt {
+		b.WriteString("⌥")
+	}
+	if hasShift {
+		b.WriteString("⇧")
+	}
+	if hasSuper {
+		b.WriteString("⌘")
+	}
+	key := strings.TrimSpace(parts[len(parts)-1])
+	switch strings.ToLower(key) {
+	case "enter", "return":
+		b.WriteString("↩")
+	case "backspace":
+		b.WriteString("⌫")
+	case "delete":
+		b.WriteString("⌦")
+	case "tab":
+		b.WriteString("⇥")
+	case "escape", "esc":
+		b.WriteString("⎋")
+	case "arrowup", "up":
+		b.WriteString("↑")
+	case "arrowdown", "down":
+		b.WriteString("↓")
+	case "arrowleft", "left":
+		b.WriteString("←")
+	case "arrowright", "right":
+		b.WriteString("→")
+	case "space":
+		b.WriteString("Space")
+	default:
+		if len(key) == 1 {
+			b.WriteString(strings.ToUpper(key))
+		} else {
+			b.WriteString(key)
+		}
+	}
+	return b.String()
 }
 
 func makeFallbackTrayIconPNG() []byte {
@@ -144,11 +233,11 @@ func makeFallbackTrayIconPNG() []byte {
 }
 
 func formatShowMenuLabel(sc string) string {
-	trimmed := strings.TrimSpace(sc)
-	if trimmed == "" {
+	formatted := formatShortcutMac(sc)
+	if formatted == "" {
 		return "显示 ClipGear"
 	}
-	return fmt.Sprintf("显示 ClipGear (%s)", trimmed)
+	return fmt.Sprintf("显示 ClipGear (%s)", formatted)
 }
 
 func NewDesktopApp(
@@ -320,7 +409,7 @@ func (d *DesktopApp) setupTray(iconBytes []byte) {
 			tray.OpenMenu()
 			return
 		}
-		d.TogglePopup()
+		d.togglePopupInternal(true)
 	})
 	tray.OnRightClick(func() {
 		d.HidePopup()
@@ -387,22 +476,55 @@ func (d *DesktopApp) RebindGlobalShortcut(oldSc, newSc string) error {
 	return nil
 }
 
+type trayPopupOriginComputer interface {
+	ComputeTrayPopupOrigin(fromTrayClick bool, winWidth, winHeight int) (int, int, error)
+}
+
+type nativeWindowVisibilityChecker interface {
+	IsWindowVisible(nativeWindowPtr uintptr) bool
+}
+
+func (d *DesktopApp) isPopupVisible() bool {
+	if d.popupWin == nil {
+		return false
+	}
+	if visChecker, ok := d.winInt.(nativeWindowVisibilityChecker); ok {
+		if nw := d.popupWin.NativeWindow(); nw != nil {
+			return visChecker.IsWindowVisible(uintptr(nw))
+		}
+	}
+	return d.popupWin.IsVisible()
+}
+
 func (d *DesktopApp) TogglePopup() {
-	if d.popupWin.IsVisible() {
+	d.togglePopupInternal(false)
+}
+
+func (d *DesktopApp) togglePopupInternal(fromTrayClick bool) {
+	if d.isPopupVisible() {
 		d.HidePopup()
 		return
 	}
-	d.ShowPopup()
+	d.showPopupInternal(fromTrayClick)
 }
 
 func (d *DesktopApp) ShowPopup() {
+	d.showPopupInternal(false)
+}
+
+func (d *DesktopApp) showPopupInternal(fromTrayClick bool) {
 	d.contextMenuOpen.Store(false)
 	_ = d.winInt.CapturePreviousApp(model.AppBundleID)
 	cfg := d.cfgMgr.Get()
+	d.suppressBlurUntil.Store(time.Now().Add(180 * time.Millisecond).UnixMilli())
+
 	positioned := false
-	if cfg.PopupPosition == "tray" && d.tray != nil {
-		if err := d.tray.PositionWindow(d.popupWin, 8); err == nil {
-			positioned = true
+	if cfg.PopupPosition == "tray" {
+		if trayPos, ok := d.winInt.(trayPopupOriginComputer); ok {
+			if x, y, err := trayPos.ComputeTrayPopupOrigin(fromTrayClick, PopupWidth, PopupHeight); err == nil {
+				d.popupWin.SetPosition(x, y)
+				positioned = true
+			}
 		}
 	}
 	if !positioned {
@@ -413,7 +535,6 @@ func (d *DesktopApp) ShowPopup() {
 	if nw := d.popupWin.NativeWindow(); nw != nil {
 		_ = d.winInt.ConfigureFloatingPanel(uintptr(nw))
 	}
-	d.suppressBlurUntil.Store(time.Now().Add(180 * time.Millisecond).UnixMilli())
 	d.popupWin.Show()
 	d.popupWin.Focus()
 	d.Emit("popup:shown", map[string]any{

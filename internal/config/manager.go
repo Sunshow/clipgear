@@ -15,6 +15,9 @@ import (
 
 type AppConfig struct {
 	GlobalShortcut      string   `json:"globalShortcut"`
+	PrevTabShortcut     string   `json:"prevTabShortcut"`
+	NextTabShortcut     string   `json:"nextTabShortcut"`
+	PlainPasteShortcut  string   `json:"plainPasteShortcut"`
 	PopupPosition       string   `json:"popupPosition"`
 	LaunchAtLogin       bool     `json:"launchAtLogin"`
 	MoveToTopOnPaste    bool     `json:"moveToTopOnPaste"`
@@ -47,8 +50,11 @@ func defaultDeviceName() string {
 
 func DefaultConfig() AppConfig {
 	return AppConfig{
-		GlobalShortcut:   "Shift+Super+V",
-		PopupPosition:    "tray",
+		GlobalShortcut:     "Shift+Super+V",
+		PrevTabShortcut:    "Shift+Super+[",
+		NextTabShortcut:    "Shift+Super+]",
+		PlainPasteShortcut: "Super+Enter",
+		PopupPosition:      "tray",
 		LaunchAtLogin:    false,
 		MoveToTopOnPaste: true,
 		Theme:            "system",
@@ -118,6 +124,10 @@ func NewFileManager(path string) (*FileManager, error) {
 }
 
 func normalizeConfig(c *AppConfig) {
+	c.GlobalShortcut = strings.TrimSpace(c.GlobalShortcut)
+	c.PrevTabShortcut = strings.TrimSpace(c.PrevTabShortcut)
+	c.NextTabShortcut = strings.TrimSpace(c.NextTabShortcut)
+	c.PlainPasteShortcut = strings.TrimSpace(c.PlainPasteShortcut)
 	if c.PopupPosition != "tray" && c.PopupPosition != "cursor" && c.PopupPosition != "center" {
 		c.PopupPosition = "tray"
 	}

@@ -34,6 +34,10 @@ func (a *Adapter) ConfigureFloatingPanel(nativeWindowPtr uintptr) error {
 	return nil
 }
 
+func (a *Adapter) IsWindowVisible(nativeWindowPtr uintptr) bool {
+	return C.cg_is_window_visible(C.uintptr_t(nativeWindowPtr)) != 0
+}
+
 func (a *Adapter) SetSettingsWindowOpen(nativeWindowPtr uintptr, open bool) error {
 	flag := 0
 	if open {
@@ -60,6 +64,16 @@ func (a *Adapter) ComputePopupOrigin(pos platform.PopupPosition, winWidth, winHe
 	}
 	var cx, cy C.int
 	C.cg_compute_popup_origin(C.int(mode), C.int(winWidth), C.int(winHeight), &cx, &cy)
+	return int(cx), int(cy), nil
+}
+
+func (a *Adapter) ComputeTrayPopupOrigin(fromTrayClick bool, winWidth, winHeight int) (int, int, error) {
+	clicked := 0
+	if fromTrayClick {
+		clicked = 1
+	}
+	var cx, cy C.int
+	C.cg_compute_tray_popup_origin(C.int(clicked), C.int(winWidth), C.int(winHeight), &cx, &cy)
 	return int(cx), int(cy), nil
 }
 

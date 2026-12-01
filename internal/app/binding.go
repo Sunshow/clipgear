@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"os/exec"
+	"strings"
 	stdsync "sync"
 	"time"
 
@@ -152,8 +154,142 @@ func (b *ClipGearBinding) GetConfig() config.AppConfig {
 	return b.cfgMgr.Get()
 }
 
+var reservedSystemShortcuts = map[string]string{
+	"Super+Q": "退出应用",
+	"Super+,": "打开偏好设置",
+}
+
+var reservedPopupShortcuts = map[string]string{
+	"Super+Y":         "预览 / 编辑",
+	"Super+P":         "置顶 / 取消置顶",
+	"Super+Backspace": "删除记录",
+	"Super+F":         "聚焦搜索框",
+	"Super+1":         "快速粘贴第 1 项",
+	"Super+2":         "快速粘贴第 2 项",
+	"Super+3":         "快速粘贴第 3 项",
+	"Super+4":         "快速粘贴第 4 项",
+	"Super+5":         "快速粘贴第 5 项",
+	"Super+6":         "快速粘贴第 6 项",
+	"Super+7":         "快速粘贴第 7 项",
+	"Super+8":         "快速粘贴第 8 项",
+	"Super+9":         "快速粘贴第 9 项",
+}
+
+func canonicalizeShortcut(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	parts := strings.Split(trimmed, "+")
+	var hasCtrl, hasAlt, hasShift, hasSuper bool
+	for i := 0; i < len(parts)-1; i++ {
+		switch strings.ToLower(strings.TrimSpace(parts[i])) {
+		case "ctrl", "control":
+			hasCtrl = true
+		case "alt", "option", "optionoralt":
+			hasAlt = true
+		case "shift":
+			hasShift = true
+		case "super", "cmd", "command", "cmdorctrl":
+			hasSuper = true
+		}
+	}
+	key := strings.TrimSpace(parts[len(parts)-1])
+	switch strings.ToLower(key) {
+	case "return", "enter":
+		key = "Enter"
+	case "space":
+		key = "Space"
+	case "tab":
+		key = "Tab"
+	case "backspace":
+		key = "Backspace"
+	case "delete":
+		key = "Delete"
+	case "home":
+		key = "Home"
+	case "end":
+		key = "End"
+	case "up", "arrowup":
+		key = "ArrowUp"
+	case "down", "arrowdown":
+		key = "ArrowDown"
+	case "left", "arrowleft":
+		key = "ArrowLeft"
+	case "right", "arrowright":
+		key = "ArrowRight"
+	case "pageup", "page up":
+		key = "PageUp"
+	case "pagedown", "page down":
+		key = "PageDown"
+	default:
+		if len(key) == 1 {
+			key = strings.ToUpper(key)
+		} else if len(key) >= 2 && (key[0] == 'f' || key[0] == 'F') {
+			key = strings.ToUpper(key)
+		}
+	}
+	out := make([]string, 0, 5)
+	if hasCtrl {
+		out = append(out, "Ctrl")
+	}
+	if hasAlt {
+		out = append(out, "Alt")
+	}
+	if hasShift {
+		out = append(out, "Shift")
+	}
+	if hasSuper {
+		out = append(out, "Super")
+	}
+	out = append(out, key)
+	return strings.Join(out, "+")
+}
+
+func validateAndNormalizeShortcuts(c *config.AppConfig) error {
+	c.GlobalShortcut = canonicalizeShortcut(c.GlobalShortcut)
+	c.PlainPasteShortcut = canonicalizeShortcut(c.PlainPasteShortcut)
+	c.PrevTabShortcut = canonicalizeShortcut(c.PrevTabShortcut)
+	c.NextTabShortcut = canonicalizeShortcut(c.NextTabShortcut)
+
+	type entry struct {
+		label string
+		val   string
+		popup bool
+	}
+	entries := []entry{
+		{label: "全局唤起弹窗", val: c.GlobalShortcut, popup: false},
+		{label: "纯文本粘贴", val: c.PlainPasteShortcut, popup: true},
+		{label: "切换到左侧标签", val: c.PrevTabShortcut, popup: true},
+		{label: "切换到右侧标签", val: c.NextTabShortcut, popup: true},
+	}
+
+	seen := make(map[string]string, len(entries))
+	for _, e := range entries {
+		if e.val == "" {
+			continue
+		}
+		if reservedLabel, exists := reservedSystemShortcuts[e.val]; exists {
+			return fmt.Errorf("快捷键 %s 已被系统功能「%s」保留", formatShortcutMac(e.val), reservedLabel)
+		}
+		if e.popup {
+			if reservedLabel, exists := reservedPopupShortcuts[e.val]; exists {
+				return fmt.Errorf("快捷键 %s 已被弹窗内置功能「%s」占用", formatShortcutMac(e.val), reservedLabel)
+			}
+		}
+		if prevLabel, dup := seen[e.val]; dup {
+			return fmt.Errorf("快捷键冲突：「%s」与「%s」不能绑定相同的组合键 (%s)", prevLabel, e.label, formatShortcutMac(e.val))
+		}
+		seen[e.val] = e.label
+	}
+	return nil
+}
+
 func (b *ClipGearBinding) UpdateConfig(next config.AppConfig) (config.AppConfig, error) {
 	prev := b.cfgMgr.Get()
+	if err := validateAndNormalizeShortcuts(&next); err != nil {
+		return prev, err
+	}
 	if b.winCtrl != nil && next.GlobalShortcut != prev.GlobalShortcut {
 		if err := b.winCtrl.RebindGlobalShortcut(prev.GlobalShortcut, next.GlobalShortcut); err != nil {
 			return prev, err

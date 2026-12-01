@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { nextTick, onMounted, onUnmounted, ref } from 'vue'
+import { nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { BUILTIN_TABS } from '../composables/useClipboardPopup'
 import type { Collection, FilterTab } from '../types/models'
 
-defineProps<{
+const props = defineProps<{
   activeFilter: FilterTab
   activeCollectionId: string
   collections: Collection[]
@@ -23,8 +23,21 @@ const menuCol = ref<Collection | null>(null)
 const menuPos = ref({ x: 80, y: 72 })
 const renamingId = ref('')
 const renameDraft = ref('')
+const scrollContainerEl = ref<HTMLDivElement | null>(null)
 const createInputEl = ref<HTMLInputElement | null>(null)
 const renameInputEl = ref<HTMLInputElement | null>(null)
+
+watch(
+  () => [props.activeFilter, props.activeCollectionId],
+  () => {
+    void nextTick(() => {
+      const activeEl = scrollContainerEl.value?.querySelector(
+        '[data-active-tab="true"]',
+      ) as HTMLElement | null
+      activeEl?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
+    })
+  },
+)
 
 function startCreate() {
   creating.value = true
@@ -86,11 +99,15 @@ onUnmounted(() => window.removeEventListener('click', closeColMenu))
 </script>
 
 <template>
-  <div class="relative flex items-center gap-1 px-2.5 py-1.5 overflow-x-auto border-b border-black/8 dark:border-white/10 text-xs">
+  <div
+    ref="scrollContainerEl"
+    class="relative flex items-center gap-1 px-2.5 py-1.5 overflow-x-auto border-b border-black/8 dark:border-white/10 text-xs"
+  >
     <button
       v-for="tab in BUILTIN_TABS"
       :key="tab.key"
       type="button"
+      :data-active-tab="!activeCollectionId && activeFilter === tab.key ? 'true' : undefined"
       class="px-2 py-0.5 rounded-md whitespace-nowrap transition-colors"
       :class="
         !activeCollectionId && activeFilter === tab.key
@@ -120,6 +137,7 @@ onUnmounted(() => window.removeEventListener('click', closeColMenu))
       <button
         v-else
         type="button"
+        :data-active-tab="activeCollectionId === col.id ? 'true' : undefined"
         class="px-2 py-0.5 rounded-md whitespace-nowrap transition-colors"
         :class="
           activeCollectionId === col.id

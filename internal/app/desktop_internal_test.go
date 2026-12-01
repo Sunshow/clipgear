@@ -297,3 +297,18 @@ func TestDesktopApp_SetSyncControllerPropagatesToBinding(t *testing.T) {
 		t.Fatal("expected error from GetSyncStatus when controller is nil")
 	}
 }
+
+func TestNormalizeWailsAcceleratorAndFormatShowMenuLabel(t *testing.T) {
+	if got := normalizeWailsAccelerator("Shift+Super+V"); got != "Shift+CmdOrCtrl+V" {
+		t.Fatalf("normalizeWailsAccelerator(Shift+Super+V) = %q", got)
+	}
+	if got := normalizeWailsAccelerator("Alt+Super+ArrowLeft"); got != "Alt+CmdOrCtrl+Left" {
+		t.Fatalf("normalizeWailsAccelerator(Alt+Super+ArrowLeft) = %q", got)
+	}
+	if got := formatShowMenuLabel("Shift+Super+V"); got != "显示 ClipGear (⇧⌘V)" {
+		t.Fatalf("formatShowMenuLabel(Shift+Super+V) = %q", got)
+	}
+	if got := formatShowMenuLabel("  "); got != "显示 ClipGear" {
+		t.Fatalf("formatShowMenuLabel(empty) = %q", got)
+	}
+}

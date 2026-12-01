@@ -77,7 +77,7 @@ func TestFileManager_DefaultsPersistenceAndSubscribe(t *testing.T) {
 	}
 
 	got := mgr.Get()
-	if got.GlobalShortcut != "Shift+Super+V" || got.MaxBlobSizeMB != 50 || got.DeviceID == "" {
+	if got.GlobalShortcut != "Shift+Super+V" || got.PrevTabShortcut != "Shift+Super+[" || got.NextTabShortcut != "Shift+Super+]" || got.PlainPasteShortcut != "Super+Enter" || got.MaxBlobSizeMB != 50 || got.DeviceID == "" {
 		t.Fatalf("unexpected defaults: %+v", got)
 	}
 
@@ -239,6 +239,23 @@ func TestFileManager_SyncConfigDefaultsAndNormalization(t *testing.T) {
 	legacyCfg := legacyMgr.Get()
 	if legacyCfg.SyncEnabled || legacyCfg.AutoRelayClipboard || legacyCfg.AutoPrefetchMaxMB != 2 || strings.TrimSpace(legacyCfg.DeviceName) == "" {
 		t.Fatalf("unexpected legacy decoded config: %+v", legacyCfg)
+	}
+	if legacyCfg.PrevTabShortcut != "Shift+Super+[" || legacyCfg.NextTabShortcut != "Shift+Super+]" || legacyCfg.PlainPasteShortcut != "Super+Enter" {
+		t.Fatalf("expected legacy config to backfill new shortcut defaults, got %+v", legacyCfg)
+	}
+
+	// 1b. 显式清空快捷键 ("") 应保留为空而非被默认值覆盖
+	clearedScPath := filepath.Join(t.TempDir(), "cleared_sc.json")
+	if err := os.WriteFile(clearedScPath, []byte(`{"prevTabShortcut":"","plainPasteShortcut":"   "}`), 0o600); err != nil {
+		t.Fatalf("WriteFile(cleared_sc) error = %v", err)
+	}
+	clearedScMgr, err := config.NewFileManager(clearedScPath)
+	if err != nil {
+		t.Fatalf("NewFileManager(cleared_sc) error = %v", err)
+	}
+	clearedScCfg := clearedScMgr.Get()
+	if clearedScCfg.PrevTabShortcut != "" || clearedScCfg.PlainPasteShortcut != "" || clearedScCfg.NextTabShortcut != "Shift+Super+]" {
+		t.Fatalf("expected explicit empty shortcuts preserved, got %+v", clearedScCfg)
 	}
 
 	// 2. 显式设为 0 保持 0（仅自动拉取缩略图）

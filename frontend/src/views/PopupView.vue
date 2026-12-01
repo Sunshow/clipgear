@@ -7,6 +7,11 @@ import SearchBar from '../components/SearchBar.vue'
 import FilterTabs from '../components/FilterTabs.vue'
 import VirtualClipList from '../components/VirtualClipList.vue'
 import QuickPreviewModal from '../components/QuickPreviewModal.vue'
+import {
+  formatShortcutDisplay,
+  matchesShortcut,
+  withDefaultShortcuts,
+} from '../utils/shortcuts'
 import type { ClipItemSummary, PasteMode, SyncStatus } from '../types/models'
 
 const props = withDefaults(defineProps<{ api?: BackendAPI }>(), {
@@ -24,6 +29,12 @@ let unmounted = false
 
 const themeMode = computed(() => state.config.value?.theme ?? 'system')
 useTheme(themeMode)
+
+const effectiveShortcuts = computed(() => withDefaultShortcuts(state.config.value ?? {}))
+const plainPasteHintLabel = computed(() => {
+  const formatted = formatShortcutDisplay(effectiveShortcuts.value.plainPasteShortcut)
+  return formatted || '⇧↩'
+})
 
 const statusCountLabel = computed(() => {
   if (state.totalCount.value === -1 && state.hasMore.value) {
@@ -330,13 +341,13 @@ function onGlobalKeyDown(e: KeyboardEvent) {
     return
   }
 
-  if (e.metaKey && !e.ctrlKey && !e.altKey && e.key.toLowerCase() === 'q') {
+  if (e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'q') {
     e.preventDefault()
     void props.api.quitApp().catch(reportError)
     return
   }
 
-  if (e.metaKey && !e.ctrlKey && !e.altKey && e.key === ',') {
+  if (e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && e.key === ',') {
     e.preventDefault()
     onOpenSettings()
     return
@@ -354,7 +365,64 @@ function onGlobalKeyDown(e: KeyboardEvent) {
     return
   }
 
-  if (e.metaKey && !e.ctrlKey && !e.altKey && e.key.toLowerCase() === 'y') {
+  const shortcuts = effectiveShortcuts.value
+
+  if (state.previewDetail.value) {
+    if (matchesShortcut(e, shortcuts.plainPasteShortcut)) {
+      e.preventDefault()
+      pasteFromPreview('plaintext')
+      return
+    }
+    if (e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'y') {
+      e.preventDefault()
+      void state.togglePreview().catch(reportError)
+      return
+    }
+    if (
+      !e.metaKey &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      !e.shiftKey &&
+      e.key === ' ' &&
+      state.keyword.value === '' &&
+      !(e.target instanceof HTMLButtonElement)
+    ) {
+      e.preventDefault()
+      void state.togglePreview().catch(reportError)
+      return
+    }
+    if (
+      e.key === 'Enter' &&
+      !e.metaKey &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      !(e.target instanceof HTMLButtonElement)
+    ) {
+      e.preventDefault()
+      pasteFromPreview(e.shiftKey ? 'plaintext' : 'original')
+    }
+    return
+  }
+
+  if (matchesShortcut(e, shortcuts.plainPasteShortcut)) {
+    e.preventDefault()
+    void state.triggerPaste(state.selectedIndex.value, 'plaintext').catch(reportError)
+    return
+  }
+
+  if (matchesShortcut(e, shortcuts.prevTabShortcut)) {
+    e.preventDefault()
+    state.cycleTab(-1)
+    return
+  }
+
+  if (matchesShortcut(e, shortcuts.nextTabShortcut)) {
+    e.preventDefault()
+    state.cycleTab(1)
+    return
+  }
+
+  if (e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'y') {
     e.preventDefault()
     void state.togglePreview().catch(reportError)
     return
@@ -364,24 +432,16 @@ function onGlobalKeyDown(e: KeyboardEvent) {
     !e.metaKey &&
     !e.ctrlKey &&
     !e.altKey &&
+    !e.shiftKey &&
     e.key === ' ' &&
-    state.keyword.value === '' &&
-    !(state.previewDetail.value && e.target instanceof HTMLButtonElement)
+    state.keyword.value === ''
   ) {
     e.preventDefault()
     void state.togglePreview().catch(reportError)
     return
   }
 
-  if (state.previewDetail.value) {
-    if (e.key === 'Enter' && !(e.target instanceof HTMLButtonElement)) {
-      e.preventDefault()
-      pasteFromPreview(e.shiftKey ? 'plaintext' : 'original')
-    }
-    return
-  }
-
-  if (e.metaKey && !e.ctrlKey && !e.altKey && e.key >= '1' && e.key <= '9') {
+  if (e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && e.key >= '1' && e.key <= '9') {
     e.preventDefault()
     void state.triggerPaste(Number(e.key) - 1, 'original').catch(reportError)
     return
@@ -403,13 +463,13 @@ function onGlobalKeyDown(e: KeyboardEvent) {
     return
   }
 
-  if (e.key === 'Tab') {
+  if (e.key === 'Tab' && !e.metaKey && !e.ctrlKey && !e.altKey) {
     e.preventDefault()
     state.cycleTab(e.shiftKey ? -1 : 1)
     return
   }
 
-  if (e.key === 'Enter') {
+  if (e.key === 'Enter' && !e.metaKey && !e.ctrlKey && !e.altKey) {
     e.preventDefault()
     void state
       .triggerPaste(state.selectedIndex.value, e.shiftKey ? 'plaintext' : 'original')
@@ -417,7 +477,14 @@ function onGlobalKeyDown(e: KeyboardEvent) {
     return
   }
 
-  if (e.metaKey && !e.ctrlKey && !e.altKey && e.key.toLowerCase() === 'p' && state.selectedItem.value) {
+  if (
+    e.metaKey &&
+    !e.ctrlKey &&
+    !e.altKey &&
+    !e.shiftKey &&
+    e.key.toLowerCase() === 'p' &&
+    state.selectedItem.value
+  ) {
     e.preventDefault()
     void props.api
       .setPinned(state.selectedItem.value.id, !state.selectedItem.value.isPinned)
@@ -426,7 +493,14 @@ function onGlobalKeyDown(e: KeyboardEvent) {
     return
   }
 
-  if (e.metaKey && !e.ctrlKey && !e.altKey && e.key === 'Backspace' && state.selectedItem.value) {
+  if (
+    e.metaKey &&
+    !e.ctrlKey &&
+    !e.altKey &&
+    !e.shiftKey &&
+    e.key === 'Backspace' &&
+    state.selectedItem.value
+  ) {
     e.preventDefault()
     void props.api
       .deleteItem(state.selectedItem.value.id)
@@ -435,7 +509,7 @@ function onGlobalKeyDown(e: KeyboardEvent) {
     return
   }
 
-  if (e.metaKey && !e.ctrlKey && !e.altKey && e.key.toLowerCase() === 'f') {
+  if (e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'f') {
     e.preventDefault()
     searchBarRef.value?.focus()
     return
@@ -685,7 +759,7 @@ onUnmounted(() => {
         class="w-full px-3 py-1.5 text-left hover:bg-blue-500 hover:text-white"
         @click="onContextPaste(contextMenu.item.id, 'plaintext')"
       >
-        纯文本粘贴 (⇧↩)
+        纯文本粘贴 ({{ plainPasteHintLabel }})
       </button>
       <button
         type="button"

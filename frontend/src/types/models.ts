@@ -57,6 +57,9 @@ export interface Collection {
 
 export interface AppConfig {
   globalShortcut: string
+  prevTabShortcut: string
+  nextTabShortcut: string
+  plainPasteShortcut: string
   popupPosition: 'tray' | 'cursor' | 'center'
   launchAtLogin: boolean
   moveToTopOnPaste: boolean

@@ -19,6 +19,14 @@ vi.mock('@wailsio/runtime', () => ({
 import { defaultBackendAPI, type BackendAPI } from '../api/bridge'
 import { useTheme } from '../composables/useTheme'
 import { BUILTIN_TABS, useClipboardPopup } from '../composables/useClipboardPopup'
+import {
+  DEFAULT_SHORTCUTS,
+  canonicalizeShortcut,
+  formatShortcutDisplay,
+  matchesShortcut,
+  recordShortcutFromEvent,
+  validateShortcutCandidate,
+} from '../utils/shortcuts'
 import SearchBar from '../components/SearchBar.vue'
 import FilterTabs from '../components/FilterTabs.vue'
 import ClipCard from '../components/ClipCard.vue'
@@ -100,6 +108,9 @@ function createMockAPI(seedItems: ClipItemSummary[] = [makeItem()]): BackendAPI 
     setItemCollections: vi.fn(async () => {}),
     getConfig: vi.fn(async () => ({
       globalShortcut: 'Shift+Super+V',
+      prevTabShortcut: 'Shift+Super+[',
+      nextTabShortcut: 'Shift+Super+]',
+      plainPasteShortcut: 'Super+Enter',
       popupPosition: 'tray' as const,
       launchAtLogin: false,
       moveToTopOnPaste: true,
@@ -123,6 +134,9 @@ function createMockAPI(seedItems: ClipItemSummary[] = [makeItem()]): BackendAPI 
     updateConfig: vi.fn(async (cfg) => cfg),
     setPauseCapture: vi.fn(async (paused) => ({
       globalShortcut: 'Shift+Super+V',
+      prevTabShortcut: 'Shift+Super+[',
+      nextTabShortcut: 'Shift+Super+]',
+      plainPasteShortcut: 'Super+Enter',
       popupPosition: 'tray' as const,
       launchAtLogin: false,
       moveToTopOnPaste: true,
@@ -836,5 +850,55 @@ describe('Core Popup Components', () => {
     } finally {
       offsetHeightSpy.mockRestore()
     }
+  })
+})
+
+describe('shortcuts utility', () => {
+  it('records, matches, formats, and validates macOS combinations including shifted brackets and Enter', () => {
+    // 1. macOS 按下 Cmd+Shift+[ 时，WebKit 汇报 key='{' 且 code='BracketLeft'
+    const cmdShiftLeftBracket = new KeyboardEvent('keydown', {
+      key: '{',
+      code: 'BracketLeft',
+      metaKey: true,
+      shiftKey: true,
+    })
+    expect(recordShortcutFromEvent(cmdShiftLeftBracket)).toBe('Shift+Super+[')
+    expect(matchesShortcut(cmdShiftLeftBracket, 'Shift+Super+[')).toBe(true)
+    expect(matchesShortcut(cmdShiftLeftBracket, 'Super+[')).toBe(false)
+    expect(formatShortcutDisplay('Shift+Super+[')).toBe('⇧⌘[')
+
+    // 2. 无 code 的合成键盘事件同样兼容匹配
+    const syntheticRightBracket = new KeyboardEvent('keydown', {
+      key: ']',
+      metaKey: true,
+      shiftKey: true,
+    })
+    expect(matchesShortcut(syntheticRightBracket, 'Shift+Super+]')).toBe(true)
+    expect(formatShortcutDisplay('Shift+Super+]')).toBe('⇧⌘]')
+
+    // 3. Cmd+Enter 纯文本粘贴录制与显示
+    const cmdEnter = new KeyboardEvent('keydown', {
+      key: 'Enter',
+      code: 'Enter',
+      metaKey: true,
+    })
+    expect(recordShortcutFromEvent(cmdEnter)).toBe('Super+Enter')
+    expect(matchesShortcut(cmdEnter, 'Super+Enter')).toBe(true)
+    expect(formatShortcutDisplay('Super+Enter')).toBe('⌘↩')
+
+    // 4. 规范化与冲突检测
+    expect(canonicalizeShortcut('cmd+shift+]')).toBe('Shift+Super+]')
+    expect(
+      validateShortcutCandidate('nextTabShortcut', 'Shift+Super+[', DEFAULT_SHORTCUTS),
+    ).toContain('切换到左侧标签')
+    expect(
+      validateShortcutCandidate('plainPasteShortcut', 'Super+F', DEFAULT_SHORTCUTS),
+    ).toContain('聚焦搜索框')
+    expect(
+      validateShortcutCandidate('globalShortcut', 'Super+Q', DEFAULT_SHORTCUTS),
+    ).toContain('退出应用')
+    expect(
+      validateShortcutCandidate('plainPasteShortcut', 'Alt+Enter', DEFAULT_SHORTCUTS),
+    ).toBeNull()
   })
 })

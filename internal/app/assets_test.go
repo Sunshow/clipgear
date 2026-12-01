@@ -381,19 +381,40 @@ func TestClipGearBinding_FacadeWorkflows_AndConfigGuards(t *testing.T) {
 		t.Fatalf("expected shortcut conflict to preserve previous shortcut, got %+v, err=%v", returnedCfg, err)
 	}
 
-	// UpdateConfig：快捷键重绑成功 + LaunchAtLogin 失败时发出 warn toast 且保留 DeviceID
+	// UpdateConfig：自定义快捷键重复冲突或占用保留键时直接拦截且不触发 RebindGlobalShortcut
+	dupAttempt := origCfg
+	dupAttempt.PrevTabShortcut = "super+enter"
+	dupAttempt.PlainPasteShortcut = "Super+Enter"
+	if _, err := binding.UpdateConfig(dupAttempt); err == nil {
+		t.Fatal("expected duplicate custom shortcut error, got nil")
+	}
+	reservedAttempt := origCfg
+	reservedAttempt.PlainPasteShortcut = "Super+F"
+	if _, err := binding.UpdateConfig(reservedAttempt); err == nil {
+		t.Fatal("expected reserved popup shortcut error, got nil")
+	}
+	sysReservedAttempt := origCfg
+	sysReservedAttempt.GlobalShortcut = "Super+Q"
+	if _, err := binding.UpdateConfig(sysReservedAttempt); err == nil {
+		t.Fatal("expected reserved system shortcut error, got nil")
+	}
+
+	// UpdateConfig：快捷键重绑成功 + 自定义快捷键规范化落盘 + LaunchAtLogin 失败时发出 warn toast 且保留 DeviceID
 	winCtrl.rebindErr = nil
 	toastBefore := emitter.countByName("app:toast")
 	validNext := origCfg
 	validNext.GlobalShortcut = "Ctrl+Shift+V"
+	validNext.PrevTabShortcut = "alt+["
+	validNext.NextTabShortcut = "alt+]"
+	validNext.PlainPasteShortcut = "alt+return"
 	validNext.LaunchAtLogin = true
 	validNext.DeviceID = "tampered-device-id"
 	savedCfg, err := binding.UpdateConfig(validNext)
 	if err != nil {
 		t.Fatalf("UpdateConfig() unexpected error = %v", err)
 	}
-	if savedCfg.DeviceID != origCfg.DeviceID || savedCfg.GlobalShortcut != "Ctrl+Shift+V" {
-		t.Fatalf("expected DeviceID preserved and shortcut updated, got %+v", savedCfg)
+	if savedCfg.DeviceID != origCfg.DeviceID || savedCfg.GlobalShortcut != "Ctrl+Shift+V" || savedCfg.PrevTabShortcut != "Alt+[" || savedCfg.NextTabShortcut != "Alt+]" || savedCfg.PlainPasteShortcut != "Alt+Enter" {
+		t.Fatalf("expected DeviceID preserved and shortcuts canonicalized, got %+v", savedCfg)
 	}
 	if emitter.countByName("app:toast") <= toastBefore {
 		t.Fatal("expected warn toast when SetLaunchAtLogin returns error")

@@ -38,10 +38,12 @@ void cg_frontmost_app(char **out_bundle_id, char **out_name);
 unsigned char *cg_extract_app_icon_png(const char *bundle_id, size_t *out_len);
 
 void cg_configure_floating_panel(uintptr_t ns_window_ptr);
+int cg_is_window_visible(uintptr_t ns_window_ptr);
 void cg_set_settings_window_open(uintptr_t ns_window_ptr, int is_open);
 void cg_set_accessory_policy(void);
 void cg_capture_previous_app(const char *self_bundle_id);
 void cg_compute_popup_origin(int mode, int win_w, int win_h, int *out_x, int *out_y);
+void cg_compute_tray_popup_origin(int from_tray_click, int win_w, int win_h, int *out_x, int *out_y);
 int cg_is_accessibility_trusted(int prompt_user);
 void cg_open_accessibility_settings(void);
 void cg_current_app_bundle(char **out_bundle_id, char **out_bundle_path);

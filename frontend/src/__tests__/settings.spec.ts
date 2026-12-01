@@ -28,6 +28,9 @@ vi.stubGlobal(
 function makeDefaultConfig(overrides: Partial<AppConfig> = {}): AppConfig {
   return {
     globalShortcut: 'Shift+Super+V',
+    prevTabShortcut: 'Shift+Super+[',
+    nextTabShortcut: 'Shift+Super+]',
+    plainPasteShortcut: 'Super+Enter',
     popupPosition: 'tray',
     launchAtLogin: false,
     moveToTopOnPaste: true,
@@ -382,81 +385,21 @@ describe('SettingsView four tabs & interactions', () => {
     window.history.replaceState({}, '', '/')
   })
 
-  it('handles General tab: shortcut recording, conflict rollback, events, theme, accessibility, and Cmd+Q', async () => {
+  it('handles General and dedicated Shortcuts tabs: multi-shortcut recording, conflicts, clear/reset, events, theme, accessibility, and Cmd+Q', async () => {
     const { api, eventHandlers } = createSettingsMockAPI()
     const wrapper = mount(SettingsView, { props: { api } })
     await flushPromises()
 
-    expect(wrapper.text()).toContain('Shift+Super+V')
+    // 1. 默认进入「通用」标签页：验证权限授权、弹窗位置、深色主题、开机自启
     expect(wrapper.text()).toContain('未授权：当前仅写回剪贴板，需手动 ⌘V')
+    expect(wrapper.find('[data-testid="shortcuts-settings-panel"]').exists()).toBe(false)
 
-    // 点击授权按钮 -> 更新为已授权状态
     const authBtn = wrapper.findAll('button').find((b) => b.text() === '前往系统设置授权')!
     await authBtn.trigger('click')
     await flushPromises()
     expect(api.requestAccessibilityPermission).toHaveBeenCalledTimes(1)
     expect(wrapper.text()).toContain('已授权：支持自动发送 ⌘V 粘贴')
 
-    // 快捷键录制：点击进入录制 -> Esc 取消录制
-    const recordBtn = wrapper.findAll('button').find((b) => b.text() === 'Shift+Super+V')!
-    await recordBtn.trigger('click')
-    expect(recordBtn.text()).toBe('请按下组合键...')
-
-    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
-    await flushPromises()
-    expect(recordBtn.text()).toBe('Shift+Super+V')
-    expect(api.updateConfig).not.toHaveBeenCalled()
-
-    // 快捷键录制：单修饰键或无修饰键不触发保存，Ctrl+Alt+KeyC 保存为 Ctrl+Alt+C
-    await recordBtn.trigger('click')
-    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Meta', metaKey: true }))
-    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'v', code: 'KeyV' }))
-    expect(api.updateConfig).not.toHaveBeenCalled()
-
-    window.dispatchEvent(
-      new KeyboardEvent('keydown', {
-        key: 'ç',
-        code: 'KeyC',
-        ctrlKey: true,
-        altKey: true,
-      }),
-    )
-    await flushPromises()
-    expect(api.updateConfig).toHaveBeenCalledWith(
-      expect.objectContaining({ globalShortcut: 'Ctrl+Alt+C' }),
-    )
-    expect(wrapper.text()).toContain('Ctrl+Alt+C')
-    expect(wrapper.text()).toContain('已保存设置')
-
-    // 快捷键录制支持 Alt+Space 组合键
-    await recordBtn.trigger('click')
-    window.dispatchEvent(
-      new KeyboardEvent('keydown', {
-        key: ' ',
-        code: 'Space',
-        altKey: true,
-      }),
-    )
-    await flushPromises()
-    expect(api.updateConfig).toHaveBeenLastCalledWith(
-      expect.objectContaining({ globalShortcut: 'Alt+Space' }),
-    )
-
-    // 快捷键冲突：updateConfig 抛错时显示红字报错并回滚为原快捷键
-    vi.mocked(api.updateConfig).mockRejectedValueOnce(new Error('全局快捷键 Super+Space 已被占用'))
-    await recordBtn.trigger('click')
-    window.dispatchEvent(
-      new KeyboardEvent('keydown', {
-        key: ' ',
-        code: 'Space',
-        metaKey: true,
-      }),
-    )
-    await flushPromises()
-    expect(wrapper.text()).toContain('全局快捷键 Super+Space 已被占用')
-    expect(recordBtn.text()).toBe('Alt+Space')
-
-    // 外观主题切换至 dark 与开机自启勾选
     const selects = wrapper.findAll('select')
     await selects[0].setValue('cursor')
     await selects[1].setValue('dark')
@@ -473,14 +416,160 @@ describe('SettingsView four tabs & interactions', () => {
       expect.objectContaining({ launchAtLogin: true }),
     )
 
-    // Wails 事件同步：config:changed 与 shortcut:conflict
+    // 启动时若收到全局快捷键冲突事件，在「通用」页顶部显示告警且点击「前往设置」可直达独立「快捷键」页
+    eventHandlers.get('shortcut:conflict')?.({ message: '启动时快捷键冲突' })
+    await flushPromises()
+    expect(wrapper.text()).toContain('启动时快捷键冲突')
+    await wrapper.findAll('button').find((b) => b.text() === '前往设置')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="shortcuts-settings-panel"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="shortcut-error"]').text()).toBe('启动时快捷键冲突')
+
+    // 2. 独立「快捷键」标签页：默认展示 ⇧⌘V、⌘↩、⇧⌘[、⇧⌘]，且「恢复默认」初始禁用
+    const globalBtn = wrapper.find('[data-testid="shortcut-record-globalShortcut"]')
+    const plainBtn = wrapper.find('[data-testid="shortcut-record-plainPasteShortcut"]')
+    const prevTabBtn = wrapper.find('[data-testid="shortcut-record-prevTabShortcut"]')
+    const nextTabBtn = wrapper.find('[data-testid="shortcut-record-nextTabShortcut"]')
+    const resetBtn = wrapper.find('[data-testid="shortcuts-reset-defaults"]')
+
+    expect(globalBtn.text()).toBe('⇧⌘V')
+    expect(plainBtn.text()).toBe('⌘↩')
+    expect(prevTabBtn.text()).toBe('⇧⌘[')
+    expect(nextTabBtn.text()).toBe('⇧⌘]')
+    expect((resetBtn.element as HTMLButtonElement).disabled).toBe(true)
+
+    // 快捷键录制：点击进入录制 -> Esc 取消录制
+    const callsBeforeEsc = vi.mocked(api.updateConfig).mock.calls.length
+    await globalBtn.trigger('click')
+    expect(globalBtn.text()).toBe('请按下组合键...')
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+    await flushPromises()
+    expect(globalBtn.text()).toBe('⇧⌘V')
+    expect(api.updateConfig).toHaveBeenCalledTimes(callsBeforeEsc)
+
+    // 单修饰键或无修饰键不触发保存，Ctrl+Alt+KeyC 保存为 Ctrl+Alt+C (显示 ⌃⌥C)
+    await globalBtn.trigger('click')
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Meta', metaKey: true }))
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'v', code: 'KeyV' }))
+    expect(api.updateConfig).toHaveBeenCalledTimes(callsBeforeEsc)
+
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: 'ç',
+        code: 'KeyC',
+        ctrlKey: true,
+        altKey: true,
+      }),
+    )
+    await flushPromises()
+    expect(api.updateConfig).toHaveBeenLastCalledWith(
+      expect.objectContaining({ globalShortcut: 'Ctrl+Alt+C' }),
+    )
+    expect(globalBtn.text()).toBe('⌃⌥C')
+    expect((resetBtn.element as HTMLButtonElement).disabled).toBe(false)
+
+    // 录制支持 Alt+Space 组合键
+    await globalBtn.trigger('click')
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: ' ',
+        code: 'Space',
+        altKey: true,
+      }),
+    )
+    await flushPromises()
+    expect(api.updateConfig).toHaveBeenLastCalledWith(
+      expect.objectContaining({ globalShortcut: 'Alt+Space' }),
+    )
+    expect(globalBtn.text()).toBe('⌥Space')
+
+    // 自定义纯文本粘贴与左右切换标签快捷键
+    await plainBtn.trigger('click')
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', altKey: true }),
+    )
+    await flushPromises()
+    expect(api.updateConfig).toHaveBeenLastCalledWith(
+      expect.objectContaining({ plainPasteShortcut: 'Alt+Enter' }),
+    )
+    expect(plainBtn.text()).toBe('⌥↩')
+
+    await prevTabBtn.trigger('click')
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', { key: '“', code: 'BracketLeft', altKey: true }),
+    )
+    await flushPromises()
+    expect(api.updateConfig).toHaveBeenLastCalledWith(
+      expect.objectContaining({ prevTabShortcut: 'Alt+[' }),
+    )
+    expect(prevTabBtn.text()).toBe('⌥[')
+
+    // 重复冲突拦截：尝试将「切换到右侧标签」也录为 Alt+[ 时提示冲突且不发请求
+    const callsBeforeDup = vi.mocked(api.updateConfig).mock.calls.length
+    await nextTabBtn.trigger('click')
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', { key: '“', code: 'BracketLeft', altKey: true }),
+    )
+    await flushPromises()
+    expect(api.updateConfig).toHaveBeenCalledTimes(callsBeforeDup)
+    expect(wrapper.find('[data-testid="shortcut-error"]').text()).toContain('切换到左侧标签')
+    expect(nextTabBtn.text()).toBe('⇧⌘]')
+
+    // 弹窗保留快捷键拦截：尝试录制 ⌘F 提示已被「聚焦搜索框」占用
+    await plainBtn.trigger('click')
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'f', code: 'KeyF', metaKey: true }),
+    )
+    await flushPromises()
+    expect(api.updateConfig).toHaveBeenCalledTimes(callsBeforeDup)
+    expect(wrapper.find('[data-testid="shortcut-error"]').text()).toContain('聚焦搜索框')
+
+    // 后端全局快捷键冲突回滚：updateConfig 抛错时显示红字报错并回滚为原快捷键
+    vi.mocked(api.updateConfig).mockRejectedValueOnce(new Error('全局快捷键 Super+Space 已被占用'))
+    await globalBtn.trigger('click')
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: ' ',
+        code: 'Space',
+        metaKey: true,
+      }),
+    )
+    await flushPromises()
+    expect(wrapper.find('[data-testid="shortcut-error"]').text()).toContain(
+      '全局快捷键 Super+Space 已被占用',
+    )
+    expect(globalBtn.text()).toBe('⌥Space')
+
+    // 单项清除快捷键 (✕) -> 显示「未设置」，点击「恢复默认」一键还原全部 4 项默认快捷键
+    await wrapper.find('[data-testid="shortcut-clear-nextTabShortcut"]').trigger('click')
+    await flushPromises()
+    expect(nextTabBtn.text()).toBe('未设置')
+    expect(api.updateConfig).toHaveBeenLastCalledWith(
+      expect.objectContaining({ nextTabShortcut: '' }),
+    )
+
+    await resetBtn.trigger('click')
+    await flushPromises()
+    expect(api.updateConfig).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        globalShortcut: 'Shift+Super+V',
+        plainPasteShortcut: 'Super+Enter',
+        prevTabShortcut: 'Shift+Super+[',
+        nextTabShortcut: 'Shift+Super+]',
+      }),
+    )
+    expect(globalBtn.text()).toBe('⇧⌘V')
+    expect(plainBtn.text()).toBe('⌘↩')
+    expect(prevTabBtn.text()).toBe('⇧⌘[')
+    expect(nextTabBtn.text()).toBe('⇧⌘]')
+    expect((resetBtn.element as HTMLButtonElement).disabled).toBe(true)
+
+    // Wails 事件同步：config:changed
     eventHandlers.get('config:changed')?.(
       makeDefaultConfig({ globalShortcut: 'Shift+Alt+V', theme: 'light' }),
     )
-    eventHandlers.get('shortcut:conflict')?.({ message: '启动时快捷键冲突' })
     await flushPromises()
-    expect(wrapper.text()).toContain('Shift+Alt+V')
-    expect(wrapper.text()).toContain('启动时快捷键冲突')
+    expect(globalBtn.text()).toBe('⌥⇧V')
     expect(document.documentElement.classList.contains('dark')).toBe(false)
 
     // 非录制态按 ⌘Q 与点击左下角「退出 ClipGear」均调用 quitApp
@@ -497,12 +586,14 @@ describe('SettingsView four tabs & interactions', () => {
     const wrapper = mount(SettingsView, { props: { api } })
     await flushPromises()
 
-    // 若录制快捷键中途切换标签页，应自动退出录制态，不拦截后续表单输入
-    const recordBtn = wrapper.findAll('button').find((b) => b.text() === 'Shift+Super+V')!
+    // 若在「快捷键」标签页录制中途切换标签页，应自动退出录制态，不拦截后续表单输入
+    await wrapper.findAll('aside nav button')[1].trigger('click')
+    await flushPromises()
+    const recordBtn = wrapper.find('[data-testid="shortcut-record-globalShortcut"]')
     await recordBtn.trigger('click')
 
-    // 切换到「存储与清理」标签页（导航下标因插入第 2 项「云同步」顺延为 [2]）
-    await wrapper.findAll('aside nav button')[2].trigger('click')
+    // 切换到「存储与清理」标签页（导航下标：[0]通用 [1]快捷键 [2]云同步 [3]存储与清理）
+    await wrapper.findAll('aside nav button')[3].trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('活跃总记录：128 条（置顶 4 条）')
     expect(wrapper.text()).toContain('数据库 2.00 MB')
@@ -542,8 +633,8 @@ describe('SettingsView four tabs & interactions', () => {
     expect(api.clearUnprotectedHistory).toHaveBeenCalledTimes(1)
     expect(wrapper.text()).toContain('活跃总记录：4 条')
 
-    // 切换到「隐私与过滤」标签页（下标 [3]）
-    await wrapper.findAll('aside nav button')[3].trigger('click')
+    // 切换到「隐私与过滤」标签页（下标 [4]）
+    await wrapper.findAll('aside nav button')[4].trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('com.apple.keychainaccess')
 
@@ -584,8 +675,8 @@ describe('SettingsView four tabs & interactions', () => {
       }),
     )
 
-    // 切换到「关于与压测」标签页（下标 [4]）
-    await wrapper.findAll('aside nav button')[4].trigger('click')
+    // 切换到「关于与压测」标签页（下标 [5]）
+    await wrapper.findAll('aside nav button')[5].trigger('click')
     await flushPromises()
     expect(wrapper.text()).toMatch(/ClipGear v\d+\.\d+\.\d+/)
 
@@ -663,11 +754,11 @@ describe('SettingsView four tabs & interactions', () => {
       expect(api.listRecentSourceApps).toHaveBeenCalledTimes(2)
 
       // 切到「存储与清理」与「隐私与过滤」验证新复制记录已反映
-      await wrapper.findAll('aside nav button')[2].trigger('click')
+      await wrapper.findAll('aside nav button')[3].trigger('click')
       await flushPromises()
       expect(wrapper.text()).toContain('活跃总记录：135 条（置顶 5 条）')
 
-      await wrapper.findAll('aside nav button')[3].trigger('click')
+      await wrapper.findAll('aside nav button')[4].trigger('click')
       await flushPromises()
       expect(wrapper.find('select').text()).toContain('Figma (com.figma.Desktop)')
 
@@ -688,7 +779,7 @@ describe('SettingsView four tabs & interactions', () => {
 
       eventHandlers.get('settings:shown')?.({ accessibilityTrusted: false })
       await flushPromises()
-      await wrapper.findAll('aside nav button')[2].trigger('click')
+      await wrapper.findAll('aside nav button')[3].trigger('click')
       await flushPromises()
       expect(wrapper.text()).toContain('活跃总记录：142 条（置顶 5 条）')
 
@@ -726,7 +817,7 @@ describe('SettingsView four tabs & interactions', () => {
     expect(wrapper.find('[data-testid="sync-settings-panel"]').exists()).toBe(true)
 
     // 2. 手动切到「隐私与过滤」，收到不含 tab 的 settings:shown 时保持当前标签页不重置
-    await wrapper.findAll('aside nav button')[3].trigger('click')
+    await wrapper.findAll('aside nav button')[4].trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="sync-settings-panel"]').exists()).toBe(false)
     expect(wrapper.text()).toContain('忽略的应用黑名单')
@@ -736,7 +827,11 @@ describe('SettingsView four tabs & interactions', () => {
     expect(wrapper.text()).toContain('忽略的应用黑名单')
     expect(wrapper.find('[data-testid="sync-settings-panel"]').exists()).toBe(false)
 
-    // 3. 收到带 { tab: 'sync' } 的 settings:shown 时立即切换到「云同步」
+    // 3. 收到带 { tab: 'shortcuts' } 或 { tab: 'sync' } 的 settings:shown 时立即切换到目标标签页
+    eventHandlers.get('settings:shown')?.({ accessibilityTrusted: true, tab: 'shortcuts' })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="shortcuts-settings-panel"]').exists()).toBe(true)
+
     eventHandlers.get('settings:shown')?.({ accessibilityTrusted: true, tab: 'sync' })
     await flushPromises()
     expect(wrapper.find('[data-testid="sync-settings-panel"]').exists()).toBe(true)
@@ -1257,7 +1352,7 @@ describe('SettingsView four tabs & interactions', () => {
     await flushPromises()
     expect(wrapper.find('[data-testid="sync-settings-panel"]').exists()).toBe(false)
 
-    await wrapper.findAll('aside nav button')[1].trigger('click')
+    await wrapper.findAll('aside nav button')[2].trigger('click')
     await flushPromises()
     eventHandlers.get('settings:shown')?.({ accessibilityTrusted: true })
     await flushPromises()

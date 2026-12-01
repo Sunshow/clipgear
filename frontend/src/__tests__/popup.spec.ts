@@ -51,6 +51,9 @@ function createMockAPI(seedItems: ClipItemSummary[]): BackendAPI {
     setItemCollections: vi.fn(async () => {}),
     getConfig: vi.fn(async () => ({
       globalShortcut: 'Shift+Super+V',
+      prevTabShortcut: 'Shift+Super+[',
+      nextTabShortcut: 'Shift+Super+]',
+      plainPasteShortcut: 'Super+Enter',
       popupPosition: 'tray' as const,
       launchAtLogin: false,
       moveToTopOnPaste: true,
@@ -74,6 +77,9 @@ function createMockAPI(seedItems: ClipItemSummary[]): BackendAPI {
     updateConfig: vi.fn(async (c) => c),
     setPauseCapture: vi.fn(async (paused) => ({
       globalShortcut: 'Shift+Super+V',
+      prevTabShortcut: 'Shift+Super+[',
+      nextTabShortcut: 'Shift+Super+]',
+      plainPasteShortcut: 'Super+Enter',
       popupPosition: 'tray' as const,
       launchAtLogin: false,
       moveToTopOnPaste: true,
@@ -664,6 +670,128 @@ describe('PopupView keyboard interactions', () => {
     await syncBtn.trigger('click')
     await flushPromises()
     expect(api.openSettingsTab).toHaveBeenCalledWith('sync')
+
+    wrapper.unmount()
+  })
+
+  it('supports default Cmd+Shift+[] tab switching, Cmd+Enter plain text paste (in list & preview), and custom shortcut overrides', async () => {
+    const eventHandlers = new Map<string, (data: any) => void>()
+    const api = createMockAPI(sampleItems)
+    api.listCollections = vi.fn(async () => [
+      { id: 'col-dev', name: '开发片段', icon: 'folder', sortOrder: 1, itemCount: 2 },
+    ])
+    api.onEvent = vi.fn((name: string, cb: (data: any) => void) => {
+      eventHandlers.set(name, cb)
+      return () => eventHandlers.delete(name)
+    })
+
+    const wrapper = mount(PopupView, { props: { api }, attachTo: document.body })
+    await flushPromises()
+
+    // 1. 搜索框处于聚焦态时，按默认 ⇧⌘] 向右切换到「📌」(pinned)，按默认 ⇧⌘[ 向左回到「全部」再向左循环到「开发片段」分组
+    const searchInput = wrapper.find('input[type="text"]').element as HTMLInputElement
+    searchInput.focus()
+
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: '}',
+        code: 'BracketRight',
+        metaKey: true,
+        shiftKey: true,
+      }),
+    )
+    await flushPromises()
+    expect(api.listItems).toHaveBeenLastCalledWith(
+      expect.objectContaining({ filter: 'pinned', collectionId: undefined }),
+    )
+
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: '{',
+        code: 'BracketLeft',
+        metaKey: true,
+        shiftKey: true,
+      }),
+    )
+    await flushPromises()
+    expect(api.listItems).toHaveBeenLastCalledWith(
+      expect.objectContaining({ filter: 'all', collectionId: undefined }),
+    )
+
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: '[',
+        metaKey: true,
+        shiftKey: true,
+      }),
+    )
+    await flushPromises()
+    expect(api.listItems).toHaveBeenLastCalledWith(
+      expect.objectContaining({ filter: 'all', collectionId: 'col-dev' }),
+    )
+
+    // 2. 选中第 2 项后按默认 ⌘↩ 进行 plain text 模式粘贴
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown' }))
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', metaKey: true }),
+    )
+    await flushPromises()
+    expect(api.pasteItem).toHaveBeenCalledWith('item-2', 'plaintext')
+
+    // 3. 右键菜单动态展示当前纯文本粘贴快捷键提示 (⌘↩)
+    const cards = wrapper.findAll('[data-index]')
+    await cards[0].find('.group').trigger('contextmenu', { clientX: 100, clientY: 160 })
+    expect(wrapper.text()).toContain('纯文本粘贴 (⌘↩)')
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+    await flushPromises()
+
+    // 4. 在快速预览浮层中按 ⌘↩ 同样执行 plain text 模式粘贴
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'y', metaKey: true }))
+    await flushPromises()
+    expect(wrapper.findComponent(QuickPreviewModal).exists()).toBe(true)
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', metaKey: true }),
+    )
+    await flushPromises()
+    expect(api.pasteItem).toHaveBeenLastCalledWith('item-1', 'plaintext')
+
+    // 5. 通过 config:changed 动态修改自定义快捷键：prevTab=Alt+[, nextTab=Alt+], plainPaste=Alt+Enter
+    const baseCfg = await api.getConfig()
+    eventHandlers.get('config:changed')?.({
+      ...baseCfg,
+      prevTabShortcut: 'Alt+[',
+      nextTabShortcut: 'Alt+]',
+      plainPasteShortcut: 'Alt+Enter',
+    })
+    await flushPromises()
+
+    // 旧快捷键 ⌘↩ 不再触发粘贴，新快捷键 ⌥↩ 触发纯文本粘贴
+    const pasteCountBefore = vi.mocked(api.pasteItem).mock.calls.length
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', metaKey: true }),
+    )
+    await flushPromises()
+    expect(api.pasteItem).toHaveBeenCalledTimes(pasteCountBefore)
+
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', altKey: true }),
+    )
+    await flushPromises()
+    expect(api.pasteItem).toHaveBeenCalledTimes(pasteCountBefore + 1)
+    expect(api.pasteItem).toHaveBeenLastCalledWith('item-1', 'plaintext')
+
+    // 新快捷键 ⌥] 向右切回第一个内置标签「全部」
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', { key: '“', code: 'BracketRight', altKey: true }),
+    )
+    await flushPromises()
+    expect(api.listItems).toHaveBeenLastCalledWith(
+      expect.objectContaining({ filter: 'all', collectionId: undefined }),
+    )
+
+    // 右键菜单提示同步更新为 (⌥↩)
+    await cards[0].find('.group').trigger('contextmenu', { clientX: 100, clientY: 160 })
+    expect(wrapper.text()).toContain('纯文本粘贴 (⌥↩)')
 
     wrapper.unmount()
   })

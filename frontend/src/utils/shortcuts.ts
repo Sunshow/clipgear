@@ -1,0 +1,317 @@
+import type { AppConfig } from '../types/models'
+
+export type ShortcutField =
+  | 'globalShortcut'
+  | 'plainPasteShortcut'
+  | 'prevTabShortcut'
+  | 'nextTabShortcut'
+
+export const DEFAULT_SHORTCUTS: Record<ShortcutField, string> = {
+  globalShortcut: 'Shift+Super+V',
+  plainPasteShortcut: 'Super+Enter',
+  prevTabShortcut: 'Shift+Super+[',
+  nextTabShortcut: 'Shift+Super+]',
+}
+
+export const SHORTCUT_FIELD_LABELS: Record<ShortcutField, string> = {
+  globalShortcut: '全局唤起弹窗',
+  plainPasteShortcut: '纯文本粘贴',
+  prevTabShortcut: '切换到左侧标签',
+  nextTabShortcut: '切换到右侧标签',
+}
+
+const CODE_KEY_MAP: Record<string, string> = {
+  Space: 'Space',
+  Enter: 'Enter',
+  NumpadEnter: 'Enter',
+  Tab: 'Tab',
+  Backspace: 'Backspace',
+  Delete: 'Delete',
+  BracketLeft: '[',
+  BracketRight: ']',
+  Backslash: '\\',
+  Semicolon: ';',
+  Quote: "'",
+  Comma: ',',
+  Period: '.',
+  Slash: '/',
+  Minus: '-',
+  Equal: '=',
+  Backquote: '`',
+  ArrowUp: 'ArrowUp',
+  ArrowDown: 'ArrowDown',
+  ArrowLeft: 'ArrowLeft',
+  ArrowRight: 'ArrowRight',
+  Home: 'Home',
+  End: 'End',
+  PageUp: 'PageUp',
+  PageDown: 'PageDown',
+}
+
+const SHIFTED_KEY_FALLBACK: Record<string, string> = {
+  '{': '[',
+  '}': ']',
+  '|': '\\',
+  ':': ';',
+  '"': "'",
+  '<': ',',
+  '>': '.',
+  '?': '/',
+  '_': '-',
+  '+': '=',
+  '~': '`',
+  '!': '1',
+  '@': '2',
+  '#': '3',
+  $: '4',
+  '%': '5',
+  '^': '6',
+  '&': '7',
+  '*': '8',
+  '(': '9',
+  ')': '0',
+}
+
+const NAMED_KEY_CANONICAL: Record<string, string> = {
+  enter: 'Enter',
+  return: 'Enter',
+  space: 'Space',
+  tab: 'Tab',
+  backspace: 'Backspace',
+  delete: 'Delete',
+  escape: 'Escape',
+  esc: 'Escape',
+  home: 'Home',
+  end: 'End',
+  arrowup: 'ArrowUp',
+  up: 'ArrowUp',
+  arrowdown: 'ArrowDown',
+  down: 'ArrowDown',
+  arrowleft: 'ArrowLeft',
+  left: 'ArrowLeft',
+  arrowright: 'ArrowRight',
+  right: 'ArrowRight',
+  pageup: 'PageUp',
+  'page up': 'PageUp',
+  pagedown: 'PageDown',
+  'page down': 'PageDown',
+}
+
+const RESERVED_SYSTEM_SHORTCUTS: Record<string, string> = {
+  'Super+Q': '退出应用',
+  'Super+,': '打开偏好设置',
+}
+
+const RESERVED_POPUP_SHORTCUTS: Record<string, string> = {
+  'Super+Y': '预览 / 编辑',
+  'Super+P': '置顶 / 取消置顶',
+  'Super+Backspace': '删除记录',
+  'Super+F': '聚焦搜索框',
+  'Super+1': '快速粘贴第 1 项',
+  'Super+2': '快速粘贴第 2 项',
+  'Super+3': '快速粘贴第 3 项',
+  'Super+4': '快速粘贴第 4 项',
+  'Super+5': '快速粘贴第 5 项',
+  'Super+6': '快速粘贴第 6 项',
+  'Super+7': '快速粘贴第 7 项',
+  'Super+8': '快速粘贴第 8 项',
+  'Super+9': '快速粘贴第 9 项',
+}
+
+const FUNCTION_KEY_RE = /^F([1-9]|1\d|20)$/i
+
+export function normalizeKeyToken(rawKey: string): string {
+  if (rawKey === ' ') return 'Space'
+  const trimmed = rawKey.trim()
+  if (!trimmed) return ''
+  const named = NAMED_KEY_CANONICAL[trimmed.toLowerCase()]
+  if (named) return named
+  if (SHIFTED_KEY_FALLBACK[trimmed]) return SHIFTED_KEY_FALLBACK[trimmed]
+  if (FUNCTION_KEY_RE.test(trimmed)) return trimmed.toUpperCase()
+  if (trimmed.length === 1) return trimmed.toUpperCase()
+  return trimmed
+}
+
+export function extractMainKey(e: KeyboardEvent): string {
+  const code = e.code || ''
+  if (code.startsWith('Key') && code.length === 4) {
+    return code.slice(3).toUpperCase()
+  }
+  if (code.startsWith('Digit') && code.length === 6) {
+    return code.slice(5)
+  }
+  if (CODE_KEY_MAP[code]) {
+    return CODE_KEY_MAP[code]
+  }
+  if (FUNCTION_KEY_RE.test(code)) {
+    return code.toUpperCase()
+  }
+  return normalizeKeyToken(e.key || '')
+}
+
+export function recordShortcutFromEvent(e: KeyboardEvent): string | null {
+  if (['Meta', 'Shift', 'Alt', 'Control', 'CapsLock'].includes(e.key)) {
+    return null
+  }
+  const parts: string[] = []
+  if (e.ctrlKey) parts.push('Ctrl')
+  if (e.altKey) parts.push('Alt')
+  if (e.shiftKey) parts.push('Shift')
+  if (e.metaKey) parts.push('Super')
+
+  const mainKey = extractMainKey(e)
+  if (!mainKey || mainKey === 'Dead' || mainKey === 'Unidentified' || mainKey === 'Escape') {
+    return null
+  }
+  if (parts.length === 0 && !FUNCTION_KEY_RE.test(mainKey)) {
+    return null
+  }
+  parts.push(mainKey)
+  return parts.join('+')
+}
+
+export interface ParsedShortcut {
+  ctrl: boolean
+  alt: boolean
+  shift: boolean
+  superKey: boolean
+  key: string
+}
+
+export function parseShortcut(raw: string | undefined | null): ParsedShortcut | null {
+  const trimmed = (raw ?? '').trim()
+  if (!trimmed) return null
+  const endsWithPlusKey = trimmed.endsWith('++') || trimmed === '+'
+  const modPart = endsWithPlusKey
+    ? trimmed.slice(0, Math.max(0, trimmed.length - 2))
+    : trimmed
+  const tokens = endsWithPlusKey
+    ? [...(modPart ? modPart.split('+') : []), '=']
+    : trimmed.split('+')
+  let ctrl = false
+  let alt = false
+  let shift = false
+  let superKey = false
+
+  for (let i = 0; i < tokens.length - 1; i++) {
+    const mod = tokens[i].trim().toLowerCase()
+    if (mod === 'ctrl' || mod === 'control') ctrl = true
+    else if (mod === 'alt' || mod === 'option' || mod === 'optionoralt') alt = true
+    else if (mod === 'shift') shift = true
+    else if (mod === 'super' || mod === 'cmd' || mod === 'command' || mod === 'cmdorctrl') {
+      superKey = true
+    } else {
+      return null
+    }
+  }
+
+  const key = normalizeKeyToken(tokens[tokens.length - 1])
+  if (!key) return null
+  return { ctrl, alt, shift, superKey, key }
+}
+
+export function canonicalizeShortcut(raw: string | undefined | null): string {
+  const parsed = parseShortcut(raw)
+  if (!parsed) return ''
+  const parts: string[] = []
+  if (parsed.ctrl) parts.push('Ctrl')
+  if (parsed.alt) parts.push('Alt')
+  if (parsed.shift) parts.push('Shift')
+  if (parsed.superKey) parts.push('Super')
+  parts.push(parsed.key)
+  return parts.join('+')
+}
+
+export function matchesShortcut(
+  e: KeyboardEvent,
+  shortcut: string | undefined | null,
+): boolean {
+  const parsed = parseShortcut(shortcut)
+  if (!parsed) return false
+  if (
+    Boolean(e.ctrlKey) !== parsed.ctrl ||
+    Boolean(e.altKey) !== parsed.alt ||
+    Boolean(e.shiftKey) !== parsed.shift ||
+    Boolean(e.metaKey) !== parsed.superKey
+  ) {
+    return false
+  }
+  return extractMainKey(e) === parsed.key
+}
+
+const KEY_DISPLAY_MAP: Record<string, string> = {
+  Enter: '↩',
+  Backspace: '⌫',
+  Delete: '⌦',
+  Tab: '⇥',
+  Escape: '⎋',
+  ArrowUp: '↑',
+  ArrowDown: '↓',
+  ArrowLeft: '←',
+  ArrowRight: '→',
+  Space: 'Space',
+}
+
+export function formatShortcutDisplay(shortcut: string | undefined | null): string {
+  const parsed = parseShortcut(shortcut)
+  if (!parsed) return ''
+  let out = ''
+  if (parsed.ctrl) out += '⌃'
+  if (parsed.alt) out += '⌥'
+  if (parsed.shift) out += '⇧'
+  if (parsed.superKey) out += '⌘'
+  out += KEY_DISPLAY_MAP[parsed.key] ?? parsed.key
+  return out
+}
+
+export function validateShortcutCandidate(
+  field: ShortcutField,
+  candidate: string,
+  currentCfg: Pick<AppConfig, ShortcutField>,
+): string | null {
+  const canonical = canonicalizeShortcut(candidate)
+  if (!canonical) return null
+
+  const sysReserved = RESERVED_SYSTEM_SHORTCUTS[canonical]
+  if (sysReserved) {
+    return `快捷键 ${formatShortcutDisplay(canonical)} 已被系统功能「${sysReserved}」保留`
+  }
+
+  if (field !== 'globalShortcut') {
+    const popupReserved = RESERVED_POPUP_SHORTCUTS[canonical]
+    if (popupReserved) {
+      return `快捷键 ${formatShortcutDisplay(canonical)} 已被弹窗内置功能「${popupReserved}」占用`
+    }
+  }
+
+  const allFields: ShortcutField[] = [
+    'globalShortcut',
+    'plainPasteShortcut',
+    'prevTabShortcut',
+    'nextTabShortcut',
+  ]
+  for (const other of allFields) {
+    if (other === field) continue
+    if (canonicalizeShortcut(currentCfg[other]) === canonical) {
+      return `快捷键冲突：「${SHORTCUT_FIELD_LABELS[other]}」已使用 ${formatShortcutDisplay(canonical)}`
+    }
+  }
+
+  return null
+}
+
+export function withDefaultShortcuts<T extends Partial<AppConfig>>(raw: T): T & Pick<AppConfig, ShortcutField> {
+  return {
+    ...raw,
+    globalShortcut:
+      raw.globalShortcut === undefined ? DEFAULT_SHORTCUTS.globalShortcut : raw.globalShortcut,
+    plainPasteShortcut:
+      raw.plainPasteShortcut === undefined
+        ? DEFAULT_SHORTCUTS.plainPasteShortcut
+        : raw.plainPasteShortcut,
+    prevTabShortcut:
+      raw.prevTabShortcut === undefined ? DEFAULT_SHORTCUTS.prevTabShortcut : raw.prevTabShortcut,
+    nextTabShortcut:
+      raw.nextTabShortcut === undefined ? DEFAULT_SHORTCUTS.nextTabShortcut : raw.nextTabShortcut,
+  }
+}
