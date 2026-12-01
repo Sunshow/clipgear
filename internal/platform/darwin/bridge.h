@@ -42,6 +42,51 @@ int cg_is_window_visible(uintptr_t ns_window_ptr);
 void cg_set_settings_window_open(uintptr_t ns_window_ptr, int is_open);
 void cg_set_accessory_policy(void);
 void cg_capture_previous_app(const char *self_bundle_id);
+
+typedef struct {
+    double frame_x;
+    double frame_y;
+    double frame_w;
+    double frame_h;
+    double vis_x;
+    double vis_y;
+    double vis_w;
+    double vis_h;
+} CGScreenGeom;
+
+typedef struct {
+    double x;
+    double y;
+    double w;
+    double h;
+    int is_visible;
+    int is_occlusion_visible;
+} CGStatusWinGeom;
+
+typedef struct {
+    int is_tray_origin;
+    int from_tray_click;
+    int mode;
+    int win_w;
+    int win_h;
+    double mouse_x;
+    double mouse_y;
+    int has_focused_win;
+    double focused_win_x;
+    double focused_win_y;
+    double focused_win_w;
+    double focused_win_h;
+} CGPopupLayoutQuery;
+
+void cg_solve_popup_origin(
+    const CGScreenGeom *screens,
+    size_t screen_count,
+    const CGStatusWinGeom *status_wins,
+    size_t status_win_count,
+    CGPopupLayoutQuery q,
+    int *out_x,
+    int *out_y
+);
 void cg_compute_popup_origin(int mode, int win_w, int win_h, int *out_x, int *out_y);
 void cg_compute_tray_popup_origin(int from_tray_click, int win_w, int win_h, int *out_x, int *out_y);
 int cg_is_accessibility_trusted(int prompt_user);

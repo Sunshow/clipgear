@@ -45,9 +45,10 @@ type DesktopApp struct {
 	syncCtrl   sync.Controller
 	updateCtrl updater.Controller
 	onShutdown func()
-	unsubCfg   func()
-	quitWails  func()
-	emitFn     func(eventName string, payload any)
+	unsubCfg      func()
+	quitWails     func()
+	emitFn        func(eventName string, payload any)
+	setPopupPosFn func(x, y int)
 
 	tray        *application.SystemTray
 	popupWin    *application.WebviewWindow
@@ -760,8 +761,17 @@ func (d *DesktopApp) showPopupInternal(fromTrayClick bool) {
 	cfg := d.cfgMgr.Get()
 	d.suppressBlurUntil.Store(time.Now().Add(180 * time.Millisecond).UnixMilli())
 
+	setPos := func(x, y int) {
+		if d.setPopupPosFn != nil {
+			d.setPopupPosFn(x, y)
+		}
+		if d.popupWin != nil {
+			d.popupWin.SetPosition(x, y)
+		}
+	}
+
 	positioned := false
-	if cfg.PopupPosition == "tray" {
+	if cfg.PopupPosition == "tray" && fromTrayClick {
 		if runtime.GOOS == "windows" && d.tray != nil {
 			if err := d.tray.PositionWindow(d.popupWin, 8); err == nil {
 				positioned = true
@@ -769,8 +779,8 @@ func (d *DesktopApp) showPopupInternal(fromTrayClick bool) {
 		}
 		if !positioned {
 			if trayPos, ok := d.winInt.(trayPopupOriginComputer); ok {
-				if x, y, err := trayPos.ComputeTrayPopupOrigin(fromTrayClick, PopupWidth, PopupHeight); err == nil {
-					d.popupWin.SetPosition(x, y)
+				if x, y, err := trayPos.ComputeTrayPopupOrigin(true, PopupWidth, PopupHeight); err == nil {
+					setPos(x, y)
 					positioned = true
 				}
 			}
@@ -778,14 +788,16 @@ func (d *DesktopApp) showPopupInternal(fromTrayClick bool) {
 	}
 	if !positioned {
 		if x, y, err := d.winInt.ComputePopupOrigin(platform.PopupPosition(cfg.PopupPosition), PopupWidth, PopupHeight); err == nil {
-			d.popupWin.SetPosition(x, y)
+			setPos(x, y)
 		}
 	}
-	if nw := d.popupWin.NativeWindow(); nw != nil {
-		_ = d.winInt.ConfigureFloatingPanel(uintptr(nw))
+	if d.popupWin != nil {
+		if nw := d.popupWin.NativeWindow(); nw != nil {
+			_ = d.winInt.ConfigureFloatingPanel(uintptr(nw))
+		}
+		d.popupWin.Show()
+		d.popupWin.Focus()
 	}
-	d.popupWin.Show()
-	d.popupWin.Focus()
 	d.Emit("popup:shown", map[string]any{
 		"accessibilityTrusted": d.winInt.IsAccessibilityTrusted(false),
 	})

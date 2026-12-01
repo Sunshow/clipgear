@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <math.h>
 
 static NSRunningApplication *gPreviousExternalApp = nil;
 static NSWindow *gSettingsWindow = nil;
@@ -400,53 +401,461 @@ void cg_capture_previous_app(const char *self_bundle_id) {
     });
 }
 
+static size_t select_screen_for_point(const CGScreenGeom *screens, size_t screen_count, NSPoint pt) {
+    // 1. 标准半开区间匹配（优先处理内部点与共享边界归属）
+    for (size_t i = 0; i < screen_count; i++) {
+        NSRect sf = NSMakeRect(screens[i].frame_x, screens[i].frame_y, screens[i].frame_w, screens[i].frame_h);
+        if (NSPointInRect(pt, sf)) {
+            return i;
+        }
+    }
+    // 2. 闭区间匹配（覆盖鼠标贴在屏幕最顶边 y == NSMaxY 或最右边 x == NSMaxX 的边界情况）
+    for (size_t i = 0; i < screen_count; i++) {
+        CGFloat minX = screens[i].frame_x;
+        CGFloat maxX = screens[i].frame_x + screens[i].frame_w;
+        CGFloat minY = screens[i].frame_y;
+        CGFloat maxY = screens[i].frame_y + screens[i].frame_h;
+        if (pt.x >= minX && pt.x <= maxX && pt.y >= minY && pt.y <= maxY) {
+            return i;
+        }
+    }
+    // 3. 最近屏幕欧氏距离兜底
+    size_t bestIdx = 0;
+    double bestDistSq = HUGE_VAL;
+    for (size_t i = 0; i < screen_count; i++) {
+        CGFloat minX = screens[i].frame_x;
+        CGFloat maxX = screens[i].frame_x + screens[i].frame_w;
+        CGFloat minY = screens[i].frame_y;
+        CGFloat maxY = screens[i].frame_y + screens[i].frame_h;
+        double dx = 0.0;
+        if (pt.x < minX) dx = minX - pt.x;
+        else if (pt.x > maxX) dx = pt.x - maxX;
+        double dy = 0.0;
+        if (pt.y < minY) dy = minY - pt.y;
+        else if (pt.y > maxY) dy = pt.y - maxY;
+        double d2 = dx * dx + dy * dy;
+        if (d2 < bestDistSq) {
+            bestDistSq = d2;
+            bestIdx = i;
+        }
+    }
+    return bestIdx;
+}
+
+static size_t select_screen_for_rect(const CGScreenGeom *screens, size_t screen_count, NSRect rect) {
+    size_t bestIdx = 0;
+    CGFloat bestArea = 0.0;
+    for (size_t i = 0; i < screen_count; i++) {
+        NSRect sf = NSMakeRect(screens[i].frame_x, screens[i].frame_y, screens[i].frame_w, screens[i].frame_h);
+        NSRect inter = NSIntersectionRect(rect, sf);
+        if (!NSIsEmptyRect(inter)) {
+            CGFloat area = inter.size.width * inter.size.height;
+            if (area > bestArea) {
+                bestArea = area;
+                bestIdx = i;
+            }
+        }
+    }
+    if (bestArea > 0.0) {
+        return bestIdx;
+    }
+    return select_screen_for_point(screens, screen_count, NSMakePoint(NSMidX(rect), NSMidY(rect)));
+}
+
+void cg_solve_popup_origin(
+    const CGScreenGeom *screens,
+    size_t screen_count,
+    const CGStatusWinGeom *status_wins,
+    size_t status_win_count,
+    CGPopupLayoutQuery q,
+    int *out_x,
+    int *out_y
+) {
+    if (!screens || screen_count == 0) {
+        if (out_x) *out_x = 100;
+        if (out_y) *out_y = 60;
+        return;
+    }
+
+    CGFloat primaryH = screens[0].frame_h;
+    NSPoint mouse = NSMakePoint(q.mouse_x, q.mouse_y);
+
+    BOOL useMouseScreen = (q.is_tray_origin && q.from_tray_click) || (!q.is_tray_origin && q.mode == 1);
+    size_t targetIdx = 0;
+    if (!useMouseScreen && q.has_focused_win && q.focused_win_w > 0 && q.focused_win_h > 0) {
+        NSRect winRect = NSMakeRect(q.focused_win_x, q.focused_win_y, q.focused_win_w, q.focused_win_h);
+        targetIdx = select_screen_for_rect(screens, screen_count, winRect);
+    } else {
+        targetIdx = select_screen_for_point(screens, screen_count, mouse);
+    }
+
+    NSRect tf = NSMakeRect(screens[targetIdx].frame_x, screens[targetIdx].frame_y, screens[targetIdx].frame_w, screens[targetIdx].frame_h);
+    NSRect vf = NSMakeRect(screens[targetIdx].vis_x, screens[targetIdx].vis_y, screens[targetIdx].vis_w, screens[targetIdx].vis_h);
+    CGFloat minX = vf.origin.x + 8;
+    CGFloat maxX = vf.origin.x + vf.size.width - q.win_w - 8;
+    CGFloat topScreenY = primaryH - (vf.origin.y + vf.size.height) + 8;
+    CGFloat maxScreenY = primaryH - vf.origin.y - q.win_h - 8;
+
+    CGFloat x = 0;
+    CGFloat y = 0;
+    if (q.is_tray_origin && q.from_tray_click) {
+        NSRect statusRect = NSZeroRect;
+        BOOL hasVisibleStatusWinOnTarget = NO;
+        for (size_t i = 0; i < status_win_count; i++) {
+            NSRect wf = NSMakeRect(status_wins[i].x, status_wins[i].y, status_wins[i].w, status_wins[i].h);
+            BOOL isVis = status_wins[i].is_visible != 0;
+            CGFloat centerX = wf.origin.x + (wf.size.width / 2.0);
+            BOOL onTargetX = centerX >= tf.origin.x && centerX <= (tf.origin.x + tf.size.width);
+            // macOS 状态栏图标位于屏幕上方右侧区域，排除冷启动未布局的 (0,0) 或被 Bartender 等折叠隐藏到屏幕外的无效坐标
+            BOOL inStatusAreaX = wf.size.width > 0 && wf.origin.x >= (tf.origin.x + tf.size.width * 0.25);
+            BOOL inMenuBarY = wf.origin.y >= (vf.origin.y + vf.size.height - 8) &&
+                              wf.origin.y <= (tf.origin.y + tf.size.height + 8);
+            BOOL nearClickX = fabs(centerX - mouse.x) <= 120.0;
+            if (isVis && onTargetX && inStatusAreaX && inMenuBarY && nearClickX) {
+                statusRect = wf;
+                hasVisibleStatusWinOnTarget = YES;
+                break;
+            }
+        }
+        if (hasVisibleStatusWinOnTarget) {
+            x = statusRect.origin.x + (statusRect.size.width - q.win_w) / 2.0;
+        } else {
+            // 在副屏点击菜单栏镜像状态图标（NSStatusBarReplicant）或通过菜单栏工具展开栏点击时，以点击处水平居中
+            x = mouse.x - (q.win_w / 2.0);
+        }
+        y = topScreenY;
+    } else if (q.is_tray_origin || q.mode == 0) {
+        // 快捷键或菜单唤起「菜单栏下方」模式：固定出现在当前窗体所在显示器的右上角
+        x = maxX;
+        y = topScreenY;
+    } else if (q.mode == 1) {
+        x = mouse.x + 12;
+        y = (primaryH - mouse.y) + 12;
+    } else {
+        x = vf.origin.x + (vf.size.width - q.win_w) / 2.0;
+        y = topScreenY + (vf.size.height - q.win_h) / 2.5;
+    }
+
+    // 先夹紧右下界，再夹紧左上界（确保小屏幕下窗口顶部绝不越过菜单栏）
+    if (x > maxX) x = maxX;
+    if (x < minX) x = minX;
+    if (y > maxScreenY) y = maxScreenY;
+    if (y < topScreenY) y = topScreenY;
+
+    if (out_x) *out_x = (int)x;
+    if (out_y) *out_y = (int)y;
+}
+
+static BOOL query_ax_focused_window_quartz_rect(pid_t pid, CGRect *out_rect, BOOL *out_is_desktop) {
+    if (out_is_desktop) *out_is_desktop = NO;
+    if (pid <= 0 || !out_rect || !AXIsProcessTrusted()) {
+        return NO;
+    }
+    AXUIElementRef appRef = AXUIElementCreateApplication(pid);
+    if (!appRef) {
+        return NO;
+    }
+    AXUIElementSetMessagingTimeout(appRef, 0.05f);
+
+    CFTypeRef winRef = NULL;
+    AXError err = AXUIElementCopyAttributeValue(appRef, kAXFocusedWindowAttribute, &winRef);
+    if (err != kAXErrorSuccess || !winRef) {
+        if (winRef) {
+            CFRelease(winRef);
+            winRef = NULL;
+        }
+        err = AXUIElementCopyAttributeValue(appRef, kAXMainWindowAttribute, &winRef);
+    }
+    if (err != kAXErrorSuccess || !winRef || CFGetTypeID(winRef) != AXUIElementGetTypeID()) {
+        if (winRef) CFRelease(winRef);
+        CFRelease(appRef);
+        return NO;
+    }
+
+    CFTypeRef subroleVal = NULL;
+    if (AXUIElementCopyAttributeValue((AXUIElementRef)winRef, kAXSubroleAttribute, &subroleVal) == kAXErrorSuccess && subroleVal) {
+        if (CFGetTypeID(subroleVal) == CFStringGetTypeID() &&
+            [(NSString *)subroleVal isEqualToString:@"AXDesktop"]) {
+            if (out_is_desktop) *out_is_desktop = YES;
+            CFRelease(subroleVal);
+            CFRelease(winRef);
+            CFRelease(appRef);
+            return NO;
+        }
+        CFRelease(subroleVal);
+    }
+
+    CFTypeRef minVal = NULL;
+    if (AXUIElementCopyAttributeValue((AXUIElementRef)winRef, kAXMinimizedAttribute, &minVal) == kAXErrorSuccess && minVal) {
+        Boolean isMin = (CFGetTypeID(minVal) == CFBooleanGetTypeID()) && CFBooleanGetValue((CFBooleanRef)minVal);
+        CFRelease(minVal);
+        if (isMin) {
+            CFRelease(winRef);
+            CFRelease(appRef);
+            return NO;
+        }
+    }
+
+    CFTypeRef posVal = NULL;
+    CFTypeRef sizeVal = NULL;
+    CGPoint pt = CGPointZero;
+    CGSize sz = CGSizeZero;
+    BOOL gotPos = (AXUIElementCopyAttributeValue((AXUIElementRef)winRef, kAXPositionAttribute, &posVal) == kAXErrorSuccess &&
+                   posVal != NULL && CFGetTypeID(posVal) == AXValueGetTypeID() &&
+                   AXValueGetValue((AXValueRef)posVal, kAXValueCGPointType, &pt));
+    BOOL gotSize = (AXUIElementCopyAttributeValue((AXUIElementRef)winRef, kAXSizeAttribute, &sizeVal) == kAXErrorSuccess &&
+                    sizeVal != NULL && CFGetTypeID(sizeVal) == AXValueGetTypeID() &&
+                    AXValueGetValue((AXValueRef)sizeVal, kAXValueCGSizeType, &sz));
+    if (posVal) CFRelease(posVal);
+    if (sizeVal) CFRelease(sizeVal);
+    CFRelease(winRef);
+    CFRelease(appRef);
+
+    if (!gotPos || !gotSize || sz.width < 10.0 || sz.height < 10.0) {
+        return NO;
+    }
+    *out_rect = CGRectMake(pt.x, pt.y, sz.width, sz.height);
+    return YES;
+}
+
+static BOOL match_cg_window_for_pid(CFArrayRef winList, pid_t pid, BOOL normalLayerOnly, CGRect *out_rect) {
+    CFIndex count = CFArrayGetCount(winList);
+    for (CFIndex i = 0; i < count; i++) {
+        CFDictionaryRef dict = (CFDictionaryRef)CFArrayGetValueAtIndex(winList, i);
+        if (!dict || CFGetTypeID(dict) != CFDictionaryGetTypeID()) continue;
+
+        CFNumberRef ownerPIDRef = (CFNumberRef)CFDictionaryGetValue(dict, kCGWindowOwnerPID);
+        int ownerPID = 0;
+        if (!ownerPIDRef || !CFNumberGetValue(ownerPIDRef, kCFNumberIntType, &ownerPID) || ownerPID != (int)pid) {
+            continue;
+        }
+
+        CFNumberRef layerRef = (CFNumberRef)CFDictionaryGetValue(dict, kCGWindowLayer);
+        int layer = -1;
+        if (!layerRef || !CFNumberGetValue(layerRef, kCFNumberIntType, &layer)) {
+            continue;
+        }
+        if (normalLayerOnly) {
+            if (layer != 0) continue;
+        } else {
+            if (layer <= 0 || layer >= 20) continue;
+        }
+
+        CFNumberRef alphaRef = (CFNumberRef)CFDictionaryGetValue(dict, kCGWindowAlpha);
+        double alpha = 1.0;
+        if (alphaRef) {
+            CFNumberGetValue(alphaRef, kCFNumberDoubleType, &alpha);
+        }
+        if (alpha <= 0.01) {
+            continue;
+        }
+
+        CFDictionaryRef boundsDict = (CFDictionaryRef)CFDictionaryGetValue(dict, kCGWindowBounds);
+        CGRect bounds = CGRectZero;
+        if (!boundsDict || !CGRectMakeWithDictionaryRepresentation(boundsDict, &bounds)) {
+            continue;
+        }
+        CGFloat minW = normalLayerOnly ? 60.0 : 120.0;
+        CGFloat minH = normalLayerOnly ? 50.0 : 80.0;
+        if (bounds.size.width < minW || bounds.size.height < minH) {
+            continue;
+        }
+
+        *out_rect = bounds;
+        return YES;
+    }
+    return NO;
+}
+
+static BOOL pid_has_onscreen_window_overlapping(CFArrayRef winList, pid_t pid, CGRect targetRect) {
+    if (!winList) return NO;
+    CFIndex count = CFArrayGetCount(winList);
+    for (CFIndex i = 0; i < count; i++) {
+        CFDictionaryRef dict = (CFDictionaryRef)CFArrayGetValueAtIndex(winList, i);
+        if (!dict || CFGetTypeID(dict) != CFDictionaryGetTypeID()) continue;
+
+        CFNumberRef ownerPIDRef = (CFNumberRef)CFDictionaryGetValue(dict, kCGWindowOwnerPID);
+        int ownerPID = 0;
+        if (!ownerPIDRef || !CFNumberGetValue(ownerPIDRef, kCFNumberIntType, &ownerPID) || ownerPID != (int)pid) {
+            continue;
+        }
+
+        CFNumberRef layerRef = (CFNumberRef)CFDictionaryGetValue(dict, kCGWindowLayer);
+        int layer = -1;
+        if (!layerRef || !CFNumberGetValue(layerRef, kCFNumberIntType, &layer) || layer < 0 || layer >= 20) {
+            continue;
+        }
+
+        CFDictionaryRef boundsDict = (CFDictionaryRef)CFDictionaryGetValue(dict, kCGWindowBounds);
+        CGRect bounds = CGRectZero;
+        if (!boundsDict || !CGRectMakeWithDictionaryRepresentation(boundsDict, &bounds)) {
+            continue;
+        }
+        CGRect inter = CGRectIntersection(bounds, targetRect);
+        if (!CGRectIsNull(inter) && !CGRectIsEmpty(inter) && inter.size.width >= 8.0 && inter.size.height >= 8.0) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static BOOL resolve_active_window_cocoa_rect(CGFloat primaryH, NSRect *out_rect) {
+    if (!out_rect) return NO;
+
+    NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
+    pid_t selfPID = getpid();
+    BOOL isSelfFront = (front != nil && front.processIdentifier == selfPID);
+    if (!front && NSApp != nil && [NSApp isActive]) {
+        isSelfFront = YES;
+    }
+
+    if (isSelfFront) {
+        if (gSettingsWindowOpen && gSettingsWindow != nil && [gSettingsWindow isVisible] && ![gSettingsWindow isMiniaturized]) {
+            *out_rect = [gSettingsWindow frame];
+            return YES;
+        }
+        NSRunningApplication *prev = nil;
+        @synchronized ([NSWorkspace sharedWorkspace]) {
+            if (gPreviousExternalApp != nil && ![gPreviousExternalApp isTerminated]) {
+                prev = [[gPreviousExternalApp retain] autorelease];
+            }
+        }
+        front = prev;
+    }
+
+    if (!front || [front isTerminated]) {
+        return NO;
+    }
+
+    pid_t pid = front.processIdentifier;
+    CFArrayRef winList = CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+        kCGNullWindowID
+    );
+
+    CGRect qRect = CGRectZero;
+    BOOL isDesktop = NO;
+    BOOL gotQuartz = query_ax_focused_window_quartz_rect(pid, &qRect, &isDesktop);
+    if (isDesktop) {
+        if (winList) CFRelease(winList);
+        return NO;
+    }
+    // 校验 AX 返回的焦点窗口确实位于当前活跃桌面 Space 上（排除切到空白桌面后停留在其他 Space 的窗口）
+    if (gotQuartz && winList && !pid_has_onscreen_window_overlapping(winList, pid, qRect)) {
+        gotQuartz = NO;
+    }
+    if (!gotQuartz && winList) {
+        gotQuartz = match_cg_window_for_pid(winList, pid, YES, &qRect);
+        if (!gotQuartz) {
+            gotQuartz = match_cg_window_for_pid(winList, pid, NO, &qRect);
+        }
+    }
+    if (winList) {
+        CFRelease(winList);
+    }
+    if (!gotQuartz) {
+        return NO;
+    }
+
+    *out_rect = NSMakeRect(
+        qRect.origin.x,
+        primaryH - (qRect.origin.y + qRect.size.height),
+        qRect.size.width,
+        qRect.size.height
+    );
+    return YES;
+}
+
+static size_t collect_screens(CGScreenGeom **out_screens) {
+    *out_screens = NULL;
+    NSArray<NSScreen *> *screens = [NSScreen screens];
+    if (!screens || [screens count] == 0) {
+        return 0;
+    }
+    size_t n = (size_t)[screens count];
+    CGScreenGeom *buf = (CGScreenGeom *)calloc(n, sizeof(CGScreenGeom));
+    if (!buf) return 0;
+    for (size_t i = 0; i < n; i++) {
+        NSRect f = screens[i].frame;
+        NSRect v = screens[i].visibleFrame;
+        buf[i].frame_x = f.origin.x;
+        buf[i].frame_y = f.origin.y;
+        buf[i].frame_w = f.size.width;
+        buf[i].frame_h = f.size.height;
+        buf[i].vis_x = v.origin.x;
+        buf[i].vis_y = v.origin.y;
+        buf[i].vis_w = v.size.width;
+        buf[i].vis_h = v.size.height;
+    }
+    *out_screens = buf;
+    return n;
+}
+
+static size_t collect_status_bar_windows(CGStatusWinGeom **out_wins) {
+    *out_wins = NULL;
+    Class sbWinClass = NSClassFromString(@"NSStatusBarWindow");
+    if (sbWinClass == nil || NSApp == nil) {
+        return 0;
+    }
+    NSArray<NSWindow *> *wins = [NSApp windows];
+    if (!wins || [wins count] == 0) {
+        return 0;
+    }
+    CGStatusWinGeom *buf = (CGStatusWinGeom *)calloc([wins count], sizeof(CGStatusWinGeom));
+    if (!buf) return 0;
+    size_t idx = 0;
+    for (NSWindow *w in wins) {
+        if ([w isKindOfClass:sbWinClass]) {
+            NSRect wf = [w frame];
+            buf[idx].x = wf.origin.x;
+            buf[idx].y = wf.origin.y;
+            buf[idx].w = wf.size.width;
+            buf[idx].h = wf.size.height;
+            buf[idx].is_visible = [w isVisible] ? 1 : 0;
+            buf[idx].is_occlusion_visible = (([w occlusionState] & NSWindowOcclusionStateVisible) != 0) ? 1 : 0;
+            idx++;
+        }
+    }
+    if (idx == 0) {
+        free(buf);
+        return 0;
+    }
+    *out_wins = buf;
+    return idx;
+}
+
 void cg_compute_popup_origin(int mode, int win_w, int win_h, int *out_x, int *out_y) {
     __block int rx = 100;
     __block int ry = 60;
     run_on_main_sync(^{
         @autoreleasepool {
-            NSPoint mouse = [NSEvent mouseLocation];
-            NSArray<NSScreen *> *screens = [NSScreen screens];
-            if (!screens || [screens count] == 0) {
+            CGScreenGeom *screens = NULL;
+            size_t screenCount = collect_screens(&screens);
+            if (screenCount == 0) {
                 return;
             }
-            NSScreen *primary = screens[0];
-            CGFloat primaryH = primary.frame.size.height;
-            NSScreen *target = primary;
-            for (NSScreen *sc in screens) {
-                if (NSPointInRect(mouse, sc.frame)) {
-                    target = sc;
-                    break;
+            NSPoint mouse = [NSEvent mouseLocation];
+            CGPopupLayoutQuery q;
+            memset(&q, 0, sizeof(q));
+            q.is_tray_origin = 0;
+            q.from_tray_click = 0;
+            q.mode = mode;
+            q.win_w = win_w;
+            q.win_h = win_h;
+            q.mouse_x = mouse.x;
+            q.mouse_y = mouse.y;
+            if (mode != 1) {
+                NSRect focusedRect = NSZeroRect;
+                if (resolve_active_window_cocoa_rect(screens[0].frame_h, &focusedRect)) {
+                    q.has_focused_win = 1;
+                    q.focused_win_x = focusedRect.origin.x;
+                    q.focused_win_y = focusedRect.origin.y;
+                    q.focused_win_w = focusedRect.size.width;
+                    q.focused_win_h = focusedRect.size.height;
                 }
             }
-
-            NSRect vf = target.visibleFrame;
-            CGFloat minX = vf.origin.x + 8;
-            CGFloat maxX = vf.origin.x + vf.size.width - win_w - 8;
-            CGFloat topScreenY = primaryH - (vf.origin.y + vf.size.height) + 8;
-            CGFloat maxScreenY = primaryH - vf.origin.y - win_h - 8;
-
-            CGFloat x = 0;
-            CGFloat y = 0;
-            if (mode == 0) {
-                x = maxX;
-                y = topScreenY;
-            } else if (mode == 1) {
-                x = mouse.x + 12;
-                y = (primaryH - mouse.y) + 12;
-            } else {
-                x = vf.origin.x + (vf.size.width - win_w) / 2.0;
-                y = topScreenY + (vf.size.height - win_h) / 2.5;
-            }
-
-            // 先夹紧右下界，再夹紧左上界（确保小屏幕下窗口顶部绝不越过菜单栏）
-            if (x > maxX) x = maxX;
-            if (x < minX) x = minX;
-            if (y > maxScreenY) y = maxScreenY;
-            if (y < topScreenY) y = topScreenY;
-
-            rx = (int)x;
-            ry = (int)y;
+            cg_solve_popup_origin(screens, screenCount, NULL, 0, q, &rx, &ry);
+            free(screens);
         }
     });
     *out_x = rx;
@@ -458,68 +867,36 @@ void cg_compute_tray_popup_origin(int from_tray_click, int win_w, int win_h, int
     __block int ry = 60;
     run_on_main_sync(^{
         @autoreleasepool {
-            NSPoint mouse = [NSEvent mouseLocation];
-            NSArray<NSScreen *> *screens = [NSScreen screens];
-            if (!screens || [screens count] == 0) {
+            CGScreenGeom *screens = NULL;
+            size_t screenCount = collect_screens(&screens);
+            if (screenCount == 0) {
                 return;
             }
-            NSScreen *primary = screens[0];
-            CGFloat primaryH = primary.frame.size.height;
-            NSScreen *target = primary;
-            for (NSScreen *sc in screens) {
-                if (NSPointInRect(mouse, sc.frame)) {
-                    target = sc;
-                    break;
+            CGStatusWinGeom *statusWins = NULL;
+            size_t statusCount = from_tray_click ? collect_status_bar_windows(&statusWins) : 0;
+            NSPoint mouse = [NSEvent mouseLocation];
+            CGPopupLayoutQuery q;
+            memset(&q, 0, sizeof(q));
+            q.is_tray_origin = 1;
+            q.from_tray_click = from_tray_click;
+            q.mode = 0;
+            q.win_w = win_w;
+            q.win_h = win_h;
+            q.mouse_x = mouse.x;
+            q.mouse_y = mouse.y;
+            if (!from_tray_click) {
+                NSRect focusedRect = NSZeroRect;
+                if (resolve_active_window_cocoa_rect(screens[0].frame_h, &focusedRect)) {
+                    q.has_focused_win = 1;
+                    q.focused_win_x = focusedRect.origin.x;
+                    q.focused_win_y = focusedRect.origin.y;
+                    q.focused_win_w = focusedRect.size.width;
+                    q.focused_win_h = focusedRect.size.height;
                 }
             }
-
-            NSRect tf = target.frame;
-            NSRect vf = target.visibleFrame;
-            CGFloat minX = vf.origin.x + 8;
-            CGFloat maxX = vf.origin.x + vf.size.width - win_w - 8;
-            CGFloat topScreenY = primaryH - (vf.origin.y + vf.size.height) + 8;
-            CGFloat maxScreenY = primaryH - vf.origin.y - win_h - 8;
-
-            NSRect statusRect = NSZeroRect;
-            BOOL hasVisibleStatusWinOnTarget = NO;
-            Class sbWinClass = NSClassFromString(@"NSStatusBarWindow");
-            if (sbWinClass != nil && NSApp != nil) {
-                for (NSWindow *w in [NSApp windows]) {
-                    if ([w isKindOfClass:sbWinClass]) {
-                        NSRect wf = [w frame];
-                        BOOL isVis = [w isVisible] &&
-                                     ((([w occlusionState] & NSWindowOcclusionStateVisible) != 0) || from_tray_click);
-                        CGFloat centerX = wf.origin.x + (wf.size.width / 2.0);
-                        BOOL onTargetX = centerX >= tf.origin.x && centerX <= (tf.origin.x + tf.size.width);
-                        // macOS 状态栏图标位于屏幕上方右侧区域，排除冷启动未布局的 (0,0) 或被折叠隐藏到屏幕外/刘海后的无效坐标
-                        BOOL inStatusAreaX = wf.size.width > 0 && wf.origin.x >= (tf.origin.x + tf.size.width * 0.25);
-                        BOOL inMenuBarY = wf.origin.y >= (vf.origin.y + vf.size.height - 8) &&
-                                          wf.origin.y <= (tf.origin.y + tf.size.height + 8);
-                        if (isVis && onTargetX && inStatusAreaX && inMenuBarY) {
-                            statusRect = wf;
-                            hasVisibleStatusWinOnTarget = YES;
-                            break;
-                        }
-                    }
-                }
-            }
-
-            CGFloat x = maxX; // 默认兜底：当前屏幕右上角菜单栏下方靠边位置
-            if (hasVisibleStatusWinOnTarget) {
-                x = statusRect.origin.x + (statusRect.size.width - win_w) / 2.0;
-            } else if (from_tray_click) {
-                // 在副屏点击菜单栏镜像状态图标（NSStatusBarReplicant）时，以点击处水平居中
-                x = mouse.x - (win_w / 2.0);
-            }
-            CGFloat y = topScreenY;
-
-            if (x > maxX) x = maxX;
-            if (x < minX) x = minX;
-            if (y > maxScreenY) y = maxScreenY;
-            if (y < topScreenY) y = topScreenY;
-
-            rx = (int)x;
-            ry = (int)y;
+            cg_solve_popup_origin(screens, screenCount, statusWins, statusCount, q, &rx, &ry);
+            if (statusWins) free(statusWins);
+            free(screens);
         }
     });
     *out_x = rx;

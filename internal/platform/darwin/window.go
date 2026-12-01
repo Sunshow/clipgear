@@ -77,6 +77,113 @@ func (a *Adapter) ComputeTrayPopupOrigin(fromTrayClick bool, winWidth, winHeight
 	return int(cx), int(cy), nil
 }
 
+type ScreenGeom struct {
+	FrameX, FrameY, FrameW, FrameH float64
+	VisX, VisY, VisW, VisH         float64
+}
+
+type StatusWinGeom struct {
+	X, Y, W, H         float64
+	IsVisible          bool
+	IsOcclusionVisible bool
+}
+
+type PopupLayoutQuery struct {
+	IsTrayOrigin   bool
+	FromTrayClick  bool
+	Pos            platform.PopupPosition
+	WinW, WinH     int
+	MouseX, MouseY float64
+	HasFocusedWin  bool
+	FocusedWinX    float64
+	FocusedWinY    float64
+	FocusedWinW    float64
+	FocusedWinH    float64
+}
+
+func SolvePopupOrigin(screens []ScreenGeom, statusWins []StatusWinGeom, q PopupLayoutQuery) (int, int) {
+	var cScreens *C.CGScreenGeom
+	if len(screens) > 0 {
+		buf := make([]C.CGScreenGeom, len(screens))
+		for i, s := range screens {
+			buf[i] = C.CGScreenGeom{
+				frame_x: C.double(s.FrameX),
+				frame_y: C.double(s.FrameY),
+				frame_w: C.double(s.FrameW),
+				frame_h: C.double(s.FrameH),
+				vis_x:   C.double(s.VisX),
+				vis_y:   C.double(s.VisY),
+				vis_w:   C.double(s.VisW),
+				vis_h:   C.double(s.VisH),
+			}
+		}
+		cScreens = &buf[0]
+	}
+
+	var cStatus *C.CGStatusWinGeom
+	if len(statusWins) > 0 {
+		buf := make([]C.CGStatusWinGeom, len(statusWins))
+		for i, sw := range statusWins {
+			vis := 0
+			if sw.IsVisible {
+				vis = 1
+			}
+			occ := 0
+			if sw.IsOcclusionVisible {
+				occ = 1
+			}
+			buf[i] = C.CGStatusWinGeom{
+				x:                    C.double(sw.X),
+				y:                    C.double(sw.Y),
+				w:                    C.double(sw.W),
+				h:                    C.double(sw.H),
+				is_visible:           C.int(vis),
+				is_occlusion_visible: C.int(occ),
+			}
+		}
+		cStatus = &buf[0]
+	}
+
+	mode := 0
+	switch q.Pos {
+	case platform.PositionCursor:
+		mode = 1
+	case platform.PositionCenter:
+		mode = 2
+	}
+	isTray := 0
+	if q.IsTrayOrigin {
+		isTray = 1
+	}
+	fromClick := 0
+	if q.FromTrayClick {
+		fromClick = 1
+	}
+	hasFocus := 0
+	if q.HasFocusedWin {
+		hasFocus = 1
+	}
+
+	cq := C.CGPopupLayoutQuery{
+		is_tray_origin:  C.int(isTray),
+		from_tray_click: C.int(fromClick),
+		mode:            C.int(mode),
+		win_w:           C.int(q.WinW),
+		win_h:           C.int(q.WinH),
+		mouse_x:         C.double(q.MouseX),
+		mouse_y:         C.double(q.MouseY),
+		has_focused_win: C.int(hasFocus),
+		focused_win_x:   C.double(q.FocusedWinX),
+		focused_win_y:   C.double(q.FocusedWinY),
+		focused_win_w:   C.double(q.FocusedWinW),
+		focused_win_h:   C.double(q.FocusedWinH),
+	}
+
+	var cx, cy C.int
+	C.cg_solve_popup_origin(cScreens, C.size_t(len(screens)), cStatus, C.size_t(len(statusWins)), cq, &cx, &cy)
+	return int(cx), int(cy)
+}
+
 func (a *Adapter) IsAccessibilityTrusted(promptUser bool) bool {
 	p := 0
 	if promptUser {

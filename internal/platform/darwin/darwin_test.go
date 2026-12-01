@@ -101,10 +101,18 @@ func TestDarwinAdapter_SelfWriteRoundtripAndFrontmostApp(t *testing.T) {
 			t.Fatalf("ComputePopupOrigin(%s) error = %v", pos, err)
 		}
 	}
-	// 无可见状态栏图标兜底时，「菜单栏下方」模式应定位在当前屏幕右侧靠边而非左上角 (0, 0)
+	// 快捷键唤起（fromTrayClick=false）应与 PositionTray 一致，返回当前窗体所在显示器的右上角
+	popX, popY, err := adapter.ComputePopupOrigin(platform.PositionTray, 420, 760)
+	if err != nil {
+		t.Fatalf("ComputePopupOrigin(tray) error = %v", err)
+	}
 	trayX, trayY, err := adapter.ComputeTrayPopupOrigin(false, 420, 760)
 	if err != nil {
 		t.Fatalf("ComputeTrayPopupOrigin(false) error = %v", err)
+	}
+	if trayX != popX || trayY != popY {
+		t.Fatalf("ComputeTrayPopupOrigin(false) = (%d, %d), want same top-right as ComputePopupOrigin(tray) = (%d, %d)",
+			trayX, trayY, popX, popY)
 	}
 	if _, _, err := adapter.ComputeTrayPopupOrigin(true, 420, 760); err != nil {
 		t.Fatalf("ComputeTrayPopupOrigin(true) error = %v", err)
@@ -112,8 +120,196 @@ func TestDarwinAdapter_SelfWriteRoundtripAndFrontmostApp(t *testing.T) {
 	if adapter.IsWindowVisible(0) {
 		t.Fatal("expected IsWindowVisible(0) to return false")
 	}
-	_ = trayX
-	_ = trayY
+}
+
+func TestSolvePopupOrigin_ShortcutTopRightOnFocusedWindowMonitorAndTrayClickUnderIcon(t *testing.T) {
+	// 双屏 + 上下叠屏布局：主屏 EV2780 (0,0,2560,1440)，左副屏 ASM140HDR (-2160,0,2160,1440)，上方叠屏 (0,1440,2560,1440)
+	screens := []darwin.ScreenGeom{
+		{
+			FrameX: 0, FrameY: 0, FrameW: 2560, FrameH: 1440,
+			VisX: 0, VisY: 80, VisW: 2560, VisH: 1335, // 顶部 25px 菜单栏，底部 80px Dock
+		},
+		{
+			FrameX: -2160, FrameY: 0, FrameW: 2160, FrameH: 1440,
+			VisX: -2160, VisY: 0, VisW: 2160, VisH: 1415, // 顶部 25px 菜单栏
+		},
+		{
+			FrameX: 0, FrameY: 1440, FrameW: 2560, FrameH: 1440,
+			VisX: 0, VisY: 1440, VisW: 2560, VisH: 1415, // 主屏正上方的扩展显示器
+		},
+	}
+	// 主屏菜单栏可见状态图标位于 x=1600（非右上角靠边）
+	visibleStatusWins := []darwin.StatusWinGeom{
+		{
+			X: 1600, Y: 1416, W: 38, H: 24,
+			IsVisible:          true,
+			IsOcclusionVisible: true,
+		},
+	}
+
+	// 1. 快捷键唤起（fromTrayClick=false）：即使菜单栏图标完全可见，也必须出现在右上角 (2132, 33)，绝不能吸附到菜单栏图标下方 (1409)
+	for _, isTrayCall := range []bool{false, true} {
+		scX, scY := darwin.SolvePopupOrigin(screens, visibleStatusWins, darwin.PopupLayoutQuery{
+			IsTrayOrigin:  isTrayCall,
+			FromTrayClick: false,
+			Pos:           platform.PositionTray,
+			WinW:          420,
+			WinH:          760,
+			MouseX:        1200,
+			MouseY:        800,
+			HasFocusedWin: true,
+			FocusedWinX:   100,
+			FocusedWinY:   120,
+			FocusedWinW:   1800,
+			FocusedWinH:   1100,
+		})
+		if scX != 2132 || scY != 33 {
+			t.Fatalf("shortcut tray-mode (isTrayOrigin=%v) on primary monitor = (%d, %d), want top-right (2132, 33)", isTrayCall, scX, scY)
+		}
+	}
+
+	// 2. 当前焦点窗口在左副屏 ASM140HDR，但鼠标停留在右主屏 EV2780：快捷键唤起应出现在当前焦点窗口所在副屏右上角 (-428, 33)
+	dualX, dualY := darwin.SolvePopupOrigin(screens, visibleStatusWins, darwin.PopupLayoutQuery{
+		IsTrayOrigin:  false,
+		FromTrayClick: false,
+		Pos:           platform.PositionTray,
+		WinW:          420,
+		WinH:          760,
+		MouseX:        1200, // 鼠标留在主屏
+		MouseY:        1440, // 甚至贴在主屏顶边
+		HasFocusedWin: true,
+		FocusedWinX:   -1900, // 当前焦点窗体在左副屏
+		FocusedWinY:   100,
+		FocusedWinW:   1600,
+		FocusedWinH:   1100,
+	})
+	if dualX != -428 || dualY != 33 {
+		t.Fatalf("shortcut tray-mode with focused window on secondary monitor = (%d, %d), want (-428, 33)", dualX, dualY)
+	}
+
+	// 3. 上方纵向叠屏（Y 轴在主屏之上，Wails 坐标为负 Y）：焦点窗口在上方显示器时定位到上方显示器右上角 (2132, -1407)
+	upperX, upperY := darwin.SolvePopupOrigin(screens, visibleStatusWins, darwin.PopupLayoutQuery{
+		IsTrayOrigin:  false,
+		FromTrayClick: false,
+		Pos:           platform.PositionTray,
+		WinW:          420,
+		WinH:          760,
+		MouseX:        500,
+		MouseY:        500,
+		HasFocusedWin: true,
+		FocusedWinX:   200,
+		FocusedWinY:   1600,
+		FocusedWinW:   1600,
+		FocusedWinH:   1000,
+	})
+	if upperX != 2132 || upperY != -1407 {
+		t.Fatalf("upper stacked monitor shortcut top-right = (%d, %d), want (2132, -1407)", upperX, upperY)
+	}
+
+	// 4. 跨屏窗口按最大重叠面积归属显示器（75% 在左副屏，25% 跨入主屏 -> 归属左副屏）
+	spanX, spanY := darwin.SolvePopupOrigin(screens, visibleStatusWins, darwin.PopupLayoutQuery{
+		IsTrayOrigin:  false,
+		FromTrayClick: false,
+		Pos:           platform.PositionTray,
+		WinW:          420,
+		WinH:          760,
+		MouseX:        500,
+		MouseY:        500,
+		HasFocusedWin: true,
+		FocusedWinX:   -900,
+		FocusedWinY:   200,
+		FocusedWinW:   1200,
+		FocusedWinH:   900,
+	})
+	if spanX != -428 || spanY != 33 {
+		t.Fatalf("spanning window monitor selection = (%d, %d), want secondary top-right (-428, 33)", spanX, spanY)
+	}
+
+	// 5. 「跟随鼠标光标」模式（PositionCursor）：即使焦点窗体在主屏，也跟随鼠标所在的左副屏
+	curX, curY := darwin.SolvePopupOrigin(screens, visibleStatusWins, darwin.PopupLayoutQuery{
+		IsTrayOrigin:  false,
+		FromTrayClick: false,
+		Pos:           platform.PositionCursor,
+		WinW:          420,
+		WinH:          760,
+		MouseX:        -1000,
+		MouseY:        1000,
+		HasFocusedWin: true,
+		FocusedWinX:   100,
+		FocusedWinY:   100,
+		FocusedWinW:   1800,
+		FocusedWinH:   1000,
+	})
+	if curX != -988 || curY != 452 {
+		t.Fatalf("cursor mode on secondary monitor = (%d, %d), want (-988, 452)", curX, curY)
+	}
+
+	// 6. 无活跃焦点窗体（如点击了副屏空桌面）：回退到鼠标所在副屏右上角，即使鼠标贴在顶边 y=1440
+	deskX, deskY := darwin.SolvePopupOrigin(screens, visibleStatusWins, darwin.PopupLayoutQuery{
+		IsTrayOrigin:  false,
+		FromTrayClick: false,
+		Pos:           platform.PositionTray,
+		WinW:          420,
+		WinH:          760,
+		MouseX:        -1200,
+		MouseY:        1440.0,
+		HasFocusedWin: false,
+	})
+	if deskX != -428 || deskY != 33 {
+		t.Fatalf("no-window desktop fallback on secondary monitor = (%d, %d), want (-428, 33)", deskX, deskY)
+	}
+
+	// 7. 鼠标点击主屏菜单栏图标（fromTrayClick=true）：必须水平居中出现在该菜单栏图标正下方
+	clickPrimaryX, clickPrimaryY := darwin.SolvePopupOrigin(screens, visibleStatusWins, darwin.PopupLayoutQuery{
+		IsTrayOrigin:  true,
+		FromTrayClick: true,
+		Pos:           platform.PositionTray,
+		WinW:          420,
+		WinH:          760,
+		MouseX:        1618,
+		MouseY:        1428,
+		HasFocusedWin: true,
+		FocusedWinX:   -1900, // 哪怕之前焦点窗口在副屏，点击主屏托盘图标也必须在主屏图标下方弹出
+		FocusedWinY:   100,
+		FocusedWinW:   1600,
+		FocusedWinH:   1100,
+	})
+	wantClickPrimaryX := int(1600 + (38.0-420.0)/2.0) // 1409
+	if clickPrimaryX != wantClickPrimaryX || clickPrimaryY != 33 {
+		t.Fatalf("tray click on primary monitor = (%d, %d), want (%d, 33)", clickPrimaryX, clickPrimaryY, wantClickPrimaryX)
+	}
+
+	// 8. Bartender 浮动展开栏场景：真实 NSStatusBarWindow 在 x=900，但用户在 x=2200 点击代理图标 -> 按实际点击处居中而非跳到 900
+	bartenderClickX, bartenderClickY := darwin.SolvePopupOrigin(screens, []darwin.StatusWinGeom{
+		{X: 900, Y: 1416, W: 38, H: 24, IsVisible: true, IsOcclusionVisible: true},
+	}, darwin.PopupLayoutQuery{
+		IsTrayOrigin:  true,
+		FromTrayClick: true,
+		Pos:           platform.PositionTray,
+		WinW:          420,
+		WinH:          760,
+		MouseX:        2200,
+		MouseY:        1400,
+	})
+	wantBartenderX := 2200 - 420/2 // 1990
+	if bartenderClickX != wantBartenderX || bartenderClickY != 33 {
+		t.Fatalf("bartender proxy tray click = (%d, %d), want (%d, 33)", bartenderClickX, bartenderClickY, wantBartenderX)
+	}
+
+	// 9. 鼠标贴在左副屏最顶边像素 (y == 1440.0 = NSMaxY) 点击镜像状态栏图标：不应因 NSPointInRect 半开区间回退到主屏
+	clickSecTopX, clickSecTopY := darwin.SolvePopupOrigin(screens, visibleStatusWins, darwin.PopupLayoutQuery{
+		IsTrayOrigin:  true,
+		FromTrayClick: true,
+		Pos:           platform.PositionTray,
+		WinW:          420,
+		WinH:          760,
+		MouseX:        -800,
+		MouseY:        1440.0, // 贴在顶边
+	})
+	wantClickSecX := -800 - 420/2 // -1010
+	if clickSecTopX != wantClickSecX || clickSecTopY != 33 {
+		t.Fatalf("tray click at top edge y=1440 of secondary monitor = (%d, %d), want (%d, 33)", clickSecTopX, clickSecTopY, wantClickSecX)
+	}
 }
 
 func TestDarwinAdapter_WatchChangesAndAppIcon(t *testing.T) {

@@ -320,3 +320,63 @@ func TestNormalizeWailsAcceleratorAndFormatShowMenuLabel(t *testing.T) {
 		t.Fatalf("expected valid HTTPS URL to pass, got %q (err=%v)", u, err)
 	}
 }
+
+type mockTrayOriginPlatform struct {
+	*platform.MockPlatform
+	popupOriginCalls     int
+	trayPopupOriginCalls int
+	lastTrayClickArg     bool
+}
+
+func (m *mockTrayOriginPlatform) ComputePopupOrigin(pos platform.PopupPosition, _, _ int) (int, int, error) {
+	m.popupOriginCalls++
+	if pos == platform.PositionTray {
+		return 2132, 33, nil // 当前窗体显示器右上角
+	}
+	return 600, 300, nil
+}
+
+func (m *mockTrayOriginPlatform) ComputeTrayPopupOrigin(fromTrayClick bool, _, _ int) (int, int, error) {
+	m.trayPopupOriginCalls++
+	m.lastTrayClickArg = fromTrayClick
+	return 1409, 33, nil // 菜单栏图标正下方
+}
+
+func TestDesktopApp_ShortcutUsesPopupOriginWhileTrayClickUsesTrayOrigin(t *testing.T) {
+	cfgPath := t.TempDir() + "/config.json"
+	cfgMgr, err := config.NewFileManager(cfgPath)
+	if err != nil {
+		t.Fatalf("NewFileManager error = %v", err)
+	}
+	mockPlat := &mockTrayOriginPlatform{MockPlatform: platform.NewMockPlatform()}
+
+	var gotX, gotY int
+	d := &DesktopApp{
+		cfgMgr: cfgMgr,
+		winInt: mockPlat,
+		emitFn: func(_ string, _ any) {},
+		setPopupPosFn: func(x, y int) {
+			gotX, gotY = x, y
+		},
+	}
+
+	// 1. 全局快捷键 Cmd+Shift+V (TogglePopup -> fromTrayClick=false)：应走右上角定位而非托盘图标下方
+	d.TogglePopup()
+	if gotX != 2132 || gotY != 33 {
+		t.Fatalf("TogglePopup() positioned at (%d, %d), want top-right (2132, 33)", gotX, gotY)
+	}
+	if mockPlat.trayPopupOriginCalls != 0 || mockPlat.popupOriginCalls != 1 {
+		t.Fatalf("expected TogglePopup() to call ComputePopupOrigin once and ComputeTrayPopupOrigin 0 times, got popup=%d tray=%d",
+			mockPlat.popupOriginCalls, mockPlat.trayPopupOriginCalls)
+	}
+
+	// 2. 点击菜单栏托盘图标 (togglePopupInternal(true))：应走托盘图标下方定位
+	d.togglePopupInternal(true)
+	if gotX != 1409 || gotY != 33 {
+		t.Fatalf("tray click positioned at (%d, %d), want under tray icon (1409, 33)", gotX, gotY)
+	}
+	if mockPlat.trayPopupOriginCalls != 1 || !mockPlat.lastTrayClickArg {
+		t.Fatalf("expected tray click to call ComputeTrayPopupOrigin(true), got calls=%d arg=%v",
+			mockPlat.trayPopupOriginCalls, mockPlat.lastTrayClickArg)
+	}
+}
