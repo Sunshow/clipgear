@@ -43,6 +43,7 @@ func TestResolveDataPaths_DefaultUserConfigDir(t *testing.T) {
 	t.Setenv("CLIPGEAR_DATA_DIR", "   ")
 	t.Setenv("HOME", tmpHome)
 	t.Setenv("XDG_CONFIG_HOME", tmpHome)
+	t.Setenv("APPDATA", tmpHome)
 
 	base, err := os.UserConfigDir()
 	if err != nil {
@@ -76,9 +77,19 @@ func TestFileManager_DefaultsPersistenceAndSubscribe(t *testing.T) {
 		t.Fatalf("NewFileManager() error = %v", err)
 	}
 
+	def := config.DefaultConfig()
 	got := mgr.Get()
-	if got.GlobalShortcut != "Shift+Super+V" || got.PrevTabShortcut != "Shift+Super+[" || got.NextTabShortcut != "Shift+Super+]" || got.PlainPasteShortcut != "Super+Enter" || got.MaxBlobSizeMB != 50 || got.DeviceID == "" {
+	if got.GlobalShortcut != def.GlobalShortcut || got.PrevTabShortcut != def.PrevTabShortcut || got.NextTabShortcut != def.NextTabShortcut || got.PlainPasteShortcut != def.PlainPasteShortcut || got.MaxBlobSizeMB != 50 || got.DeviceID == "" {
 		t.Fatalf("unexpected defaults: %+v", got)
+	}
+
+	macDef := config.DefaultConfigForOS("darwin")
+	if macDef.GlobalShortcut != "Shift+Super+V" || macDef.PlainPasteShortcut != "Super+Enter" || macDef.PrevTabShortcut != "Shift+Super+[" || macDef.NextTabShortcut != "Shift+Super+]" {
+		t.Fatalf("unexpected darwin defaults: %+v", macDef)
+	}
+	winDef := config.DefaultConfigForOS("windows")
+	if winDef.GlobalShortcut != "Alt+Shift+V" || winDef.PlainPasteShortcut != "Ctrl+Enter" || winDef.PrevTabShortcut != "Ctrl+Shift+[" || winDef.NextTabShortcut != "Ctrl+Shift+]" {
+		t.Fatalf("unexpected windows defaults: %+v", winDef)
 	}
 
 	var notified atomic.Int32
@@ -240,7 +251,8 @@ func TestFileManager_SyncConfigDefaultsAndNormalization(t *testing.T) {
 	if legacyCfg.SyncEnabled || legacyCfg.AutoRelayClipboard || legacyCfg.AutoPrefetchMaxMB != 2 || strings.TrimSpace(legacyCfg.DeviceName) == "" {
 		t.Fatalf("unexpected legacy decoded config: %+v", legacyCfg)
 	}
-	if legacyCfg.PrevTabShortcut != "Shift+Super+[" || legacyCfg.NextTabShortcut != "Shift+Super+]" || legacyCfg.PlainPasteShortcut != "Super+Enter" {
+	def := config.DefaultConfig()
+	if legacyCfg.PrevTabShortcut != def.PrevTabShortcut || legacyCfg.NextTabShortcut != def.NextTabShortcut || legacyCfg.PlainPasteShortcut != def.PlainPasteShortcut {
 		t.Fatalf("expected legacy config to backfill new shortcut defaults, got %+v", legacyCfg)
 	}
 
@@ -254,7 +266,7 @@ func TestFileManager_SyncConfigDefaultsAndNormalization(t *testing.T) {
 		t.Fatalf("NewFileManager(cleared_sc) error = %v", err)
 	}
 	clearedScCfg := clearedScMgr.Get()
-	if clearedScCfg.PrevTabShortcut != "" || clearedScCfg.PlainPasteShortcut != "" || clearedScCfg.NextTabShortcut != "Shift+Super+]" {
+	if clearedScCfg.PrevTabShortcut != "" || clearedScCfg.PlainPasteShortcut != "" || clearedScCfg.NextTabShortcut != def.NextTabShortcut {
 		t.Fatalf("expected explicit empty shortcuts preserved, got %+v", clearedScCfg)
 	}
 

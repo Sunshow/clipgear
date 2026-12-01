@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onActivated, onMounted, onUnmounted, ref } from 'vue'
 import { defaultBackendAPI, type BackendAPI } from '../api/bridge'
+import { isWindowsPlatform } from '../utils/shortcuts'
 import PasswordInput from './PasswordInput.vue'
 import type {
   AppConfig,
@@ -13,6 +14,8 @@ import type {
 const props = withDefaults(defineProps<{ api?: BackendAPI }>(), {
   api: () => defaultBackendAPI,
 })
+
+const isWin = isWindowsPlatform()
 
 const emit = defineEmits<{
   (e: 'configUpdated', cfg: AppConfig): void
@@ -877,7 +880,7 @@ onUnmounted(() => {
               v-model="deviceNameInput"
               data-testid="sync-input-device-name"
               type="text"
-              placeholder="MacBook Pro"
+              :placeholder="isWin ? 'Windows PC' : 'MacBook Pro'"
               spellcheck="false"
               autocorrect="off"
               autocapitalize="off"
@@ -1059,7 +1062,9 @@ onUnmounted(() => {
             {{ syncStatus.lastError }}
           </div>
           <div class="text-[11px] text-neutral-500">
-            请输入该账号的端到端同步主密码以解封云端密钥环（Epoch #{{ syncStatus.vaultEpoch }}），解锁后将安全保存在系统钥匙串中。
+            请输入该账号的端到端同步主密码以解封云端密钥环（Epoch #{{ syncStatus.vaultEpoch }}），解锁后将安全保存在{{
+              isWin ? ' Windows 凭据管理器' : '系统钥匙串'
+            }}中。
           </div>
           <div class="flex gap-2">
             <PasswordInput
@@ -1251,7 +1256,9 @@ onUnmounted(() => {
         <div class="flex items-center justify-between gap-3 border-t border-black/6 dark:border-white/8 pt-2.5">
           <div>
             <div class="font-medium">自动预下载原图与大对象上限</div>
-            <div class="text-[11px] text-neutral-500">超出上限的大体积图片仅在按 Space 预览或 ↩ 粘贴时按需拉取</div>
+            <div class="text-[11px] text-neutral-500">
+              超出上限的大体积图片仅在按 Space 预览或 {{ isWin ? 'Enter' : '↩' }} 粘贴时按需拉取
+            </div>
           </div>
           <select
             v-model.number="cfg.autoPrefetchMaxMB"

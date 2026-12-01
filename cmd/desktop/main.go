@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	stdsync "sync"
+	"sync/atomic"
 	"time"
 
 	"clipgear"
@@ -16,10 +17,35 @@ import (
 	"clipgear/internal/capture"
 	"clipgear/internal/config"
 	"clipgear/internal/history"
-	"clipgear/internal/platform/darwin"
+	"clipgear/internal/platform"
 	"clipgear/internal/store"
 	"clipgear/internal/sync"
 )
+
+type desktopPlatform interface {
+	platform.ClipboardProvider
+	platform.AppDetector
+	platform.WindowIntegration
+	platform.CredentialStore
+	PrepareRuntime()
+	AcquireSingleInstance(dataRoot string, onActivate func()) (release func(), alreadyRunning bool)
+}
+
+// resilientLogWriter writes to primary (log file) first and best-effort mirrors to mirror (stderr).
+// On Windows GUI subsystem builds (-H=windowsgui), os.Stderr has no console handle attached and
+// returns ERROR_INVALID_HANDLE; standard io.MultiWriter would abort before reaching the log file.
+type resilientLogWriter struct {
+	primary io.Writer
+	mirror  io.Writer
+}
+
+func (w *resilientLogWriter) Write(p []byte) (int, error) {
+	n, err := w.primary.Write(p)
+	if w.mirror != nil {
+		_, _ = w.mirror.Write(p)
+	}
+	return n, err
+}
 
 func waitWithTimeout(fn func(), timeout time.Duration) bool {
 	done := make(chan struct{})
@@ -46,9 +72,22 @@ func main() {
 	if err != nil {
 		log.Fatalf("resolve data paths: %v", err)
 	}
+
+	plat := newDesktopPlatform()
+	var activeDesktop atomic.Pointer[app.DesktopApp]
+	releaseSingleInstance, alreadyRunning := plat.AcquireSingleInstance(paths.Root, func() {
+		if d := activeDesktop.Load(); d != nil {
+			d.ShowPopup()
+		}
+	})
+	if alreadyRunning {
+		return
+	}
+	defer releaseSingleInstance()
+
 	logFile, logErr := os.OpenFile(filepath.Join(paths.LogsDir, "clipgear.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	if logErr == nil {
-		mw := io.MultiWriter(os.Stderr, logFile)
+		mw := &resilientLogWriter{primary: logFile, mirror: os.Stderr}
 		log.SetOutput(mw)
 		slog.SetDefault(slog.New(slog.NewTextHandler(mw, nil)))
 	}
@@ -79,8 +118,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	darwinAdapter := darwin.NewAdapter()
-	darwinAdapter.SetAccessoryPolicy()
+	plat.PrepareRuntime()
 
 	var histSvc *history.DefaultService
 	var syncEngine *sync.Engine
@@ -89,6 +127,7 @@ func main() {
 	ctx, cancel := context.WithCancel(context.Background())
 	cleanup := func() {
 		cleanupOnce.Do(func() {
+			activeDesktop.Store(nil)
 			cancel()
 			if !waitWithTimeout(coordWg.Wait, time.Second) {
 				log.Printf("timed out waiting for capture coordinator shutdown")
@@ -100,6 +139,7 @@ func main() {
 				log.Printf("timed out waiting for sync engine shutdown")
 			}
 			_ = sqliteStore.Close()
+			releaseSingleInstance()
 			closeLog()
 		})
 	}
@@ -111,21 +151,22 @@ func main() {
 		paths.Root,
 		cfgMgr,
 		blobMgr,
-		darwinAdapter,
+		plat,
 		cleanup,
 		func(emitter history.EventEmitter) history.Service {
-			histSvc = history.NewService(cfgMgr, sqliteStore, blobMgr, darwinAdapter, darwinAdapter, darwinAdapter, emitter)
+			histSvc = history.NewService(cfgMgr, sqliteStore, blobMgr, plat, plat, plat, emitter)
 			return histSvc
 		},
 	)
+	activeDesktop.Store(desktop)
 
-	syncEngine = sync.NewEngine(cfgMgr, sqliteStore, blobMgr, darwinAdapter, darwinAdapter, desktop)
+	syncEngine = sync.NewEngine(cfgMgr, sqliteStore, blobMgr, plat, plat, desktop)
 	blobMgr.SetRemoteProvider(syncEngine)
 	desktop.SetSyncController(syncEngine)
 	syncEngine.Start(ctx)
 
 	histSvc.StartBackgroundWorkers(ctx)
-	coord := capture.NewCoordinator(cfgMgr, darwinAdapter, darwinAdapter, histSvc, 250)
+	coord := capture.NewCoordinator(cfgMgr, plat, plat, histSvc, 250)
 	coordWg.Add(1)
 	go func() {
 		defer coordWg.Done()

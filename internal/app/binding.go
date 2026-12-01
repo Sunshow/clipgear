@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"runtime"
 	"strings"
 	stdsync "sync"
 	"time"
@@ -154,12 +155,12 @@ func (b *ClipGearBinding) GetConfig() config.AppConfig {
 	return b.cfgMgr.Get()
 }
 
-var reservedSystemShortcuts = map[string]string{
+var reservedSystemShortcutsMac = map[string]string{
 	"Super+Q": "退出应用",
 	"Super+,": "打开偏好设置",
 }
 
-var reservedPopupShortcuts = map[string]string{
+var reservedPopupShortcutsMac = map[string]string{
 	"Super+Y":         "预览 / 编辑",
 	"Super+P":         "置顶 / 取消置顶",
 	"Super+Backspace": "删除记录",
@@ -173,6 +174,36 @@ var reservedPopupShortcuts = map[string]string{
 	"Super+7":         "快速粘贴第 7 项",
 	"Super+8":         "快速粘贴第 8 项",
 	"Super+9":         "快速粘贴第 9 项",
+}
+
+var reservedSystemShortcutsWin = map[string]string{
+	"Ctrl+Q":  "退出应用",
+	"Ctrl+,":  "打开偏好设置",
+	"Super+V": "Windows 系统剪贴板历史",
+}
+
+var reservedPopupShortcutsWin = map[string]string{
+	"Ctrl+Y":         "预览 / 编辑",
+	"Ctrl+P":         "置顶 / 取消置顶",
+	"Ctrl+Backspace": "删除记录",
+	"Ctrl+Delete":    "删除记录",
+	"Ctrl+F":         "聚焦搜索框",
+	"Ctrl+1":         "快速粘贴第 1 项",
+	"Ctrl+2":         "快速粘贴第 2 项",
+	"Ctrl+3":         "快速粘贴第 3 项",
+	"Ctrl+4":         "快速粘贴第 4 项",
+	"Ctrl+5":         "快速粘贴第 5 项",
+	"Ctrl+6":         "快速粘贴第 6 项",
+	"Ctrl+7":         "快速粘贴第 7 项",
+	"Ctrl+8":         "快速粘贴第 8 项",
+	"Ctrl+9":         "快速粘贴第 9 项",
+}
+
+func reservedShortcutsForOS(goos string) (sys map[string]string, popup map[string]string) {
+	if goos == "windows" {
+		return reservedSystemShortcutsWin, reservedPopupShortcutsWin
+	}
+	return reservedSystemShortcutsMac, reservedPopupShortcutsMac
 }
 
 func canonicalizeShortcut(raw string) string {
@@ -190,7 +221,7 @@ func canonicalizeShortcut(raw string) string {
 			hasAlt = true
 		case "shift":
 			hasShift = true
-		case "super", "cmd", "command", "cmdorctrl":
+		case "super", "cmd", "command", "cmdorctrl", "win":
 			hasSuper = true
 		}
 	}
@@ -246,11 +277,13 @@ func canonicalizeShortcut(raw string) string {
 	return strings.Join(out, "+")
 }
 
-func validateAndNormalizeShortcuts(c *config.AppConfig) error {
+func validateAndNormalizeShortcutsForOS(goos string, c *config.AppConfig) error {
 	c.GlobalShortcut = canonicalizeShortcut(c.GlobalShortcut)
 	c.PlainPasteShortcut = canonicalizeShortcut(c.PlainPasteShortcut)
 	c.PrevTabShortcut = canonicalizeShortcut(c.PrevTabShortcut)
 	c.NextTabShortcut = canonicalizeShortcut(c.NextTabShortcut)
+
+	sysReserved, popupReserved := reservedShortcutsForOS(goos)
 
 	type entry struct {
 		label string
@@ -269,20 +302,24 @@ func validateAndNormalizeShortcuts(c *config.AppConfig) error {
 		if e.val == "" {
 			continue
 		}
-		if reservedLabel, exists := reservedSystemShortcuts[e.val]; exists {
-			return fmt.Errorf("快捷键 %s 已被系统功能「%s」保留", formatShortcutMac(e.val), reservedLabel)
+		if reservedLabel, exists := sysReserved[e.val]; exists {
+			return fmt.Errorf("快捷键 %s 已被系统功能「%s」保留", formatShortcutForOS(goos, e.val), reservedLabel)
 		}
 		if e.popup {
-			if reservedLabel, exists := reservedPopupShortcuts[e.val]; exists {
-				return fmt.Errorf("快捷键 %s 已被弹窗内置功能「%s」占用", formatShortcutMac(e.val), reservedLabel)
+			if reservedLabel, exists := popupReserved[e.val]; exists {
+				return fmt.Errorf("快捷键 %s 已被弹窗内置功能「%s」占用", formatShortcutForOS(goos, e.val), reservedLabel)
 			}
 		}
 		if prevLabel, dup := seen[e.val]; dup {
-			return fmt.Errorf("快捷键冲突：「%s」与「%s」不能绑定相同的组合键 (%s)", prevLabel, e.label, formatShortcutMac(e.val))
+			return fmt.Errorf("快捷键冲突：「%s」与「%s」不能绑定相同的组合键 (%s)", prevLabel, e.label, formatShortcutForOS(goos, e.val))
 		}
 		seen[e.val] = e.label
 	}
 	return nil
+}
+
+func validateAndNormalizeShortcuts(c *config.AppConfig) error {
+	return validateAndNormalizeShortcutsForOS(runtime.GOOS, c)
 }
 
 func (b *ClipGearBinding) UpdateConfig(next config.AppConfig) (config.AppConfig, error) {
@@ -502,10 +539,21 @@ func startAndReapCommand(name string, args ...string) error {
 	return nil
 }
 
+func defaultOpenDirCommand() string {
+	switch runtime.GOOS {
+	case "windows":
+		return "explorer"
+	case "darwin":
+		return "open"
+	default:
+		return "xdg-open"
+	}
+}
+
 func (b *ClipGearBinding) OpenDataDirectory() error {
 	openCmd := b.openCmd
 	if openCmd == "" {
-		openCmd = "open"
+		openCmd = defaultOpenDirCommand()
 	}
 	return startAndReapCommand(openCmd, b.dataDir)
 }

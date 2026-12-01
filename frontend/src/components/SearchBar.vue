@@ -1,10 +1,13 @@
 <script setup lang="ts">
 import { ref } from 'vue'
+import { isWindowsPlatform } from '../utils/shortcuts'
 
 defineProps<{
   modelValue: string
   paused: boolean
 }>()
+
+const isWin = isWindowsPlatform()
 
 const emit = defineEmits<{
   (e: 'update:modelValue', v: string): void
@@ -57,7 +60,7 @@ defineExpose({
 
     <button
       type="button"
-      title="偏好设置 (⌘,)"
+      :title="isWin ? '偏好设置 (Ctrl+,)' : '偏好设置 (⌘,)'"
       class="p-1.5 rounded-lg text-neutral-500 hover:bg-black/5 dark:hover:bg-white/10"
       @click="emit('openSettings')"
     >

@@ -8,6 +8,8 @@
 bin/
 dist/
 build/bin/
+*.syso
+*.exe
 
 # Frontend dependencies & build
 frontend/node_modules/

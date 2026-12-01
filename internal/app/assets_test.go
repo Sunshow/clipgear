@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	stdsync "sync"
 	"sync/atomic"
@@ -389,12 +390,20 @@ func TestClipGearBinding_FacadeWorkflows_AndConfigGuards(t *testing.T) {
 		t.Fatal("expected duplicate custom shortcut error, got nil")
 	}
 	reservedAttempt := origCfg
-	reservedAttempt.PlainPasteShortcut = "Super+F"
+	if runtime.GOOS == "windows" {
+		reservedAttempt.PlainPasteShortcut = "Ctrl+F"
+	} else {
+		reservedAttempt.PlainPasteShortcut = "Super+F"
+	}
 	if _, err := binding.UpdateConfig(reservedAttempt); err == nil {
 		t.Fatal("expected reserved popup shortcut error, got nil")
 	}
 	sysReservedAttempt := origCfg
-	sysReservedAttempt.GlobalShortcut = "Super+Q"
+	if runtime.GOOS == "windows" {
+		sysReservedAttempt.GlobalShortcut = "Ctrl+Q"
+	} else {
+		sysReservedAttempt.GlobalShortcut = "Super+Q"
+	}
 	if _, err := binding.UpdateConfig(sysReservedAttempt); err == nil {
 		t.Fatal("expected reserved system shortcut error, got nil")
 	}

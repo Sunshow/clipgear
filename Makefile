@@ -5,11 +5,12 @@ HOST_ARCH := $(shell uname -m)
 BINARY := bin/clipgear
 APP_BUNDLE := build/bin/$(APP_NAME).app
 ICON_CACHE := build/bin/AppIcon.icns
+WIN_ICON_CACHE := build/bin/ClipGear.ico
 FRONTEND_STAMP := frontend/node_modules/.modules.yaml
 CODESIGN_IDENTITY ?=
 NOTARY_PROFILE ?=
 
-.PHONY: all deps frontend build build-server app run dmg dmg-all install test test-race clean
+.PHONY: all deps frontend build build-server app run dmg dmg-all windows windows-all install test test-race clean
 
 all: app
 
@@ -59,9 +60,22 @@ dmg-all: frontend
 	CODESIGN_IDENTITY="$(CODESIGN_IDENTITY)" NOTARY_PROFILE="$(NOTARY_PROFILE)" \
 		bash build/darwin/package_dmg.sh x64 "$(CLEAN_VERSION)" "$(ICON_CACHE)"
 	@rm -f "$(ICON_CACHE)"
-	cd build/bin && shasum -a 256 \
-		"ClipGear_$(CLEAN_VERSION)_darwin_arm64.dmg" \
-		"ClipGear_$(CLEAN_VERSION)_darwin_x64.dmg" > checksums.txt
+	cd build/bin && shasum -a 256 ClipGear_$(CLEAN_VERSION)_* > checksums.txt
+	@cat build/bin/checksums.txt
+
+windows: frontend
+	@mkdir -p build/bin
+	go run build/windows/gen_winres.go -ico "$(WIN_ICON_CACHE)"
+	bash build/windows/package_windows.sh "$(HOST_ARCH)" "$(CLEAN_VERSION)" "$(WIN_ICON_CACHE)"
+	@rm -f "$(WIN_ICON_CACHE)"
+
+windows-all: frontend
+	@mkdir -p build/bin
+	go run build/windows/gen_winres.go -ico "$(WIN_ICON_CACHE)"
+	bash build/windows/package_windows.sh x64 "$(CLEAN_VERSION)" "$(WIN_ICON_CACHE)"
+	bash build/windows/package_windows.sh arm64 "$(CLEAN_VERSION)" "$(WIN_ICON_CACHE)"
+	@rm -f "$(WIN_ICON_CACHE)"
+	cd build/bin && shasum -a 256 ClipGear_$(CLEAN_VERSION)_* > checksums.txt
 	@cat build/bin/checksums.txt
 
 install: app
@@ -78,4 +92,4 @@ test-race: frontend
 	go test -race -count=1 ./...
 
 clean:
-	rm -rf bin build/bin frontend/dist
+	rm -rf bin build/bin frontend/dist cmd/desktop/*.syso

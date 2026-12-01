@@ -1,6 +1,7 @@
 package model_test
 
 import (
+	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
@@ -42,7 +43,7 @@ func TestNormalizeFilePaths(t *testing.T) {
 		"/Users/a/a.txt",
 		"/Users/a/c.txt",
 	})
-	want := []string{"/Users/a/a.txt", "/Users/a/c.txt"}
+	want := []string{filepath.Clean("/Users/a/a.txt"), filepath.Clean("/Users/a/c.txt")}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("NormalizeFilePaths() = %v, want %v", got, want)
 	}

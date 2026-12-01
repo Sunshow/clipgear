@@ -7,17 +7,29 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: '手动构建版本号（例如 0.1.0-rc.1）'
+        description: '手动构建版本号（例如 0.1.2-rc.1）'
         required: false
-        default: '0.1.0-dev'
+        default: '0.1.2-dev'
+      platform:
+        description: '目标构建平台（仅打 Windows 包可选 windows）'
+        required: false
+        type: choice
+        default: 'all'
+        options:
+          - 'all'
+          - 'windows'
+          - 'macos'
 
 permissions:
   contents: write
 
 jobs:
   release-macos:
-    name: Build & Release macOS DMG (arm64 + x64)
+    name: Build macOS DMG (arm64 + x64)
+    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'macos'
     runs-on: macos-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
 
     steps:
       - name: Checkout repository
@@ -119,7 +131,16 @@ jobs:
         if: always() && steps.codesign.outputs.keychain_path != ''
         run: security delete-keychain "${{ steps.codesign.outputs.keychain_path }}" || true
 
-      - name: Upload DMG workflow artifacts
+      - name: Write macOS build summary
+        run: |
+          {
+            echo "### macOS Artifacts (v${{ steps.meta.outputs.version }})"
+            echo '```text'
+            cat build/bin/checksums.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload macOS DMG workflow artifacts
         uses: actions/upload-artifact@v4
         with:
           name: ClipGear-${{ steps.meta.outputs.version }}-macos-dmg
@@ -129,14 +150,126 @@ jobs:
             build/bin/checksums.txt
           if-no-files-found: error
 
+  release-windows:
+    name: Build Windows Setup & Portable ZIP (x64 + arm64)
+    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'windows'
+    runs-on: windows-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+          cache-dependency-path: 'frontend/pnpm-lock.yaml'
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+
+      - name: Resolve release version
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            RAW_VER="${{ inputs.version }}"
+          else
+            RAW_VER="${GITHUB_REF_NAME}"
+          fi
+          CLEAN_VER="${RAW_VER#v}"
+          echo "version=${CLEAN_VER}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release version: ${CLEAN_VER}"
+
+      - name: Install frontend dependencies
+        shell: bash
+        run: pnpm --dir frontend install --frozen-lockfile
+
+      - name: Run frontend & Windows native backend tests
+        shell: bash
+        run: |
+          pnpm --dir frontend test
+          VITE_APP_VERSION="${{ steps.meta.outputs.version }}" pnpm --dir frontend build
+          go test -short -count=1 ./...
+
+      - name: Ensure NSIS (makensis) is installed
+        shell: bash
+        run: |
+          if command -v makensis >/dev/null 2>&1 || [[ -x "/c/Program Files (x86)/NSIS/makensis.exe" ]] || [[ -x "/c/Program Files/NSIS/makensis.exe" ]]; then
+            echo "NSIS already installed"
+          else
+            choco install nsis -y
+          fi
+
+      - name: Build Windows x64 & arm64 installers and portable archives
+        shell: bash
+        env:
+          REQUIRE_NSIS: '1'
+        run: |
+          VER="${{ steps.meta.outputs.version }}"
+          mkdir -p build/bin
+          go run build/windows/gen_winres.go -ico build/bin/ClipGear.ico
+          bash build/windows/package_windows.sh x64 "${VER}" build/bin/ClipGear.ico
+          bash build/windows/package_windows.sh arm64 "${VER}" build/bin/ClipGear.ico
+          rm -f build/bin/ClipGear.ico
+          cd build/bin && sha256sum ClipGear_${VER}_windows_* | sort -k 2 > checksums_windows.txt
+          cat checksums_windows.txt
+          {
+            echo "### Windows Artifacts (v${VER})"
+            echo '```text'
+            cat checksums_windows.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Windows workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ClipGear-${{ steps.meta.outputs.version }}-windows
+          path: |
+            build/bin/ClipGear_${{ steps.meta.outputs.version }}_windows_x64_setup.exe
+            build/bin/ClipGear_${{ steps.meta.outputs.version }}_windows_x64.zip
+            build/bin/ClipGear_${{ steps.meta.outputs.version }}_windows_arm64_setup.exe
+            build/bin/ClipGear_${{ steps.meta.outputs.version }}_windows_arm64.zip
+            build/bin/checksums_windows.txt
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [release-macos, release-windows]
+    if: startsWith(github.ref, 'refs/tags/v') && (github.event_name != 'workflow_dispatch' || inputs.platform == 'all')
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-release
+          merge-multiple: true
+
+      - name: Generate unified SHA-256 checksums
+        run: |
+          cd dist-release
+          rm -f checksums.txt checksums_windows.txt
+          sha256sum ClipGear_* | sort -k 2 > checksums.txt
+          cat checksums.txt
+
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          name: ClipGear v${{ steps.meta.outputs.version }}
+          name: ClipGear v${{ needs.release-macos.outputs.version }}
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-') }}
           files: |
-            build/bin/ClipGear_${{ steps.meta.outputs.version }}_darwin_arm64.dmg
-            build/bin/ClipGear_${{ steps.meta.outputs.version }}_darwin_x64.dmg
-            build/bin/checksums.txt
+            dist-release/ClipGear_*
+            dist-release/checksums.txt

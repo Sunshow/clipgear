@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -48,26 +49,41 @@ func defaultDeviceName() string {
 	return "ClipGear Desktop"
 }
 
-func DefaultConfig() AppConfig {
+func DefaultConfigForOS(goos string) AppConfig {
+	globalSc := "Shift+Super+V"
+	prevTabSc := "Shift+Super+["
+	nextTabSc := "Shift+Super+]"
+	plainPasteSc := "Super+Enter"
+	if goos == "windows" {
+		globalSc = "Alt+Shift+V"
+		prevTabSc = "Ctrl+Shift+["
+		nextTabSc = "Ctrl+Shift+]"
+		plainPasteSc = "Ctrl+Enter"
+	}
+
 	return AppConfig{
-		GlobalShortcut:     "Shift+Super+V",
-		PrevTabShortcut:    "Shift+Super+[",
-		NextTabShortcut:    "Shift+Super+]",
-		PlainPasteShortcut: "Super+Enter",
+		GlobalShortcut:     globalSc,
+		PrevTabShortcut:    prevTabSc,
+		NextTabShortcut:    nextTabSc,
+		PlainPasteShortcut: plainPasteSc,
 		PopupPosition:      "tray",
-		LaunchAtLogin:    false,
-		MoveToTopOnPaste: true,
-		Theme:            "system",
-		PauseCapture:     false,
-		RetentionDays:    0,
-		MaxItems:         0,
-		MaxBlobSizeMB:    50,
-		MaxTextSizeMB:    5,
-		IgnoreConcealed:  true,
+		LaunchAtLogin:      false,
+		MoveToTopOnPaste:   true,
+		Theme:              "system",
+		PauseCapture:       false,
+		RetentionDays:      0,
+		MaxItems:           0,
+		MaxBlobSizeMB:      50,
+		MaxTextSizeMB:      5,
+		IgnoreConcealed:    true,
 		IgnoredAppBundleIDs: []string{
 			"com.apple.keychainaccess",
 			"com.1password.1password",
 			"com.bitwarden.desktop",
+			"1password.exe",
+			"bitwarden.exe",
+			"keepassxc.exe",
+			"keepass.exe",
 		},
 		DeviceID:           model.NewDeviceID(),
 		SyncEnabled:        false,
@@ -75,6 +91,10 @@ func DefaultConfig() AppConfig {
 		AutoRelayClipboard: false,
 		AutoPrefetchMaxMB:  2,
 	}
+}
+
+func DefaultConfig() AppConfig {
+	return DefaultConfigForOS(runtime.GOOS)
 }
 
 type Manager interface {

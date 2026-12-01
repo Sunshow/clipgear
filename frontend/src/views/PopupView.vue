@@ -9,6 +9,8 @@ import VirtualClipList from '../components/VirtualClipList.vue'
 import QuickPreviewModal from '../components/QuickPreviewModal.vue'
 import {
   formatShortcutDisplay,
+  isPrimaryModifierOnly,
+  isWindowsPlatform,
   matchesShortcut,
   withDefaultShortcuts,
 } from '../utils/shortcuts'
@@ -17,6 +19,8 @@ import type { ClipItemSummary, PasteMode, SyncStatus } from '../types/models'
 const props = withDefaults(defineProps<{ api?: BackendAPI }>(), {
   api: () => defaultBackendAPI,
 })
+
+const isWin = isWindowsPlatform()
 
 const state = useClipboardPopup(props.api)
 const searchBarRef = ref<InstanceType<typeof SearchBar> | null>(null)
@@ -30,10 +34,10 @@ let unmounted = false
 const themeMode = computed(() => state.config.value?.theme ?? 'system')
 useTheme(themeMode)
 
-const effectiveShortcuts = computed(() => withDefaultShortcuts(state.config.value ?? {}))
+const effectiveShortcuts = computed(() => withDefaultShortcuts(state.config.value ?? {}, isWin))
 const plainPasteHintLabel = computed(() => {
-  const formatted = formatShortcutDisplay(effectiveShortcuts.value.plainPasteShortcut)
-  return formatted || '⇧↩'
+  const formatted = formatShortcutDisplay(effectiveShortcuts.value.plainPasteShortcut, isWin)
+  return formatted || (isWin ? 'Shift+Enter' : '⇧↩')
 })
 
 const statusCountLabel = computed(() => {
@@ -341,13 +345,13 @@ function onGlobalKeyDown(e: KeyboardEvent) {
     return
   }
 
-  if (e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'q') {
+  if (isPrimaryModifierOnly(e, isWin) && e.key.toLowerCase() === 'q') {
     e.preventDefault()
     void props.api.quitApp().catch(reportError)
     return
   }
 
-  if (e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && e.key === ',') {
+  if (isPrimaryModifierOnly(e, isWin) && e.key === ',') {
     e.preventDefault()
     onOpenSettings()
     return
@@ -373,7 +377,7 @@ function onGlobalKeyDown(e: KeyboardEvent) {
       pasteFromPreview('plaintext')
       return
     }
-    if (e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'y') {
+    if (isPrimaryModifierOnly(e, isWin) && e.key.toLowerCase() === 'y') {
       e.preventDefault()
       void state.togglePreview().catch(reportError)
       return
@@ -422,7 +426,7 @@ function onGlobalKeyDown(e: KeyboardEvent) {
     return
   }
 
-  if (e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'y') {
+  if (isPrimaryModifierOnly(e, isWin) && e.key.toLowerCase() === 'y') {
     e.preventDefault()
     void state.togglePreview().catch(reportError)
     return
@@ -441,7 +445,7 @@ function onGlobalKeyDown(e: KeyboardEvent) {
     return
   }
 
-  if (e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && e.key >= '1' && e.key <= '9') {
+  if (isPrimaryModifierOnly(e, isWin) && e.key >= '1' && e.key <= '9') {
     e.preventDefault()
     void state.triggerPaste(Number(e.key) - 1, 'original').catch(reportError)
     return
@@ -478,10 +482,7 @@ function onGlobalKeyDown(e: KeyboardEvent) {
   }
 
   if (
-    e.metaKey &&
-    !e.ctrlKey &&
-    !e.altKey &&
-    !e.shiftKey &&
+    isPrimaryModifierOnly(e, isWin) &&
     e.key.toLowerCase() === 'p' &&
     state.selectedItem.value
   ) {
@@ -494,11 +495,8 @@ function onGlobalKeyDown(e: KeyboardEvent) {
   }
 
   if (
-    e.metaKey &&
-    !e.ctrlKey &&
-    !e.altKey &&
-    !e.shiftKey &&
-    e.key === 'Backspace' &&
+    isPrimaryModifierOnly(e, isWin) &&
+    (e.key === 'Backspace' || (isWin && e.key === 'Delete')) &&
     state.selectedItem.value
   ) {
     e.preventDefault()
@@ -509,7 +507,7 @@ function onGlobalKeyDown(e: KeyboardEvent) {
     return
   }
 
-  if (e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'f') {
+  if (isPrimaryModifierOnly(e, isWin) && e.key.toLowerCase() === 'f') {
     e.preventDefault()
     searchBarRef.value?.focus()
     return
@@ -612,7 +610,10 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="relative w-screen h-screen flex flex-col rounded-2xl overflow-hidden bg-neutral-100/92 dark:bg-neutral-900/92 backdrop-blur-xl text-neutral-900 dark:text-neutral-100 border border-black/10 dark:border-white/12">
+  <div
+    class="relative w-screen h-screen flex flex-col overflow-hidden bg-neutral-100/92 dark:bg-neutral-900/92 backdrop-blur-xl text-neutral-900 dark:text-neutral-100 border border-black/10 dark:border-white/12"
+    :class="isWin ? 'rounded-xl' : 'rounded-2xl'"
+  >
     <SearchBar
       ref="searchBarRef"
       :model-value="state.keyword.value"
@@ -752,7 +753,7 @@ onUnmounted(() => {
         class="w-full px-3 py-1.5 text-left hover:bg-blue-500 hover:text-white"
         @click="onContextPaste(contextMenu.item.id, 'original')"
       >
-        原格式粘贴 (↩)
+        {{ isWin ? '原格式粘贴 (Enter)' : '原格式粘贴 (↩)' }}
       </button>
       <button
         type="button"
@@ -794,7 +795,7 @@ onUnmounted(() => {
         class="w-full px-3 py-1.5 text-left text-red-600 hover:bg-red-500 hover:text-white"
         @click="onContextDelete(contextMenu.item)"
       >
-        删除记录 (⌘⌫)
+        {{ isWin ? '删除记录 (Ctrl+Backspace)' : '删除记录 (⌘⌫)' }}
       </button>
     </div>
 

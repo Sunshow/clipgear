@@ -1,0 +1,11 @@
+# Normalize text files to LF across all OS runners (prevents CRLF breaking bash scripts on windows-latest)
+* text=auto eol=lf
+
+# Binary assets
+*.png binary
+*.ico binary
+*.icns binary
+*.syso binary
+*.exe binary
+*.zip binary
+*.dmg binary

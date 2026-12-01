@@ -1,5 +1,34 @@
 import type { AppConfig } from '../types/models'
 
+export type HostPlatform = 'darwin' | 'windows'
+
+let platformOverride: HostPlatform | null = null
+
+export function setPlatformOverrideForTest(platform: HostPlatform | null): void {
+  platformOverride = platform
+}
+
+export function isWindowsPlatform(): boolean {
+  if (platformOverride) {
+    return platformOverride === 'windows'
+  }
+  if (typeof navigator === 'undefined') {
+    return false
+  }
+  const ua = navigator.userAgent || ''
+  return /Windows NT/i.test(ua)
+}
+
+export function isPrimaryModifierOnly(
+  e: KeyboardEvent,
+  isWin: boolean = isWindowsPlatform(),
+): boolean {
+  if (isWin) {
+    return Boolean(e.ctrlKey) && !e.metaKey && !e.altKey && !e.shiftKey
+  }
+  return Boolean(e.metaKey) && !e.ctrlKey && !e.altKey && !e.shiftKey
+}
+
 export type ShortcutField =
   | 'globalShortcut'
   | 'plainPasteShortcut'
@@ -11,6 +40,19 @@ export const DEFAULT_SHORTCUTS: Record<ShortcutField, string> = {
   plainPasteShortcut: 'Super+Enter',
   prevTabShortcut: 'Shift+Super+[',
   nextTabShortcut: 'Shift+Super+]',
+}
+
+export const WINDOWS_DEFAULT_SHORTCUTS: Record<ShortcutField, string> = {
+  globalShortcut: 'Alt+Shift+V',
+  plainPasteShortcut: 'Ctrl+Enter',
+  prevTabShortcut: 'Ctrl+Shift+[',
+  nextTabShortcut: 'Ctrl+Shift+]',
+}
+
+export function getDefaultShortcuts(
+  isWin: boolean = isWindowsPlatform(),
+): Record<ShortcutField, string> {
+  return isWin ? WINDOWS_DEFAULT_SHORTCUTS : DEFAULT_SHORTCUTS
 }
 
 export const SHORTCUT_FIELD_LABELS: Record<ShortcutField, string> = {
@@ -97,12 +139,12 @@ const NAMED_KEY_CANONICAL: Record<string, string> = {
   'page down': 'PageDown',
 }
 
-const RESERVED_SYSTEM_SHORTCUTS: Record<string, string> = {
+const RESERVED_SYSTEM_SHORTCUTS_MAC: Record<string, string> = {
   'Super+Q': '退出应用',
   'Super+,': '打开偏好设置',
 }
 
-const RESERVED_POPUP_SHORTCUTS: Record<string, string> = {
+const RESERVED_POPUP_SHORTCUTS_MAC: Record<string, string> = {
   'Super+Y': '预览 / 编辑',
   'Super+P': '置顶 / 取消置顶',
   'Super+Backspace': '删除记录',
@@ -116,6 +158,29 @@ const RESERVED_POPUP_SHORTCUTS: Record<string, string> = {
   'Super+7': '快速粘贴第 7 项',
   'Super+8': '快速粘贴第 8 项',
   'Super+9': '快速粘贴第 9 项',
+}
+
+const RESERVED_SYSTEM_SHORTCUTS_WIN: Record<string, string> = {
+  'Ctrl+Q': '退出应用',
+  'Ctrl+,': '打开偏好设置',
+  'Super+V': 'Windows 系统剪贴板历史',
+}
+
+const RESERVED_POPUP_SHORTCUTS_WIN: Record<string, string> = {
+  'Ctrl+Y': '预览 / 编辑',
+  'Ctrl+P': '置顶 / 取消置顶',
+  'Ctrl+Backspace': '删除记录',
+  'Ctrl+Delete': '删除记录',
+  'Ctrl+F': '聚焦搜索框',
+  'Ctrl+1': '快速粘贴第 1 项',
+  'Ctrl+2': '快速粘贴第 2 项',
+  'Ctrl+3': '快速粘贴第 3 项',
+  'Ctrl+4': '快速粘贴第 4 项',
+  'Ctrl+5': '快速粘贴第 5 项',
+  'Ctrl+6': '快速粘贴第 6 项',
+  'Ctrl+7': '快速粘贴第 7 项',
+  'Ctrl+8': '快速粘贴第 8 项',
+  'Ctrl+9': '快速粘贴第 9 项',
 }
 
 const FUNCTION_KEY_RE = /^F([1-9]|1\d|20)$/i
@@ -198,7 +263,13 @@ export function parseShortcut(raw: string | undefined | null): ParsedShortcut | 
     if (mod === 'ctrl' || mod === 'control') ctrl = true
     else if (mod === 'alt' || mod === 'option' || mod === 'optionoralt') alt = true
     else if (mod === 'shift') shift = true
-    else if (mod === 'super' || mod === 'cmd' || mod === 'command' || mod === 'cmdorctrl') {
+    else if (
+      mod === 'super' ||
+      mod === 'cmd' ||
+      mod === 'command' ||
+      mod === 'cmdorctrl' ||
+      mod === 'win'
+    ) {
       superKey = true
     } else {
       return null
@@ -239,7 +310,7 @@ export function matchesShortcut(
   return extractMainKey(e) === parsed.key
 }
 
-const KEY_DISPLAY_MAP: Record<string, string> = {
+const KEY_DISPLAY_MAP_MAC: Record<string, string> = {
   Enter: '↩',
   Backspace: '⌫',
   Delete: '⌦',
@@ -252,15 +323,40 @@ const KEY_DISPLAY_MAP: Record<string, string> = {
   Space: 'Space',
 }
 
-export function formatShortcutDisplay(shortcut: string | undefined | null): string {
+const KEY_DISPLAY_MAP_WIN: Record<string, string> = {
+  Enter: 'Enter',
+  Backspace: 'Backspace',
+  Delete: 'Del',
+  Tab: 'Tab',
+  Escape: 'Esc',
+  ArrowUp: '↑',
+  ArrowDown: '↓',
+  ArrowLeft: '←',
+  ArrowRight: '→',
+  Space: 'Space',
+}
+
+export function formatShortcutDisplay(
+  shortcut: string | undefined | null,
+  isWin: boolean = isWindowsPlatform(),
+): string {
   const parsed = parseShortcut(shortcut)
   if (!parsed) return ''
+  if (isWin) {
+    const tokens: string[] = []
+    if (parsed.ctrl) tokens.push('Ctrl')
+    if (parsed.alt) tokens.push('Alt')
+    if (parsed.shift) tokens.push('Shift')
+    if (parsed.superKey) tokens.push('Win')
+    tokens.push(KEY_DISPLAY_MAP_WIN[parsed.key] ?? parsed.key)
+    return tokens.join('+')
+  }
   let out = ''
   if (parsed.ctrl) out += '⌃'
   if (parsed.alt) out += '⌥'
   if (parsed.shift) out += '⇧'
   if (parsed.superKey) out += '⌘'
-  out += KEY_DISPLAY_MAP[parsed.key] ?? parsed.key
+  out += KEY_DISPLAY_MAP_MAC[parsed.key] ?? parsed.key
   return out
 }
 
@@ -268,19 +364,23 @@ export function validateShortcutCandidate(
   field: ShortcutField,
   candidate: string,
   currentCfg: Pick<AppConfig, ShortcutField>,
+  isWin: boolean = isWindowsPlatform(),
 ): string | null {
   const canonical = canonicalizeShortcut(candidate)
   if (!canonical) return null
 
-  const sysReserved = RESERVED_SYSTEM_SHORTCUTS[canonical]
+  const sysMap = isWin ? RESERVED_SYSTEM_SHORTCUTS_WIN : RESERVED_SYSTEM_SHORTCUTS_MAC
+  const popupMap = isWin ? RESERVED_POPUP_SHORTCUTS_WIN : RESERVED_POPUP_SHORTCUTS_MAC
+
+  const sysReserved = sysMap[canonical]
   if (sysReserved) {
-    return `快捷键 ${formatShortcutDisplay(canonical)} 已被系统功能「${sysReserved}」保留`
+    return `快捷键 ${formatShortcutDisplay(canonical, isWin)} 已被系统功能「${sysReserved}」保留`
   }
 
   if (field !== 'globalShortcut') {
-    const popupReserved = RESERVED_POPUP_SHORTCUTS[canonical]
+    const popupReserved = popupMap[canonical]
     if (popupReserved) {
-      return `快捷键 ${formatShortcutDisplay(canonical)} 已被弹窗内置功能「${popupReserved}」占用`
+      return `快捷键 ${formatShortcutDisplay(canonical, isWin)} 已被弹窗内置功能「${popupReserved}」占用`
     }
   }
 
@@ -293,25 +393,29 @@ export function validateShortcutCandidate(
   for (const other of allFields) {
     if (other === field) continue
     if (canonicalizeShortcut(currentCfg[other]) === canonical) {
-      return `快捷键冲突：「${SHORTCUT_FIELD_LABELS[other]}」已使用 ${formatShortcutDisplay(canonical)}`
+      return `快捷键冲突：「${SHORTCUT_FIELD_LABELS[other]}」已使用 ${formatShortcutDisplay(canonical, isWin)}`
     }
   }
 
   return null
 }
 
-export function withDefaultShortcuts<T extends Partial<AppConfig>>(raw: T): T & Pick<AppConfig, ShortcutField> {
+export function withDefaultShortcuts<T extends Partial<AppConfig>>(
+  raw: T,
+  isWin: boolean = isWindowsPlatform(),
+): T & Pick<AppConfig, ShortcutField> {
+  const defaults = getDefaultShortcuts(isWin)
   return {
     ...raw,
     globalShortcut:
-      raw.globalShortcut === undefined ? DEFAULT_SHORTCUTS.globalShortcut : raw.globalShortcut,
+      raw.globalShortcut === undefined ? defaults.globalShortcut : raw.globalShortcut,
     plainPasteShortcut:
       raw.plainPasteShortcut === undefined
-        ? DEFAULT_SHORTCUTS.plainPasteShortcut
+        ? defaults.plainPasteShortcut
         : raw.plainPasteShortcut,
     prevTabShortcut:
-      raw.prevTabShortcut === undefined ? DEFAULT_SHORTCUTS.prevTabShortcut : raw.prevTabShortcut,
+      raw.prevTabShortcut === undefined ? defaults.prevTabShortcut : raw.prevTabShortcut,
     nextTabShortcut:
-      raw.nextTabShortcut === undefined ? DEFAULT_SHORTCUTS.nextTabShortcut : raw.nextTabShortcut,
+      raw.nextTabShortcut === undefined ? defaults.nextTabShortcut : raw.nextTabShortcut,
   }
 }

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
+import { isWindowsPlatform } from '../utils/shortcuts'
 import type { ClipItemSummary } from '../types/models'
 
 const props = defineProps<{
@@ -7,6 +8,8 @@ const props = defineProps<{
   index: number
   selected: boolean
 }>()
+
+const isWin = isWindowsPlatform()
 
 const meta = computed<Record<string, any>>(() => {
   try {
@@ -93,7 +96,7 @@ const formattedTime = computed(() => {
     </div>
 
     <div v-if="index < 9" class="absolute right-2.5 bottom-2 text-[10px] font-medium opacity-60">
-      ⌘{{ index + 1 }}
+      {{ isWin ? `Ctrl+${index + 1}` : `⌘${index + 1}` }}
     </div>
   </div>
 </template>

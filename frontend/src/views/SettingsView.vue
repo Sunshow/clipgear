@@ -4,8 +4,10 @@ import { defaultBackendAPI, type BackendAPI } from '../api/bridge'
 import { useTheme } from '../composables/useTheme'
 import SyncSettingsPanel from '../components/SyncSettingsPanel.vue'
 import {
-  DEFAULT_SHORTCUTS,
   formatShortcutDisplay,
+  getDefaultShortcuts,
+  isPrimaryModifierOnly,
+  isWindowsPlatform,
   recordShortcutFromEvent,
   validateShortcutCandidate,
   withDefaultShortcuts,
@@ -31,6 +33,13 @@ function isValidSettingsTab(val: unknown): val is SettingsTab {
   )
 }
 
+const props = withDefaults(defineProps<{ api?: BackendAPI }>(), {
+  api: () => defaultBackendAPI,
+})
+
+const isWin = isWindowsPlatform()
+const defaultShortcuts = getDefaultShortcuts(isWin)
+
 const CUSTOMIZABLE_SHORTCUTS: Array<{
   field: ShortcutField
   label: string
@@ -44,7 +53,9 @@ const CUSTOMIZABLE_SHORTCUTS: Array<{
   {
     field: 'plainPasteShortcut',
     label: '纯文本粘贴选中项',
-    desc: '选中记录或预览时剥离富文本样式粘贴（同时保留 ⇧↩）',
+    desc: isWin
+      ? '选中记录或预览时剥离富文本样式粘贴（同时保留 Shift+Enter）'
+      : '选中记录或预览时剥离富文本样式粘贴（同时保留 ⇧↩）',
   },
   {
     field: 'prevTabShortcut',
@@ -58,20 +69,27 @@ const CUSTOMIZABLE_SHORTCUTS: Array<{
   },
 ]
 
-const BUILTIN_SHORTCUT_HINTS: Array<{ keys: string; label: string }> = [
-  { keys: '↩', label: '原格式粘贴选中项' },
-  { keys: '⌘1 ~ ⌘9', label: '直接粘贴前 1~9 项' },
-  { keys: 'Space / ⌘Y', label: '快速预览 / 编辑文本' },
-  { keys: 'Tab / ⇧Tab', label: '循环切换顶部标签' },
-  { keys: '⌘P', label: '置顶 / 取消置顶记录' },
-  { keys: '⌘⌫', label: '删除当前选中记录' },
-  { keys: '⌘F', label: '聚焦顶部搜索框' },
-  { keys: 'Esc', label: '退出编辑 / 预览 / 清空搜索 / 收起' },
-]
-
-const props = withDefaults(defineProps<{ api?: BackendAPI }>(), {
-  api: () => defaultBackendAPI,
-})
+const BUILTIN_SHORTCUT_HINTS: Array<{ keys: string; label: string }> = isWin
+  ? [
+      { keys: 'Enter', label: '原格式粘贴选中项' },
+      { keys: 'Ctrl+1 ~ Ctrl+9', label: '直接粘贴前 1~9 项' },
+      { keys: 'Space / Ctrl+Y', label: '快速预览 / 编辑文本' },
+      { keys: 'Tab / Shift+Tab', label: '循环切换顶部标签' },
+      { keys: 'Ctrl+P', label: '置顶 / 取消置顶记录' },
+      { keys: 'Ctrl+Backspace', label: '删除当前选中记录' },
+      { keys: 'Ctrl+F', label: '聚焦顶部搜索框' },
+      { keys: 'Esc', label: '退出编辑 / 预览 / 清空搜索 / 收起' },
+    ]
+  : [
+      { keys: '↩', label: '原格式粘贴选中项' },
+      { keys: '⌘1 ~ ⌘9', label: '直接粘贴前 1~9 项' },
+      { keys: 'Space / ⌘Y', label: '快速预览 / 编辑文本' },
+      { keys: 'Tab / ⇧Tab', label: '循环切换顶部标签' },
+      { keys: '⌘P', label: '置顶 / 取消置顶记录' },
+      { keys: '⌘⌫', label: '删除当前选中记录' },
+      { keys: '⌘F', label: '聚焦顶部搜索框' },
+      { keys: 'Esc', label: '退出编辑 / 预览 / 清空搜索 / 收起' },
+    ]
 
 const appVersion = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.1.1'
 
@@ -104,14 +122,14 @@ useTheme(themeMode)
 
 const hasCustomShortcutChanges = computed(() => {
   if (!cfg.value) return false
-  return (Object.keys(DEFAULT_SHORTCUTS) as ShortcutField[]).some(
-    (k) => cfg.value![k] !== DEFAULT_SHORTCUTS[k],
+  return (Object.keys(defaultShortcuts) as ShortcutField[]).some(
+    (k) => cfg.value![k] !== defaultShortcuts[k],
   )
 })
 
 function normalizeConfig(raw: AppConfig): AppConfig {
   return {
-    ...withDefaultShortcuts(raw),
+    ...withDefaultShortcuts(raw, isWin),
     ignoredAppBundleIDs: Array.isArray(raw.ignoredAppBundleIDs)
       ? [...raw.ignoredAppBundleIDs]
       : [],
@@ -270,10 +288,10 @@ function clearShortcut(field: ShortcutField) {
 function resetDefaultShortcuts() {
   if (!cfg.value) return
   recordingField.value = null
-  cfg.value.globalShortcut = DEFAULT_SHORTCUTS.globalShortcut
-  cfg.value.plainPasteShortcut = DEFAULT_SHORTCUTS.plainPasteShortcut
-  cfg.value.prevTabShortcut = DEFAULT_SHORTCUTS.prevTabShortcut
-  cfg.value.nextTabShortcut = DEFAULT_SHORTCUTS.nextTabShortcut
+  cfg.value.globalShortcut = defaultShortcuts.globalShortcut
+  cfg.value.plainPasteShortcut = defaultShortcuts.plainPasteShortcut
+  cfg.value.prevTabShortcut = defaultShortcuts.prevTabShortcut
+  cfg.value.nextTabShortcut = defaultShortcuts.nextTabShortcut
   void saveConfig()
 }
 
@@ -282,7 +300,7 @@ function onRecordKey(e: KeyboardEvent) {
 
   const field = recordingField.value
   if (!field) {
-    if (e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'q') {
+    if (isPrimaryModifierOnly(e, isWin) && e.key.toLowerCase() === 'q') {
       e.preventDefault()
       void onQuitApp()
     }
@@ -297,7 +315,7 @@ function onRecordKey(e: KeyboardEvent) {
   const combo = recordShortcutFromEvent(e)
   if (!combo) return
 
-  const conflictMsg = validateShortcutCandidate(field, combo, cfg.value)
+  const conflictMsg = validateShortcutCandidate(field, combo, cfg.value, isWin)
   if (conflictMsg) {
     shortcutError.value = conflictMsg
     recordingField.value = null
@@ -580,7 +598,7 @@ onUnmounted(() => {
               class="w-full px-2.5 py-1.5 rounded-lg border border-black/15 dark:border-white/15 bg-white dark:bg-neutral-800"
               @change="saveConfig"
             >
-              <option value="tray">菜单栏下方</option>
+              <option value="tray">{{ isWin ? '系统托盘附近' : '菜单栏下方' }}</option>
               <option value="cursor">跟随鼠标光标</option>
               <option value="center">屏幕居中</option>
             </select>
@@ -601,7 +619,7 @@ onUnmounted(() => {
 
         <label class="flex items-center gap-2">
           <input v-model="cfg.launchAtLogin" type="checkbox" @change="saveConfig" />
-          <span>登录 macOS 时自动启动</span>
+          <span>{{ isWin ? '登录 Windows 时自动启动' : '登录 macOS 时自动启动' }}</span>
         </label>
 
         <label class="flex items-center gap-2">
@@ -611,13 +629,18 @@ onUnmounted(() => {
 
         <div class="p-3 rounded-xl border border-black/10 dark:border-white/10 flex items-center justify-between">
           <div>
-            <div class="font-medium">自动粘贴（辅助功能权限）</div>
+            <div class="font-medium">{{ isWin ? '自动粘贴（系统输入模拟）' : '自动粘贴（辅助功能权限）' }}</div>
             <div class="text-neutral-500 mt-0.5">
-              {{ axTrusted ? '已授权：支持自动发送 ⌘V 粘贴' : '未授权：当前仅写回剪贴板，需手动 ⌘V' }}
+              <template v-if="isWin">
+                已就绪：支持自动切回原窗口发送 Ctrl+V（管理员提权窗口受系统保护需手动 Ctrl+V）
+              </template>
+              <template v-else>
+                {{ axTrusted ? '已授权：支持自动发送 ⌘V 粘贴' : '未授权：当前仅写回剪贴板，需手动 ⌘V' }}
+              </template>
             </div>
           </div>
           <button
-            v-if="!axTrusted"
+            v-if="!isWin && !axTrusted"
             type="button"
             class="px-3 py-1.5 rounded-lg bg-blue-600 text-white"
             @click="onRequestAccessibility"
@@ -680,7 +703,7 @@ onUnmounted(() => {
                 {{
                   recordingField === item.field
                     ? '请按下组合键...'
-                    : formatShortcutDisplay(cfg[item.field]) || '未设置'
+                    : formatShortcutDisplay(cfg[item.field], isWin) || '未设置'
                 }}
               </button>
               <button
@@ -813,7 +836,9 @@ onUnmounted(() => {
         </label>
 
         <div>
-          <div class="font-medium mb-1">忽略的应用黑名单（Bundle ID）</div>
+          <div class="font-medium mb-1">
+            {{ isWin ? '忽略的应用黑名单（进程名 / Bundle ID）' : '忽略的应用黑名单（Bundle ID）' }}
+          </div>
           <div class="flex gap-2 mb-2">
             <select
               class="flex-1 px-2 py-1.5 rounded-lg border border-black/15 dark:border-white/15 bg-white dark:bg-neutral-800"
@@ -835,7 +860,11 @@ onUnmounted(() => {
           <form class="flex gap-2 mb-2" @submit.prevent="addIgnoredApp(customBundleInput)">
             <input
               v-model="customBundleInput"
-              placeholder="手动输入 Bundle ID，如 com.apple.keychainaccess"
+              :placeholder="
+                isWin
+                  ? '手动输入进程名，如 1password.exe 或 notepad.exe'
+                  : '手动输入 Bundle ID，如 com.apple.keychainaccess'
+              "
               spellcheck="false"
               autocorrect="off"
               autocapitalize="off"

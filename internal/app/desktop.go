@@ -7,7 +7,11 @@ import (
 	"image/color"
 	"image/png"
 	"io/fs"
+	"math"
 	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	stdsync "sync"
 	"sync/atomic"
@@ -57,6 +61,7 @@ type DesktopApp struct {
 	settingsCentered   bool
 	contextMenuOpen    atomic.Bool
 	suppressBlurUntil  atomic.Int64
+	lastBlurHideAt     atomic.Int64
 }
 
 var (
@@ -121,15 +126,18 @@ func (d *DesktopApp) runShutdown() {
 	})
 }
 
-func normalizeWailsAccelerator(sc string) string {
+func normalizeWailsAcceleratorForOS(goos, sc string) string {
 	trimmed := strings.TrimSpace(sc)
 	if trimmed == "" {
 		return ""
 	}
 	parts := strings.Split(trimmed, "+")
 	for i := 0; i < len(parts)-1; i++ {
-		if strings.EqualFold(strings.TrimSpace(parts[i]), "Super") {
+		mod := strings.TrimSpace(parts[i])
+		if goos == "darwin" && strings.EqualFold(mod, "Super") {
 			parts[i] = "CmdOrCtrl"
+		} else {
+			parts[i] = mod
 		}
 	}
 	last := strings.TrimSpace(parts[len(parts)-1])
@@ -150,6 +158,81 @@ func normalizeWailsAccelerator(sc string) string {
 		parts[len(parts)-1] = last
 	}
 	return strings.Join(parts, "+")
+}
+
+func normalizeWailsAccelerator(sc string) string {
+	return normalizeWailsAcceleratorForOS(runtime.GOOS, sc)
+}
+
+func formatShortcutWin(sc string) string {
+	trimmed := strings.TrimSpace(sc)
+	if trimmed == "" {
+		return ""
+	}
+	parts := strings.Split(trimmed, "+")
+	var hasCtrl, hasAlt, hasShift, hasSuper bool
+	for i := 0; i < len(parts)-1; i++ {
+		switch strings.ToLower(strings.TrimSpace(parts[i])) {
+		case "ctrl", "control":
+			hasCtrl = true
+		case "alt", "option", "optionoralt":
+			hasAlt = true
+		case "shift":
+			hasShift = true
+		case "super", "cmd", "command", "cmdorctrl", "win":
+			hasSuper = true
+		}
+	}
+	var tokens []string
+	if hasCtrl {
+		tokens = append(tokens, "Ctrl")
+	}
+	if hasAlt {
+		tokens = append(tokens, "Alt")
+	}
+	if hasShift {
+		tokens = append(tokens, "Shift")
+	}
+	if hasSuper {
+		tokens = append(tokens, "Win")
+	}
+	key := strings.TrimSpace(parts[len(parts)-1])
+	switch strings.ToLower(key) {
+	case "enter", "return":
+		tokens = append(tokens, "Enter")
+	case "backspace":
+		tokens = append(tokens, "Backspace")
+	case "delete":
+		tokens = append(tokens, "Del")
+	case "tab":
+		tokens = append(tokens, "Tab")
+	case "escape", "esc":
+		tokens = append(tokens, "Esc")
+	case "arrowup", "up":
+		tokens = append(tokens, "↑")
+	case "arrowdown", "down":
+		tokens = append(tokens, "↓")
+	case "arrowleft", "left":
+		tokens = append(tokens, "←")
+	case "arrowright", "right":
+		tokens = append(tokens, "→")
+	case "space":
+		tokens = append(tokens, "Space")
+	default:
+		if len(key) == 1 {
+			tokens = append(tokens, strings.ToUpper(key))
+		} else {
+			tokens = append(tokens, key)
+		}
+	}
+	return strings.Join(tokens, "+")
+}
+
+func formatShortcutForOS(goos, sc string) string {
+	if goos == "darwin" {
+		return formatShortcutMac(sc)
+	}
+	return formatShortcutWin(sc)
 }
 
 func formatShortcutMac(sc string) string {
@@ -232,12 +315,72 @@ func makeFallbackTrayIconPNG() []byte {
 	return buf.Bytes()
 }
 
-func formatShowMenuLabel(sc string) string {
-	formatted := formatShortcutMac(sc)
+func sdRoundedBoxTray(px, py, cx, cy, halfW, halfH, radius float64) float64 {
+	dx := math.Abs(px-cx) - halfW + radius
+	dy := math.Abs(py-cy) - halfH + radius
+	outside := math.Hypot(math.Max(dx, 0), math.Max(dy, 0))
+	inside := math.Min(math.Max(dx, dy), 0)
+	return outside + inside - radius
+}
+
+func makeWindowsTrayIconPNG() []byte {
+	const size = 64
+	img := image.NewNRGBA(image.Rect(0, 0, size, size))
+	s := float64(size)
+	for y := 0; y < size; y++ {
+		for x := 0; x < size; x++ {
+			px := float64(x) + 0.5
+			py := float64(y) + 0.5
+
+			bgDist := sdRoundedBoxTray(px, py, 0.5*s, 0.5*s, 0.45*s, 0.45*s, 0.2*s)
+			if bgDist > 1.0 {
+				continue
+			}
+			bgAlpha := math.Max(0, math.Min(1, 0.5-bgDist/2.0))
+			col := color.NRGBA{R: 30, G: 104, B: 230, A: uint8(math.Round(bgAlpha * 255))}
+
+			boardDist := sdRoundedBoxTray(px, py, 0.5*s, 0.54*s, 0.25*s, 0.28*s, 0.055*s)
+			if boardDist < 0.5 {
+				col = color.NRGBA{R: 250, G: 252, B: 255, A: uint8(math.Round(bgAlpha * 255))}
+				// Three horizontal lines inside clipboard card
+				for idx, ly := range []float64{0.44 * s, 0.55 * s, 0.66 * s} {
+					hw := 0.16 * s
+					cx := 0.5 * s
+					if idx == 2 {
+						hw = 0.11 * s
+						cx = 0.45 * s
+					}
+					if sdRoundedBoxTray(px, py, cx, ly, hw, 0.028*s, 0.028*s) < 0 {
+						if idx == 0 {
+							col = color.NRGBA{R: 37, G: 99, B: 235, A: 255}
+						} else {
+							col = color.NRGBA{R: 148, G: 163, B: 184, A: 255}
+						}
+					}
+				}
+			}
+			claspDist := sdRoundedBoxTray(px, py, 0.5*s, 0.25*s, 0.11*s, 0.045*s, 0.022*s)
+			if claspDist < 0.5 {
+				col = color.NRGBA{R: 255, G: 255, B: 255, A: uint8(math.Round(bgAlpha * 255))}
+			}
+			img.SetNRGBA(x, y, col)
+		}
+	}
+	var buf bytes.Buffer
+	_ = png.Encode(&buf, img)
+	return buf.Bytes()
+}
+
+func formatShowMenuLabelForOS(goos, sc string) string {
+	formatted := formatShortcutForOS(goos, sc)
 	if formatted == "" {
 		return "显示 ClipGear"
 	}
 	return fmt.Sprintf("显示 ClipGear (%s)", formatted)
+}
+
+func formatShowMenuLabel(sc string) string {
+	return formatShowMenuLabelForOS(runtime.GOOS, sc)
 }
 
 func NewDesktopApp(
@@ -260,6 +403,16 @@ func NewDesktopApp(
 	d.binding = binding
 
 	baseFileServer := application.AssetFileServerFS(frontendFS)
+
+	winOpts := application.WindowsOptions{
+		DisableQuitOnLastWindowClosed: true,
+	}
+	if runtime.GOOS == "windows" && strings.TrimSpace(dataDir) != "" {
+		wvDir := filepath.Join(dataDir, "webview2")
+		if err := os.MkdirAll(wvDir, 0o755); err == nil {
+			winOpts.WebviewUserDataPath = wvDir
+		}
+	}
 
 	d.wailsApp = application.New(application.Options{
 		Name:        "ClipGear",
@@ -284,6 +437,7 @@ func NewDesktopApp(
 		Mac: application.MacOptions{
 			ActivationPolicy: application.ActivationPolicyAccessory,
 		},
+		Windows: winOpts,
 	})
 	d.quitWails = func() {
 		if d.wailsApp != nil {
@@ -321,12 +475,17 @@ func (d *DesktopApp) setupWindows() {
 				application.MacWindowCollectionBehaviorFullScreenAuxiliary |
 				application.MacWindowCollectionBehaviorTransient,
 		},
+		Windows: application.WindowsWindow{
+			HiddenOnTaskbar: true,
+			DisableMenu:     true,
+		},
 	})
 
 	d.popupWin.OnWindowEvent(events.Common.WindowLostFocus, func(_ *application.WindowEvent) {
 		if d.shuttingDown.Load() || time.Now().UnixMilli() < d.suppressBlurUntil.Load() {
 			return
 		}
+		d.lastBlurHideAt.Store(time.Now().UnixMilli())
 		d.contextMenuOpen.Store(false)
 		d.popupWin.Hide()
 	})
@@ -338,20 +497,25 @@ func (d *DesktopApp) setupWindows() {
 		Height: SettingsHeight,
 		Hidden: true,
 		URL:    "/?view=settings",
+		Windows: application.WindowsWindow{
+			DisableMenu: true,
+		},
 	})
 	d.settingsWin.RegisterHook(events.Common.WindowClosing, func(e *application.WindowEvent) {
 		d.closeSettingsWindow()
 		e.Cancel()
 	})
 
-	d.wailsApp.Event.OnApplicationEvent(events.Mac.ApplicationShouldHandleReopen, func(_ *application.ApplicationEvent) {
-		if d.shuttingDown.Load() {
-			return
-		}
-		if d.settingsWin != nil && (d.settingsWin.IsVisible() || d.settingsWin.IsMinimised()) {
-			d.OpenSettings()
-		}
-	})
+	if runtime.GOOS == "darwin" {
+		d.wailsApp.Event.OnApplicationEvent(events.Mac.ApplicationShouldHandleReopen, func(_ *application.ApplicationEvent) {
+			if d.shuttingDown.Load() {
+				return
+			}
+			if d.settingsWin != nil && (d.settingsWin.IsVisible() || d.settingsWin.IsMinimised()) {
+				d.OpenSettings()
+			}
+		})
+	}
 }
 
 func (d *DesktopApp) closeSettingsWindow() {
@@ -371,12 +535,20 @@ func (d *DesktopApp) closeSettingsWindow() {
 }
 
 func (d *DesktopApp) setupTray(iconBytes []byte) {
-	if len(iconBytes) == 0 {
-		iconBytes = makeFallbackTrayIconPNG()
-	}
 	tray := d.wailsApp.SystemTray.New()
 	d.tray = tray
-	tray.SetTemplateIcon(iconBytes)
+	if runtime.GOOS == "windows" {
+		if len(iconBytes) == 0 {
+			iconBytes = makeWindowsTrayIconPNG()
+		}
+		tray.SetIcon(iconBytes)
+		tray.SetDarkModeIcon(iconBytes)
+	} else {
+		if len(iconBytes) == 0 {
+			iconBytes = makeFallbackTrayIconPNG()
+		}
+		tray.SetTemplateIcon(iconBytes)
+	}
 	tray.SetTooltip("ClipGear")
 
 	cfg := d.cfgMgr.Get()
@@ -505,6 +677,14 @@ func (d *DesktopApp) togglePopupInternal(fromTrayClick bool) {
 		d.HidePopup()
 		return
 	}
+	// On Windows, clicking the tray icon while the popup is focused fires WindowLostFocus (WM_KILLFOCUS)
+	// immediately on mouse-down before WM_LBUTTONUP reaches tray.OnClick; skip re-opening within debounce window.
+	if fromTrayClick && runtime.GOOS == "windows" {
+		if blurredAt := d.lastBlurHideAt.Load(); blurredAt > 0 && time.Now().UnixMilli()-blurredAt < 280 {
+			d.lastBlurHideAt.Store(0)
+			return
+		}
+	}
 	d.showPopupInternal(fromTrayClick)
 }
 
@@ -513,6 +693,7 @@ func (d *DesktopApp) ShowPopup() {
 }
 
 func (d *DesktopApp) showPopupInternal(fromTrayClick bool) {
+	d.lastBlurHideAt.Store(0)
 	d.contextMenuOpen.Store(false)
 	_ = d.winInt.CapturePreviousApp(model.AppBundleID)
 	cfg := d.cfgMgr.Get()
@@ -520,10 +701,17 @@ func (d *DesktopApp) showPopupInternal(fromTrayClick bool) {
 
 	positioned := false
 	if cfg.PopupPosition == "tray" {
-		if trayPos, ok := d.winInt.(trayPopupOriginComputer); ok {
-			if x, y, err := trayPos.ComputeTrayPopupOrigin(fromTrayClick, PopupWidth, PopupHeight); err == nil {
-				d.popupWin.SetPosition(x, y)
+		if runtime.GOOS == "windows" && d.tray != nil {
+			if err := d.tray.PositionWindow(d.popupWin, 8); err == nil {
 				positioned = true
+			}
+		}
+		if !positioned {
+			if trayPos, ok := d.winInt.(trayPopupOriginComputer); ok {
+				if x, y, err := trayPos.ComputeTrayPopupOrigin(fromTrayClick, PopupWidth, PopupHeight); err == nil {
+					d.popupWin.SetPosition(x, y)
+					positioned = true
+				}
 			}
 		}
 	}
@@ -543,6 +731,7 @@ func (d *DesktopApp) showPopupInternal(fromTrayClick bool) {
 }
 
 func (d *DesktopApp) HidePopup() {
+	d.lastBlurHideAt.Store(0)
 	d.contextMenuOpen.Store(false)
 	if d.popupWin != nil {
 		d.popupWin.Hide()

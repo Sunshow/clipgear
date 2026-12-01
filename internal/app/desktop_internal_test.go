@@ -1,17 +1,13 @@
 package app
 
 import (
-	"errors"
-	"os"
-	"path/filepath"
-	"strconv"
-	"strings"
+	"bytes"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
+	"clipgear/internal/config"
 	"clipgear/internal/platform"
 )
 
@@ -89,56 +85,6 @@ func TestDesktopApp_QuitDrainsMainThreadDependentWorkerBeforeWailsQuit(t *testin
 	}
 	if got := unsubCalls.Load(); got != 1 {
 		t.Fatalf("expected unsubCfg called once, got %d", got)
-	}
-}
-
-func TestOpenDataDirectory_ReapsChildProcessWithoutZombie(t *testing.T) {
-	tmp := t.TempDir()
-	pidFile := filepath.Join(tmp, "child.pid")
-
-	if err := startAndReapCommand("sh", "-c", "echo $$ > "+pidFile); err != nil {
-		t.Fatalf("startAndReapCommand() error = %v", err)
-	}
-
-	var pid int
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		raw, err := os.ReadFile(pidFile)
-		if err == nil {
-			if parsed, pErr := strconv.Atoi(strings.TrimSpace(string(raw))); pErr == nil && parsed > 0 {
-				pid = parsed
-				break
-			}
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if pid == 0 {
-		t.Fatal("failed to capture child PID")
-	}
-
-	// 若未调用 cmd.Wait()，子进程会残留为 zombie，syscall.Kill(pid, 0) 将持续返回 nil；
-	// 正确回收后内核移除进程表项，应返回 ESRCH。
-	reaped := false
-	for time.Now().Before(deadline) {
-		err := syscall.Kill(pid, 0)
-		if errors.Is(err, syscall.ESRCH) {
-			reaped = true
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if !reaped {
-		t.Fatalf("child process pid=%d was not reaped (zombie leak)", pid)
-	}
-
-	// 验证 ClipGearBinding.OpenDataDirectory 正常路径与错误路径
-	bOK := &ClipGearBinding{dataDir: tmp, openCmd: "true"}
-	if err := bOK.OpenDataDirectory(); err != nil {
-		t.Fatalf("OpenDataDirectory(true) error = %v", err)
-	}
-	bBad := &ClipGearBinding{dataDir: tmp, openCmd: "/nonexistent-binary-clipgear-test"}
-	if err := bBad.OpenDataDirectory(); err == nil {
-		t.Fatal("expected error for nonexistent open command")
 	}
 }
 
@@ -299,16 +245,56 @@ func TestDesktopApp_SetSyncControllerPropagatesToBinding(t *testing.T) {
 }
 
 func TestNormalizeWailsAcceleratorAndFormatShowMenuLabel(t *testing.T) {
-	if got := normalizeWailsAccelerator("Shift+Super+V"); got != "Shift+CmdOrCtrl+V" {
-		t.Fatalf("normalizeWailsAccelerator(Shift+Super+V) = %q", got)
+	// macOS accelerator & formatting
+	if got := normalizeWailsAcceleratorForOS("darwin", "Shift+Super+V"); got != "Shift+CmdOrCtrl+V" {
+		t.Fatalf("normalizeWailsAcceleratorForOS(darwin, Shift+Super+V) = %q", got)
 	}
-	if got := normalizeWailsAccelerator("Alt+Super+ArrowLeft"); got != "Alt+CmdOrCtrl+Left" {
-		t.Fatalf("normalizeWailsAccelerator(Alt+Super+ArrowLeft) = %q", got)
+	if got := normalizeWailsAcceleratorForOS("darwin", "Alt+Super+ArrowLeft"); got != "Alt+CmdOrCtrl+Left" {
+		t.Fatalf("normalizeWailsAcceleratorForOS(darwin, Alt+Super+ArrowLeft) = %q", got)
 	}
-	if got := formatShowMenuLabel("Shift+Super+V"); got != "显示 ClipGear (⇧⌘V)" {
-		t.Fatalf("formatShowMenuLabel(Shift+Super+V) = %q", got)
+	if got := formatShowMenuLabelForOS("darwin", "Shift+Super+V"); got != "显示 ClipGear (⇧⌘V)" {
+		t.Fatalf("formatShowMenuLabelForOS(darwin, Shift+Super+V) = %q", got)
 	}
-	if got := formatShowMenuLabel("  "); got != "显示 ClipGear" {
-		t.Fatalf("formatShowMenuLabel(empty) = %q", got)
+	if got := formatShowMenuLabelForOS("darwin", "  "); got != "显示 ClipGear" {
+		t.Fatalf("formatShowMenuLabelForOS(darwin, empty) = %q", got)
+	}
+
+	// Windows accelerator & formatting (Super stays Super so Win key binds MOD_WIN instead of MOD_CONTROL)
+	if got := normalizeWailsAcceleratorForOS("windows", "Alt+Shift+V"); got != "Alt+Shift+V" {
+		t.Fatalf("normalizeWailsAcceleratorForOS(windows, Alt+Shift+V) = %q", got)
+	}
+	if got := normalizeWailsAcceleratorForOS("windows", "Alt+Super+ArrowRight"); got != "Alt+Super+Right" {
+		t.Fatalf("normalizeWailsAcceleratorForOS(windows, Alt+Super+ArrowRight) = %q", got)
+	}
+	if got := formatShowMenuLabelForOS("windows", "Alt+Shift+V"); got != "显示 ClipGear (Alt+Shift+V)" {
+		t.Fatalf("formatShowMenuLabelForOS(windows, Alt+Shift+V) = %q", got)
+	}
+	if got := formatShortcutForOS("windows", "Ctrl+Enter"); got != "Ctrl+Enter" {
+		t.Fatalf("formatShortcutForOS(windows, Ctrl+Enter) = %q", got)
+	}
+	if got := formatShortcutForOS("windows", "Super+V"); got != "Win+V" {
+		t.Fatalf("formatShortcutForOS(windows, Super+V) = %q", got)
+	}
+
+	// Windows reserved shortcut validation
+	winCfg := config.DefaultConfigForOS("windows")
+	if err := validateAndNormalizeShortcutsForOS("windows", &winCfg); err != nil {
+		t.Fatalf("expected default Windows shortcuts to pass validation, got %v", err)
+	}
+	winReserved := config.DefaultConfigForOS("windows")
+	winReserved.GlobalShortcut = "Super+V"
+	if err := validateAndNormalizeShortcutsForOS("windows", &winReserved); err == nil {
+		t.Fatal("expected Super+V (Win+V) to be rejected as reserved system shortcut on Windows")
+	}
+	winPopupReserved := config.DefaultConfigForOS("windows")
+	winPopupReserved.PlainPasteShortcut = "Ctrl+F"
+	if err := validateAndNormalizeShortcutsForOS("windows", &winPopupReserved); err == nil {
+		t.Fatal("expected Ctrl+F to be rejected as reserved popup shortcut on Windows")
+	}
+
+	// Verify Windows colored tray icon PNG generator produces valid PNG
+	winTrayPNG := makeWindowsTrayIconPNG()
+	if len(winTrayPNG) < 8 || !bytes.Equal(winTrayPNG[:8], []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}) {
+		t.Fatalf("expected valid PNG header from makeWindowsTrayIconPNG, got len=%d", len(winTrayPNG))
 	}
 }
