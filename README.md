@@ -10,7 +10,7 @@
 
 前往 [GitHub Releases](https://github.com/Sunshow/clipgear/releases) 下载对应芯片架构的安装镜像：
 
-- **Apple Silicon（M1 / M2 / M3 / M4）**：`ClipGear_<version>_darwin_arm64.dmg`
+- **Apple Silicon**：`ClipGear_<version>_darwin_arm64.dmg`
 - **Intel Mac**：`ClipGear_<version>_darwin_x64.dmg`
 
 双击打开 `.dmg`，将 **ClipGear.app** 拖入 **Applications** 目录即可。
