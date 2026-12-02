@@ -2,6 +2,7 @@
 
 #import "bridge.h"
 #import <Cocoa/Cocoa.h>
+#import <QuartzCore/QuartzCore.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <ServiceManagement/ServiceManagement.h>
 #import <Security/Security.h>
@@ -278,11 +279,39 @@ void cg_set_accessory_policy(void) {
     });
 }
 
+static void make_subview_webviews_transparent(NSView *root) {
+    if (!root) return;
+    NSColor *clear = [NSColor clearColor];
+    SEL underBgSel = NSSelectorFromString(@"setUnderPageBackgroundColor:");
+    for (NSView *sub in [root subviews]) {
+        NSString *clsName = NSStringFromClass([sub class]);
+        if (clsName && [clsName containsString:@"WKWebView"]) {
+            @try {
+                [sub setValue:@NO forKey:@"drawsBackground"];
+            } @catch (NSException *_) {
+            }
+            if ([sub respondsToSelector:underBgSel]) {
+                [sub performSelector:underBgSel withObject:clear];
+            }
+            [sub setFrame:root.bounds];
+        }
+        make_subview_webviews_transparent(sub);
+    }
+}
+
 void cg_configure_floating_panel(uintptr_t ns_window_ptr) {
     if (ns_window_ptr == 0) return;
     run_on_main_sync(^{
         @autoreleasepool {
             NSWindow *win = (NSWindow *)ns_window_ptr;
+            NSWindowStyleMask mask = [win styleMask];
+            NSWindowStyleMask cleanMask = NSWindowStyleMaskBorderless | (mask & NSWindowStyleMaskNonactivatingPanel);
+            if (mask != cleanMask) {
+                [win setStyleMask:cleanMask];
+            }
+            [win setOpaque:NO];
+            [win setBackgroundColor:[NSColor clearColor]];
+            [win setHasShadow:YES];
             [win setMovableByWindowBackground:NO];
             [win setLevel:NSPopUpMenuWindowLevel];
             [win setCollectionBehavior:
@@ -294,6 +323,28 @@ void cg_configure_floating_panel(uintptr_t ns_window_ptr) {
                 [panel setFloatingPanel:YES];
                 [panel setHidesOnDeactivate:NO];
                 [panel setBecomesKeyOnlyIfNeeded:NO];
+            }
+
+            // Wails v3 windowNew creates initial contentRect at (width-1, height-1) = (419, 759);
+            // normalize to exact (420, 760) without animation so 1px edges are never clipped.
+            NSRect f = [win frame];
+            if (fabs(f.size.width - 419.0) < 0.5 && fabs(f.size.height - 759.0) < 0.5) {
+                NSRect exact = NSMakeRect(f.origin.x, f.origin.y - 1.0, 420.0, 760.0);
+                [win setFrame:exact display:NO animate:NO];
+            }
+
+            NSView *cv = [win contentView];
+            if (cv != nil) {
+                [cv setWantsLayer:YES];
+                if (cv.layer != nil) {
+                    cv.layer.backgroundColor = [[NSColor clearColor] CGColor];
+                    cv.layer.cornerRadius = 16.0;
+                    cv.layer.masksToBounds = YES;
+                    if (@available(macOS 10.15, *)) {
+                        cv.layer.cornerCurve = kCACornerCurveContinuous;
+                    }
+                }
+                make_subview_webviews_transparent(cv);
             }
         }
     });

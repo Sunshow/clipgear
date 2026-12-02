@@ -37,8 +37,10 @@ type MockPlatform struct {
 	CaptureDisplayCalls        int
 	CaptureWindowCalls         int
 	InputSources               []model.InputSourceInfo
+	CurrentInputSourceID       string
 	LastSelectedInputSourceID  string
 	SelectInputSourceCalls     int
+	SelectInputSourceHistory   []string
 }
 
 var (
@@ -62,6 +64,7 @@ func NewMockPlatform() *MockPlatform {
 			{ID: "com.apple.keylayout.ABC", Name: "ABC", IsASCII: true},
 			{ID: "com.apple.inputmethod.SCIM.ITABC", Name: "简体拼音", IsASCII: false},
 		},
+		CurrentInputSourceID: "com.apple.inputmethod.SCIM.ITABC",
 	}
 }
 
@@ -311,10 +314,22 @@ func (m *MockPlatform) ConfigureScreenshotWindow(_ uintptr, _ *CapturedDisplay) 
 	return nil
 }
 
+func (m *MockPlatform) SetCurrentInputSource(sourceID string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.CurrentInputSourceID = sourceID
+}
+
 func (m *MockPlatform) ListInputSources() ([]model.InputSourceInfo, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return slices.Clone(m.InputSources), nil
+}
+
+func (m *MockPlatform) CurrentInputSource(_ uintptr) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.CurrentInputSourceID, nil
 }
 
 func (m *MockPlatform) SelectInputSource(_ uintptr, sourceID string) error {
@@ -322,5 +337,7 @@ func (m *MockPlatform) SelectInputSource(_ uintptr, sourceID string) error {
 	defer m.mu.Unlock()
 	m.SelectInputSourceCalls++
 	m.LastSelectedInputSourceID = sourceID
+	m.CurrentInputSourceID = sourceID
+	m.SelectInputSourceHistory = append(m.SelectInputSourceHistory, sourceID)
 	return nil
 }

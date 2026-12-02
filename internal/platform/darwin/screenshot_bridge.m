@@ -713,6 +713,26 @@ void cg_free_captured_window(CGCapturedWindowResult res) {
     if (res.nrgba_bytes) free(res.nrgba_bytes);
 }
 
+static void sc_make_subview_webviews_transparent(NSView *root) {
+    if (!root) return;
+    NSColor *clear = [NSColor clearColor];
+    SEL underBgSel = NSSelectorFromString(@"setUnderPageBackgroundColor:");
+    for (NSView *sub in [root subviews]) {
+        NSString *clsName = NSStringFromClass([sub class]);
+        if (clsName && [clsName containsString:@"WKWebView"]) {
+            @try {
+                [sub setValue:@NO forKey:@"drawsBackground"];
+            } @catch (NSException *_) {
+            }
+            if ([sub respondsToSelector:underBgSel]) {
+                [sub performSelector:underBgSel withObject:clear];
+            }
+            [sub setFrame:root.bounds];
+        }
+        sc_make_subview_webviews_transparent(sub);
+    }
+}
+
 void cg_configure_screenshot_window(uintptr_t ns_window_ptr, int logical_x, int logical_y, int logical_w, int logical_h) {
     if (ns_window_ptr == 0 || logical_w <= 0 || logical_h <= 0) return;
     sc_run_on_main_sync(^{
@@ -727,6 +747,11 @@ void cg_configure_screenshot_window(uintptr_t ns_window_ptr, int logical_x, int 
                 (CGFloat)logical_h
             );
 
+            NSWindowStyleMask mask = [win styleMask];
+            NSWindowStyleMask cleanMask = NSWindowStyleMaskBorderless | (mask & NSWindowStyleMaskNonactivatingPanel);
+            if (mask != cleanMask) {
+                [win setStyleMask:cleanMask];
+            }
             [win setOpaque:NO];
             [win setBackgroundColor:[NSColor clearColor]];
             [win setHasShadow:NO];
@@ -742,7 +767,10 @@ void cg_configure_screenshot_window(uintptr_t ns_window_ptr, int logical_x, int 
                 [panel setFloatingPanel:YES];
                 [panel setHidesOnDeactivate:NO];
             }
-            [win setFrame:cocoaRect display:YES];
+            [win setFrame:cocoaRect display:YES animate:NO];
+            if ([win contentView] != nil) {
+                sc_make_subview_webviews_transparent([win contentView]);
+            }
             [win orderFrontRegardless];
             [win makeKeyWindow];
         }

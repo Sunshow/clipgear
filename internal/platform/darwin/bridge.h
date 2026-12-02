@@ -160,6 +160,7 @@ typedef struct {
 
 CGInputSourceList cg_list_input_sources(void);
 void cg_free_input_sources(CGInputSourceList list);
+char *cg_current_input_source(void);
 int cg_select_input_source(const char *source_id);
 
 #endif

@@ -426,6 +426,21 @@ func (a *Adapter) ConfigureScreenshotWindow(nativeWindowPtr uintptr, display *pl
 		procSetWindowLongPtrW.Call(nativeWindowPtr, uintptr(exIdx), nextEx)
 	}
 
+	cornerPref := uint32(dwmwcpDoNotRound)
+	procDwmSetWindowAttribute.Call(
+		nativeWindowPtr,
+		dwmwaWindowCornerPreference,
+		uintptr(unsafe.Pointer(&cornerPref)),
+		unsafe.Sizeof(cornerPref),
+	)
+	borderNone := uint32(dwmColorNone)
+	procDwmSetWindowAttribute.Call(
+		nativeWindowPtr,
+		dwmwaBorderColor,
+		uintptr(unsafe.Pointer(&borderNone)),
+		unsafe.Sizeof(borderNone),
+	)
+
 	physW := display.Image.Bounds().Dx()
 	physH := display.Image.Bounds().Dy()
 	procSetWindowPos.Call(

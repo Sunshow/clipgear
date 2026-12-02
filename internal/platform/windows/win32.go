@@ -68,6 +68,7 @@ var (
 	procGetClassNameW            = modUser32.NewProc("GetClassNameW")
 	procPrintWindow              = modUser32.NewProc("PrintWindow")
 	procGetKeyboardLayoutList    = modUser32.NewProc("GetKeyboardLayoutList")
+	procGetKeyboardLayout        = modUser32.NewProc("GetKeyboardLayout")
 	procActivateKeyboardLayout   = modUser32.NewProc("ActivateKeyboardLayout")
 	procPostMessageW             = modUser32.NewProc("PostMessageW")
 	procSendMessageTimeoutW      = modUser32.NewProc("SendMessageTimeoutW")
@@ -78,7 +79,9 @@ var (
 	// IMM32 (imm32)
 	procImmGetContext          = modImm32.NewProc("ImmGetContext")
 	procImmReleaseContext      = modImm32.NewProc("ImmReleaseContext")
+	procImmGetOpenStatus       = modImm32.NewProc("ImmGetOpenStatus")
 	procImmSetOpenStatus       = modImm32.NewProc("ImmSetOpenStatus")
+	procImmGetConversionStatus = modImm32.NewProc("ImmGetConversionStatus")
 	procImmSetConversionStatus = modImm32.NewProc("ImmSetConversionStatus")
 	procImmGetDefaultIMEWnd    = modImm32.NewProc("ImmGetDefaultIMEWnd")
 
@@ -144,7 +147,10 @@ const (
 	dwmwaExtendedFrameBounds    = 9
 	dwmwaCloaked                = 14
 	dwmwaWindowCornerPreference = 33
+	dwmwaBorderColor            = 34
+	dwmwcpDoNotRound            = 1
 	dwmwcpRound                 = 2
+	dwmColorNone                = 0xFFFFFFFE
 
 	srccopy             = 0x00CC0020
 	captureBlt          = 0x40000000

@@ -381,12 +381,13 @@ func TestDesktopApp_ShortcutUsesPopupOriginWhileTrayClickUsesTrayOrigin(t *testi
 	}
 }
 
-func TestDesktopApp_ShowPopup_ForceInputSourceOnlyWhenEnabled(t *testing.T) {
+func TestDesktopApp_ShowPopup_ForceInputSourceRememberSkipAndRestore(t *testing.T) {
 	cfgMgr, err := config.NewFileManager(t.TempDir() + "/config.json")
 	if err != nil {
 		t.Fatalf("NewFileManager() error = %v", err)
 	}
 	mockPlat := platform.NewMockPlatform()
+	mockPlat.SetCurrentInputSource("com.apple.inputmethod.SCIM.ITABC")
 
 	d := &DesktopApp{
 		cfgMgr: cfgMgr,
@@ -394,13 +395,13 @@ func TestDesktopApp_ShowPopup_ForceInputSourceOnlyWhenEnabled(t *testing.T) {
 		emitFn: func(_ string, _ any) {},
 	}
 
-	// 1. 默认关闭时，唤醒主窗口绝不切换输入法
+	// 1. 默认关闭时，唤醒与隐藏主窗口绝不切换输入法
 	d.ShowPopup()
+	d.HidePopup()
 	if mockPlat.SelectInputSourceCalls != 0 {
 		t.Fatalf("expected 0 SelectInputSource calls when ForcePopupInputSource=false, got %d", mockPlat.SelectInputSourceCalls)
 	}
 
-	// 2. 开启开关并指定目标输入法后，每次唤醒主窗口自动切换至指定输入法
 	if _, err := cfgMgr.Update(func(c *config.AppConfig) error {
 		c.ForcePopupInputSource = true
 		c.PopupInputSourceID = "com.apple.keylayout.ABC"
@@ -409,9 +410,57 @@ func TestDesktopApp_ShowPopup_ForceInputSourceOnlyWhenEnabled(t *testing.T) {
 		t.Fatalf("cfgMgr.Update() error = %v", err)
 	}
 
+	// 2. 当前输入法与目标一致时：唤醒不动、退出也不动
+	mockPlat.SetCurrentInputSource("com.apple.keylayout.ABC")
+	d.ShowPopup()
+	if mockPlat.SelectInputSourceCalls != 0 {
+		t.Fatalf("expected 0 SelectInputSource calls when current already matches target, got %d", mockPlat.SelectInputSourceCalls)
+	}
+	d.HidePopup()
+	if mockPlat.SelectInputSourceCalls != 0 {
+		t.Fatalf("expected 0 SelectInputSource calls on HidePopup when no switch happened, got %d", mockPlat.SelectInputSourceCalls)
+	}
+
+	// 3. 当前输入法与目标不一致时：唤醒记住原输入法并切换，重复 ShowPopup 不覆盖记忆，HidePopup 恢复原输入法
+	mockPlat.SetCurrentInputSource("com.apple.inputmethod.SCIM.ITABC")
 	d.ShowPopup()
 	if mockPlat.SelectInputSourceCalls != 1 || mockPlat.LastSelectedInputSourceID != "com.apple.keylayout.ABC" {
-		t.Fatalf("expected SelectInputSource('com.apple.keylayout.ABC') once, got calls=%d id=%q",
+		t.Fatalf("expected switch to ABC once, got calls=%d id=%q",
+			mockPlat.SelectInputSourceCalls, mockPlat.LastSelectedInputSourceID)
+	}
+	// 窗口未关闭期间再次调用 ShowPopup：此时已经是 ABC，不应覆盖原先保存的拼音输入法
+	d.ShowPopup()
+	if mockPlat.SelectInputSourceCalls != 1 {
+		t.Fatalf("expected no redundant switch on repeated ShowPopup, got calls=%d", mockPlat.SelectInputSourceCalls)
+	}
+	d.HidePopup()
+	if mockPlat.SelectInputSourceCalls != 2 || mockPlat.LastSelectedInputSourceID != "com.apple.inputmethod.SCIM.ITABC" {
+		t.Fatalf("expected HidePopup to restore ITABC, got calls=%d id=%q",
+			mockPlat.SelectInputSourceCalls, mockPlat.LastSelectedInputSourceID)
+	}
+	// HidePopup 之后若紧接着触发 WindowLostFocus，不应二次重复恢复
+	d.hidePopupOnBlur()
+	if mockPlat.SelectInputSourceCalls != 2 {
+		t.Fatalf("expected no duplicate restore on subsequent blur, got calls=%d", mockPlat.SelectInputSourceCalls)
+	}
+
+	// 4. 点击外部失焦退出 (WindowLostFocus -> hidePopupOnBlur) 同样恢复原输入法
+	d.ShowPopup()
+	if mockPlat.SelectInputSourceCalls != 3 || mockPlat.LastSelectedInputSourceID != "com.apple.keylayout.ABC" {
+		t.Fatalf("expected switch to ABC on reopen, got calls=%d id=%q",
+			mockPlat.SelectInputSourceCalls, mockPlat.LastSelectedInputSourceID)
+	}
+	d.hidePopupOnBlur()
+	if mockPlat.SelectInputSourceCalls != 4 || mockPlat.LastSelectedInputSourceID != "com.apple.inputmethod.SCIM.ITABC" {
+		t.Fatalf("expected blur exit to restore ITABC, got calls=%d id=%q",
+			mockPlat.SelectInputSourceCalls, mockPlat.LastSelectedInputSourceID)
+	}
+
+	// 5. 弹窗打开期间直接退出应用 (runShutdown) 也会恢复原输入法
+	d.ShowPopup()
+	d.runShutdown()
+	if mockPlat.SelectInputSourceCalls != 6 || mockPlat.LastSelectedInputSourceID != "com.apple.inputmethod.SCIM.ITABC" {
+		t.Fatalf("expected runShutdown to restore ITABC, got calls=%d id=%q",
 			mockPlat.SelectInputSourceCalls, mockPlat.LastSelectedInputSourceID)
 	}
 
@@ -419,5 +468,28 @@ func TestDesktopApp_ShowPopup_ForceInputSourceOnlyWhenEnabled(t *testing.T) {
 	sources, err := b.ListInputSources()
 	if err != nil || len(sources) != 2 || sources[0].ID != "com.apple.keylayout.ABC" {
 		t.Fatalf("ListInputSources() unexpected: %+v, err=%v", sources, err)
+	}
+}
+
+func TestInputSourcesMatch_WindowsAndDarwinTokens(t *testing.T) {
+	cases := []struct {
+		cur  string
+		tgt  string
+		want bool
+	}{
+		{"com.apple.keylayout.ABC", "com.apple.keylayout.ABC", true},
+		{"com.apple.inputmethod.SCIM.ITABC", "com.apple.keylayout.ABC", false},
+		{"winstate:04090409:-:0", "win:en", true},
+		{"winstate:08040804:0:0", "win:en", true},
+		{"winstate:08040804:1:1", "win:en", false},
+		{"winstate:08040804:1:1", "win:zh", true},
+		{"winstate:08040804:0:0", "win:zh", false},
+		{"winstate:08040804:1:1", "hkl:08040804", true},
+		{"winstate:04090409:-:0", "hkl:08040804", false},
+	}
+	for _, tc := range cases {
+		if got := platform.InputSourcesMatch(tc.cur, tc.tgt); got != tc.want {
+			t.Fatalf("InputSourcesMatch(%q, %q) = %v, want %v", tc.cur, tc.tgt, got, tc.want)
+		}
 	}
 }

@@ -106,6 +106,25 @@ void cg_free_input_sources(CGInputSourceList list) {
     free(list.items);
 }
 
+char *cg_current_input_source(void) {
+    __block char *out = NULL;
+    im_run_on_main_sync(^{
+        @autoreleasepool {
+            TISInputSourceRef cur = TISCopyCurrentKeyboardInputSource();
+            if (cur) {
+                NSString *curID = (NSString *)TISGetInputSourceProperty(cur, kTISPropertyInputSourceID);
+                out = im_dup_nsstring(curID);
+                CFRelease(cur);
+            } else {
+                out = strdup("");
+            }
+        }
+    });
+    return out ? out : strdup("");
+}
+
+static uint64_t gInputSourceSelectSeq = 0;
+
 static BOOL im_select_source_once(NSString *targetID) {
     if (!targetID || [targetID length] == 0) return NO;
 
@@ -148,12 +167,15 @@ int cg_select_input_source(const char *source_id) {
             if (!targetID || [targetID length] == 0) {
                 return;
             }
+            uint64_t seq = ++gInputSourceSelectSeq;
             ok = im_select_source_once(targetID) ? 1 : 0;
             if (ok && NSApp != nil && [NSApp isRunning]) {
                 NSString *copiedID = [[targetID copy] autorelease];
                 dispatch_async(dispatch_get_main_queue(), ^{
                     @autoreleasepool {
-                        (void)im_select_source_once(copiedID);
+                        if (seq == gInputSourceSelectSeq) {
+                            (void)im_select_source_once(copiedID);
+                        }
                     }
                 });
             }

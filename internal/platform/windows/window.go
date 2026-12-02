@@ -44,6 +44,15 @@ func (a *Adapter) ConfigureFloatingPanel(nativeWindowPtr uintptr) error {
 		unsafe.Sizeof(cornerPref),
 	)
 
+	// Suppress DWM's native 1px outer window border so no empty frame flashes before WebView2 paints.
+	borderNone := uint32(dwmColorNone)
+	procDwmSetWindowAttribute.Call(
+		nativeWindowPtr,
+		dwmwaBorderColor,
+		uintptr(unsafe.Pointer(&borderNone)),
+		unsafe.Sizeof(borderNone),
+	)
+
 	procSetWindowPos.Call(
 		nativeWindowPtr,
 		hwndTopmost,

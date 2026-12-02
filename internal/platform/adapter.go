@@ -5,6 +5,7 @@ import (
 	"errors"
 	"image"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"clipgear/pkg/model"
@@ -97,7 +98,66 @@ type ScreenCapturer interface {
 
 type InputSourceManager interface {
 	ListInputSources() ([]model.InputSourceInfo, error)
+	CurrentInputSource(nativeWindowPtr uintptr) (string, error)
 	SelectInputSource(nativeWindowPtr uintptr, sourceID string) error
+}
+
+// InputSourcesMatch checks whether the active input source state already satisfies targetID.
+// Supports exact IDs (macOS TIS IDs) as well as Windows composite tokens ("winstate:<hkl>:<open>:<conv>").
+func InputSourcesMatch(currentID, targetID string) bool {
+	cur := strings.TrimSpace(currentID)
+	tgt := strings.TrimSpace(targetID)
+	if cur == "" || tgt == "" {
+		return false
+	}
+	if cur == tgt {
+		return true
+	}
+
+	curLower := strings.ToLower(cur)
+	tgtLower := strings.ToLower(tgt)
+
+	if strings.HasPrefix(curLower, "hkl:") && strings.HasPrefix(tgtLower, "hkl:") {
+		cVal, err1 := strconv.ParseUint(strings.TrimSpace(cur[4:]), 16, 32)
+		tVal, err2 := strconv.ParseUint(strings.TrimSpace(tgt[4:]), 16, 32)
+		return err1 == nil && err2 == nil && uint32(cVal) == uint32(tVal)
+	}
+
+	if strings.HasPrefix(curLower, "winstate:") {
+		parts := strings.Split(cur[len("winstate:"):], ":")
+		if len(parts) < 2 {
+			return false
+		}
+		hklVal64, err := strconv.ParseUint(strings.TrimSpace(parts[0]), 16, 32)
+		if err != nil {
+			return false
+		}
+		hklVal := uint32(hklVal64)
+		langPrimary := hklVal & 0x03FF
+		openToken := strings.TrimSpace(parts[1])
+		hasOpen := openToken == "0" || openToken == "1"
+		isOpen := openToken == "1"
+
+		switch tgtLower {
+		case "win:en":
+			if langPrimary == 0x09 {
+				return true
+			}
+			return hasOpen && !isOpen
+		case "win:zh":
+			return langPrimary == 0x04 && (!hasOpen || isOpen)
+		}
+
+		if strings.HasPrefix(tgtLower, "hkl:") {
+			tVal64, err := strconv.ParseUint(strings.TrimSpace(tgt[4:]), 16, 32)
+			if err != nil {
+				return false
+			}
+			return hklVal == uint32(tVal64)
+		}
+	}
+
+	return false
 }
 
 func NormalizeServerURL(serverURL string) string {

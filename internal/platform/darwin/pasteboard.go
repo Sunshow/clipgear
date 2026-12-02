@@ -4,7 +4,7 @@ package darwin
 
 /*
 #cgo CFLAGS: -x objective-c
-#cgo LDFLAGS: -framework Cocoa -framework Carbon -framework ApplicationServices -framework ServiceManagement -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo -framework CoreImage
+#cgo LDFLAGS: -framework Cocoa -framework QuartzCore -framework Carbon -framework ApplicationServices -framework ServiceManagement -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo -framework CoreImage
 #include <stdlib.h>
 #include "bridge.h"
 */

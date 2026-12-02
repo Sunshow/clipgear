@@ -68,6 +68,7 @@ type DesktopApp struct {
 	screenshotStarting          atomic.Bool
 	shortcutConflict            string
 	pendingSettingsTab          string
+	savedPopupInputSource       string
 	settingsCentered            bool
 	contextMenuOpen             atomic.Bool
 	suppressBlurUntil           atomic.Int64
@@ -173,6 +174,7 @@ func (d *DesktopApp) Emit(eventName string, payload any) {
 func (d *DesktopApp) runShutdown() {
 	d.shuttingDown.Store(true)
 	d.shutdownOnce.Do(func() {
+		d.restorePopupInputSource()
 		if d.unsubCfg != nil {
 			d.unsubCfg()
 		}
@@ -525,30 +527,34 @@ func NewDesktopApp(
 
 func (d *DesktopApp) setupWindows() {
 	d.popupWin = d.wailsApp.Window.NewWithOptions(application.WebviewWindowOptions{
-		Name:           "popup",
-		Title:          "ClipGear",
-		Width:          PopupWidth,
-		Height:         PopupHeight,
-		Frameless:      true,
-		AlwaysOnTop:    true,
-		Hidden:         true,
-		DisableResize:  true,
-		URL:            "/?view=popup",
-		BackgroundType: application.BackgroundTypeTranslucent,
+		Name:             "popup",
+		Title:            "ClipGear",
+		Width:            PopupWidth,
+		Height:           PopupHeight,
+		Frameless:        true,
+		AlwaysOnTop:      true,
+		Hidden:           true,
+		DisableResize:    true,
+		URL:              "/?view=popup",
+		BackgroundType:   application.BackgroundTypeTransparent,
+		BackgroundColour: application.NewRGBA(0, 0, 0, 0),
 		Mac: application.MacWindow{
 			WindowClass: application.MacWindowClassPanel,
 			PanelPreferences: application.MacPanelPreferences{
 				FloatingPanel: true,
 				NonActivating: true,
 			},
-			WindowLevel: application.MacWindowLevelPopUpMenu,
+			Backdrop:     application.MacBackdropTransparent,
+			CornerRadius: 16,
+			WindowLevel:  application.MacWindowLevelPopUpMenu,
 			CollectionBehavior: application.MacWindowCollectionBehaviorCanJoinAllSpaces |
 				application.MacWindowCollectionBehaviorFullScreenAuxiliary |
 				application.MacWindowCollectionBehaviorTransient,
 		},
 		Windows: application.WindowsWindow{
-			HiddenOnTaskbar: true,
-			DisableMenu:     true,
+			DisableFramelessWindowDecorations: true,
+			HiddenOnTaskbar:                   true,
+			DisableMenu:                       true,
 		},
 	})
 
@@ -556,9 +562,7 @@ func (d *DesktopApp) setupWindows() {
 		if d.shuttingDown.Load() || time.Now().UnixMilli() < d.suppressBlurUntil.Load() {
 			return
 		}
-		d.lastBlurHideAt.Store(time.Now().UnixMilli())
-		d.contextMenuOpen.Store(false)
-		d.popupWin.Hide()
+		d.hidePopupOnBlur()
 	})
 
 	d.settingsWin = d.wailsApp.Window.NewWithOptions(application.WebviewWindowOptions{
@@ -703,6 +707,11 @@ func (d *DesktopApp) setupConfigSync() {
 
 func (d *DesktopApp) setupInitialShortcut() {
 	d.wailsApp.Event.OnApplicationEvent(events.Common.ApplicationStarted, func(_ *application.ApplicationEvent) {
+		if d.popupWin != nil && d.winInt != nil {
+			if nw := d.popupWin.NativeWindow(); nw != nil {
+				_ = d.winInt.ConfigureFloatingPanel(uintptr(nw))
+			}
+		}
 		cfg := d.cfgMgr.Get()
 		if cfg.ScreenshotEnabled {
 			d.ensureScreenshotWindow()
@@ -788,14 +797,17 @@ func (d *DesktopApp) ensureScreenshotWindow() *application.WebviewWindow {
 				FloatingPanel: true,
 				NonActivating: true,
 			},
+			Backdrop:    application.MacBackdropTransparent,
+			CornerType:  application.MacWindowCornerTypeSquare,
 			WindowLevel: application.MacWindowLevelPopUpMenu,
 			CollectionBehavior: application.MacWindowCollectionBehaviorCanJoinAllSpaces |
 				application.MacWindowCollectionBehaviorFullScreenAuxiliary |
 				application.MacWindowCollectionBehaviorTransient,
 		},
 		Windows: application.WindowsWindow{
-			HiddenOnTaskbar: true,
-			DisableMenu:     true,
+			DisableFramelessWindowDecorations: true,
+			HiddenOnTaskbar:                   true,
+			DisableMenu:                       true,
 		},
 	})
 	win.RegisterHook(events.Common.WindowClosing, func(e *application.WindowEvent) {
@@ -891,14 +903,19 @@ func (d *DesktopApp) StartScreenshot(fromUI bool) {
 				return
 			}
 			d.suppressScreenshotBlurUntil.Store(time.Now().Add(350 * time.Millisecond).UnixMilli())
-			win.SetPosition(disp.LogicalX, disp.LogicalY)
-			win.SetSize(disp.LogicalW, disp.LogicalH)
-			win.Show()
+			configuredNatively := false
 			if d.capturer != nil {
 				if nw := win.NativeWindow(); nw != nil {
-					_ = d.capturer.ConfigureScreenshotWindow(uintptr(nw), disp)
+					if err := d.capturer.ConfigureScreenshotWindow(uintptr(nw), disp); err == nil {
+						configuredNatively = true
+					}
 				}
 			}
+			if !configuredNatively {
+				win.SetPosition(disp.LogicalX, disp.LogicalY)
+				win.SetSize(disp.LogicalW, disp.LogicalH)
+			}
+			win.Show()
 			win.Focus()
 			d.Emit("screenshot:session", info)
 		}
@@ -996,6 +1013,27 @@ func (d *DesktopApp) showPopupInternal(fromTrayClick bool) {
 	cfg := d.cfgMgr.Get()
 	d.suppressBlurUntil.Store(time.Now().Add(180 * time.Millisecond).UnixMilli())
 
+	targetInputSource := strings.TrimSpace(cfg.PopupInputSourceID)
+	var (
+		imMgr            platform.InputSourceManager
+		prevInputSource  string
+		shouldSwitchIM   bool
+	)
+	if cfg.ForcePopupInputSource && targetInputSource != "" {
+		if mgr, ok := d.winInt.(platform.InputSourceManager); ok {
+			imMgr = mgr
+			cur, err := mgr.CurrentInputSource(0)
+			if err == nil && strings.TrimSpace(cur) != "" {
+				prevInputSource = strings.TrimSpace(cur)
+				if !platform.InputSourcesMatch(prevInputSource, targetInputSource) {
+					shouldSwitchIM = true
+				}
+			} else {
+				shouldSwitchIM = true
+			}
+		}
+	}
+
 	setPos := func(x, y int) {
 		if d.setPopupPosFn != nil {
 			d.setPopupPosFn(x, y)
@@ -1035,14 +1073,43 @@ func (d *DesktopApp) showPopupInternal(fromTrayClick bool) {
 		d.popupWin.Show()
 		d.popupWin.Focus()
 	}
-	if cfg.ForcePopupInputSource && cfg.PopupInputSourceID != "" {
-		if imMgr, ok := d.winInt.(platform.InputSourceManager); ok {
-			_ = imMgr.SelectInputSource(nwPtr, cfg.PopupInputSourceID)
+	if shouldSwitchIM && imMgr != nil {
+		if err := imMgr.SelectInputSource(nwPtr, targetInputSource); err == nil && prevInputSource != "" {
+			d.mu.Lock()
+			if d.savedPopupInputSource == "" {
+				d.savedPopupInputSource = prevInputSource
+			}
+			d.mu.Unlock()
 		}
 	}
 	d.Emit("popup:shown", map[string]any{
 		"accessibilityTrusted": d.winInt.IsAccessibilityTrusted(false),
 	})
+}
+
+func (d *DesktopApp) restorePopupInputSource() {
+	d.mu.Lock()
+	saved := d.savedPopupInputSource
+	d.savedPopupInputSource = ""
+	d.mu.Unlock()
+	if saved == "" {
+		return
+	}
+	if imMgr, ok := d.winInt.(platform.InputSourceManager); ok {
+		if cur, err := imMgr.CurrentInputSource(0); err == nil && platform.InputSourcesMatch(cur, saved) {
+			return
+		}
+		_ = imMgr.SelectInputSource(0, saved)
+	}
+}
+
+func (d *DesktopApp) hidePopupOnBlur() {
+	d.lastBlurHideAt.Store(time.Now().UnixMilli())
+	d.contextMenuOpen.Store(false)
+	if d.popupWin != nil {
+		d.popupWin.Hide()
+	}
+	d.restorePopupInputSource()
 }
 
 func (d *DesktopApp) HidePopup() {
@@ -1051,6 +1118,7 @@ func (d *DesktopApp) HidePopup() {
 	if d.popupWin != nil {
 		d.popupWin.Hide()
 	}
+	d.restorePopupInputSource()
 }
 
 func (d *DesktopApp) OpenSettings() {

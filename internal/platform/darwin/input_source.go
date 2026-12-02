@@ -43,6 +43,15 @@ func (a *Adapter) ListInputSources() ([]model.InputSourceInfo, error) {
 	return out, nil
 }
 
+func (a *Adapter) CurrentInputSource(_ uintptr) (string, error) {
+	cStr := C.cg_current_input_source()
+	if cStr == nil {
+		return "", nil
+	}
+	defer C.free(unsafe.Pointer(cStr))
+	return strings.TrimSpace(C.GoString(cStr)), nil
+}
+
 func (a *Adapter) SelectInputSource(_ uintptr, sourceID string) error {
 	trimmed := strings.TrimSpace(sourceID)
 	if trimmed == "" {
