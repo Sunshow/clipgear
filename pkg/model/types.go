@@ -193,3 +193,39 @@ type UpdateStatus struct {
 	LastCheckedAt   int64       `json:"lastCheckedAt,omitempty"`
 	LastError       string      `json:"lastError,omitempty"`
 }
+
+type ScreenshotWindowRect struct {
+	ID      uint64 `json:"id"`
+	AppName string `json:"appName,omitempty"`
+	Title   string `json:"title,omitempty"`
+	X       int    `json:"x"`
+	Y       int    `json:"y"`
+	W       int    `json:"w"`
+	H       int    `json:"h"`
+}
+
+type ScreenshotSessionInfo struct {
+	SessionID   string                 `json:"sessionId"`
+	DisplayURL  string                 `json:"displayUrl"`
+	PixelWidth  int                    `json:"pixelWidth"`
+	PixelHeight int                    `json:"pixelHeight"`
+	ScaleFactor float64                `json:"scaleFactor"`
+	Windows     []ScreenshotWindowRect `json:"windows"`
+}
+
+type ScreenshotWindowLayerInfo struct {
+	WindowID    uint64 `json:"windowId"`
+	LayerURL    string `json:"layerUrl"`
+	PixelWidth  int    `json:"pixelWidth"`
+	PixelHeight int    `json:"pixelHeight"`
+}
+
+type ScreenshotSelectionInput struct {
+	SessionID string `json:"sessionId"`
+	Mode      string `json:"mode"`
+	WindowID  uint64 `json:"windowId,omitempty"`
+	X         int    `json:"x"`
+	Y         int    `json:"y"`
+	W         int    `json:"w"`
+	H         int    `json:"h"`
+}

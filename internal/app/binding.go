@@ -29,22 +29,27 @@ var (
 
 type WindowController interface {
 	HidePopup()
+	HideScreenshotOverlay()
+	TriggerScreenshotFromUI() error
 	OpenSettings()
 	OpenSettingsTab(tab string)
 	ConsumePendingSettingsTab() string
 	SetContextMenuOpen(open bool)
 	RebindGlobalShortcut(oldShortcut, newShortcut string) error
+	RebindScreenshotShortcut(oldShortcut, newShortcut string) error
+	RestartApp() error
 	Quit()
 }
 
 type ClipGearBinding struct {
-	dataDir string
-	openCmd string
-	cfgMgr  config.Manager
-	svc     history.Service
-	winInt  platform.WindowIntegration
-	winCtrl WindowController
-	emitter history.EventEmitter
+	dataDir       string
+	openCmd       string
+	cfgMgr        config.Manager
+	svc           history.Service
+	winInt        platform.WindowIntegration
+	screenshotMgr *ScreenshotManager
+	winCtrl       WindowController
+	emitter       history.EventEmitter
 
 	syncMu   stdsync.RWMutex
 	syncCtrl sync.Controller
@@ -61,13 +66,19 @@ func NewClipGearBinding(
 	winCtrl WindowController,
 	emitter history.EventEmitter,
 ) *ClipGearBinding {
+	var scMgr *ScreenshotManager
+	if capturer, ok := winInt.(platform.ScreenCapturer); ok {
+		clip, _ := winInt.(platform.ClipboardProvider)
+		scMgr = NewScreenshotManager(cfgMgr, capturer, clip, svc)
+	}
 	return &ClipGearBinding{
-		dataDir: dataDir,
-		cfgMgr:  cfgMgr,
-		svc:     svc,
-		winInt:  winInt,
-		winCtrl: winCtrl,
-		emitter: emitter,
+		dataDir:       dataDir,
+		cfgMgr:        cfgMgr,
+		svc:           svc,
+		winInt:        winInt,
+		screenshotMgr: scMgr,
+		winCtrl:       winCtrl,
+		emitter:       emitter,
 	}
 }
 
@@ -307,6 +318,7 @@ func canonicalizeShortcut(raw string) string {
 
 func validateAndNormalizeShortcutsForOS(goos string, c *config.AppConfig) error {
 	c.GlobalShortcut = canonicalizeShortcut(c.GlobalShortcut)
+	c.ScreenshotShortcut = canonicalizeShortcut(c.ScreenshotShortcut)
 	c.PlainPasteShortcut = canonicalizeShortcut(c.PlainPasteShortcut)
 	c.PrevTabShortcut = canonicalizeShortcut(c.PrevTabShortcut)
 	c.NextTabShortcut = canonicalizeShortcut(c.NextTabShortcut)
@@ -320,6 +332,7 @@ func validateAndNormalizeShortcutsForOS(goos string, c *config.AppConfig) error 
 	}
 	entries := []entry{
 		{label: "全局唤起弹窗", val: c.GlobalShortcut, popup: false},
+		{label: "全局截图", val: c.ScreenshotShortcut, popup: false},
 		{label: "纯文本粘贴", val: c.PlainPasteShortcut, popup: true},
 		{label: "切换到左侧标签", val: c.PrevTabShortcut, popup: true},
 		{label: "切换到右侧标签", val: c.NextTabShortcut, popup: true},
@@ -350,6 +363,13 @@ func validateAndNormalizeShortcuts(c *config.AppConfig) error {
 	return validateAndNormalizeShortcutsForOS(runtime.GOOS, c)
 }
 
+func effectiveScreenshotShortcut(c config.AppConfig) string {
+	if !c.ScreenshotEnabled {
+		return ""
+	}
+	return c.ScreenshotShortcut
+}
+
 func (b *ClipGearBinding) UpdateConfig(next config.AppConfig) (config.AppConfig, error) {
 	prev := b.cfgMgr.Get()
 	if err := validateAndNormalizeShortcuts(&next); err != nil {
@@ -357,6 +377,16 @@ func (b *ClipGearBinding) UpdateConfig(next config.AppConfig) (config.AppConfig,
 	}
 	if b.winCtrl != nil && next.GlobalShortcut != prev.GlobalShortcut {
 		if err := b.winCtrl.RebindGlobalShortcut(prev.GlobalShortcut, next.GlobalShortcut); err != nil {
+			return prev, err
+		}
+	}
+	prevScEff := effectiveScreenshotShortcut(prev)
+	nextScEff := effectiveScreenshotShortcut(next)
+	if b.winCtrl != nil && nextScEff != prevScEff {
+		if err := b.winCtrl.RebindScreenshotShortcut(prevScEff, nextScEff); err != nil {
+			if next.GlobalShortcut != prev.GlobalShortcut {
+				_ = b.winCtrl.RebindGlobalShortcut(next.GlobalShortcut, prev.GlobalShortcut)
+			}
 			return prev, err
 		}
 	}
@@ -434,6 +464,71 @@ func (b *ClipGearBinding) SetContextMenuOpen(open bool) {
 func (b *ClipGearBinding) QuitApp() {
 	if b.winCtrl != nil {
 		b.winCtrl.Quit()
+	}
+}
+
+func (b *ClipGearBinding) RestartApp() error {
+	if b.winCtrl == nil {
+		return errors.New("window controller is unavailable")
+	}
+	return b.winCtrl.RestartApp()
+}
+
+func (b *ClipGearBinding) GetScreenCaptureStatus() bool {
+	if b.screenshotMgr == nil {
+		return false
+	}
+	return b.screenshotMgr.IsTrusted()
+}
+
+func (b *ClipGearBinding) RequestScreenCapturePermission() bool {
+	if b.screenshotMgr == nil {
+		return false
+	}
+	return b.screenshotMgr.RequestPermission()
+}
+
+func (b *ClipGearBinding) StartScreenshot() error {
+	if !b.cfgMgr.Get().ScreenshotEnabled {
+		return errScreenshotDisabled
+	}
+	if b.winCtrl == nil {
+		return errors.New("window controller is unavailable")
+	}
+	return b.winCtrl.TriggerScreenshotFromUI()
+}
+
+func (b *ClipGearBinding) GetActiveScreenshotSession() *model.ScreenshotSessionInfo {
+	if b.screenshotMgr == nil {
+		return nil
+	}
+	return b.screenshotMgr.GetActiveSession()
+}
+
+func (b *ClipGearBinding) PrepareScreenshotWindowLayer(sessionID string, windowID uint64) (*model.ScreenshotWindowLayerInfo, error) {
+	if b.screenshotMgr == nil {
+		return nil, errScreenshotNotAllowed
+	}
+	return b.screenshotMgr.PrepareWindowLayer(sessionID, windowID)
+}
+
+func (b *ClipGearBinding) FinishScreenshot(input model.ScreenshotSelectionInput) error {
+	if b.screenshotMgr == nil {
+		return errScreenshotNotAllowed
+	}
+	err := b.screenshotMgr.FinishScreenshotAndHide(context.Background(), input, b.winCtrl)
+	if err != nil && b.emitter != nil {
+		b.emitter.Emit("app:toast", map[string]any{"level": "error", "message": "完成截图失败: " + err.Error()})
+	}
+	return err
+}
+
+func (b *ClipGearBinding) CancelScreenshot(sessionID string) {
+	if b.screenshotMgr != nil {
+		b.screenshotMgr.CancelSession(sessionID)
+	}
+	if b.winCtrl != nil {
+		b.winCtrl.HideScreenshotOverlay()
 	}
 }
 

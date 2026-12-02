@@ -38,35 +38,41 @@ const (
 )
 
 type DesktopApp struct {
-	wailsApp   *application.App
-	cfgMgr     config.Manager
-	winInt     platform.WindowIntegration
-	binding    *ClipGearBinding
-	syncCtrl   sync.Controller
-	updateCtrl updater.Controller
-	onShutdown func()
+	wailsApp      *application.App
+	cfgMgr        config.Manager
+	winInt        platform.WindowIntegration
+	capturer      platform.ScreenCapturer
+	screenshotMgr *ScreenshotManager
+	binding       *ClipGearBinding
+	syncCtrl      sync.Controller
+	updateCtrl    updater.Controller
+	onShutdown    func()
 	unsubCfg      func()
 	quitWails     func()
 	emitFn        func(eventName string, payload any)
 	setPopupPosFn func(x, y int)
 
-	tray        *application.SystemTray
-	popupWin    *application.WebviewWindow
-	settingsWin *application.WebviewWindow
-	showItem    *application.MenuItem
-	pauseItem   *application.MenuItem
-	updateItem  *application.MenuItem
+	tray           *application.SystemTray
+	popupWin       *application.WebviewWindow
+	settingsWin    *application.WebviewWindow
+	screenshotWin  *application.WebviewWindow
+	showItem       *application.MenuItem
+	screenshotItem *application.MenuItem
+	pauseItem      *application.MenuItem
+	updateItem     *application.MenuItem
 
-	mu                 stdsync.Mutex
-	shutdownOnce       stdsync.Once
-	shuttingDown       atomic.Bool
-	quitStarted        atomic.Bool
-	shortcutConflict   string
-	pendingSettingsTab string
-	settingsCentered   bool
-	contextMenuOpen    atomic.Bool
-	suppressBlurUntil  atomic.Int64
-	lastBlurHideAt     atomic.Int64
+	mu                          stdsync.Mutex
+	shutdownOnce                stdsync.Once
+	shuttingDown                atomic.Bool
+	quitStarted                 atomic.Bool
+	screenshotStarting          atomic.Bool
+	shortcutConflict            string
+	pendingSettingsTab          string
+	settingsCentered            bool
+	contextMenuOpen             atomic.Bool
+	suppressBlurUntil           atomic.Int64
+	suppressScreenshotBlurUntil atomic.Int64
+	lastBlurHideAt              atomic.Int64
 }
 
 var (
@@ -433,6 +439,18 @@ func formatShowMenuLabel(sc string) string {
 	return formatShowMenuLabelForOS(runtime.GOOS, sc)
 }
 
+func formatScreenshotMenuLabelForOS(goos, sc string) string {
+	formatted := formatShortcutForOS(goos, sc)
+	if formatted == "" {
+		return "截图"
+	}
+	return fmt.Sprintf("截图 (%s)", formatted)
+}
+
+func formatScreenshotMenuLabel(sc string) string {
+	return formatScreenshotMenuLabelForOS(runtime.GOOS, sc)
+}
+
 func NewDesktopApp(
 	frontendFS fs.FS,
 	trayIcon []byte,
@@ -443,14 +461,17 @@ func NewDesktopApp(
 	onShutdown func(),
 	buildService func(emitter history.EventEmitter) history.Service,
 ) *DesktopApp {
+	capturer, _ := winInt.(platform.ScreenCapturer)
 	d := &DesktopApp{
 		cfgMgr:     cfgMgr,
 		winInt:     winInt,
+		capturer:   capturer,
 		onShutdown: onShutdown,
 	}
 	svc := buildService(d)
 	binding := NewClipGearBinding(dataDir, cfgMgr, svc, winInt, d, d)
 	d.binding = binding
+	d.screenshotMgr = binding.screenshotMgr
 
 	baseFileServer := application.AssetFileServerFS(frontendFS)
 
@@ -473,7 +494,7 @@ func NewDesktopApp(
 		Assets: application.AssetOptions{
 			Handler: baseFileServer,
 			Middleware: func(next http.Handler) http.Handler {
-				return NewLocalAssetMiddleware(blobs, next)
+				return NewLocalAssetMiddlewareWithScreenshot(blobs, d.screenshotMgr, next)
 			},
 		},
 		KeyBindings: map[string]func(window application.Window){
@@ -607,6 +628,11 @@ func (d *DesktopApp) setupTray(iconBytes []byte) {
 	d.showItem.OnClick(func(_ *application.Context) {
 		d.ShowPopup()
 	})
+	d.screenshotItem = menu.Add(formatScreenshotMenuLabel(cfg.ScreenshotShortcut))
+	d.screenshotItem.SetHidden(!cfg.ScreenshotEnabled)
+	d.screenshotItem.OnClick(func(_ *application.Context) {
+		_ = d.TriggerScreenshotFromUI()
+	})
 	d.pauseItem = menu.AddCheckbox("暂停剪贴板记录", cfg.PauseCapture)
 	d.pauseItem.OnClick(func(ctx *application.Context) {
 		checked := ctx.ClickedMenuItem().Checked()
@@ -659,8 +685,17 @@ func (d *DesktopApp) setupConfigSync() {
 		if d.showItem != nil {
 			d.showItem.SetLabel(formatShowMenuLabel(newCfg.GlobalShortcut))
 		}
+		if d.screenshotItem != nil {
+			d.screenshotItem.SetLabel(formatScreenshotMenuLabel(newCfg.ScreenshotShortcut))
+			d.screenshotItem.SetHidden(!newCfg.ScreenshotEnabled)
+		}
 		if d.pauseItem != nil {
 			d.pauseItem.SetChecked(newCfg.PauseCapture)
+		}
+		if newCfg.ScreenshotEnabled && d.wailsApp != nil {
+			application.InvokeAsync(func() {
+				d.ensureScreenshotWindow()
+			})
 		}
 		d.Emit("config:changed", newCfg)
 	})
@@ -668,20 +703,220 @@ func (d *DesktopApp) setupConfigSync() {
 
 func (d *DesktopApp) setupInitialShortcut() {
 	d.wailsApp.Event.OnApplicationEvent(events.Common.ApplicationStarted, func(_ *application.ApplicationEvent) {
-		sc := d.cfgMgr.Get().GlobalShortcut
-		if sc == "" {
-			return
+		cfg := d.cfgMgr.Get()
+		if cfg.ScreenshotEnabled {
+			d.ensureScreenshotWindow()
 		}
-		if err := d.RebindGlobalShortcut("", sc); err != nil {
-			d.mu.Lock()
-			d.shortcutConflict = err.Error()
-			d.mu.Unlock()
-			d.Emit("shortcut:conflict", map[string]any{
-				"shortcut": sc,
-				"message":  err.Error(),
-			})
+		if cfg.GlobalShortcut != "" {
+			if err := d.RebindGlobalShortcut("", cfg.GlobalShortcut); err != nil {
+				d.mu.Lock()
+				d.shortcutConflict = err.Error()
+				d.mu.Unlock()
+				d.Emit("shortcut:conflict", map[string]any{
+					"shortcut": cfg.GlobalShortcut,
+					"message":  err.Error(),
+				})
+			}
+		}
+		if cfg.ScreenshotEnabled && cfg.ScreenshotShortcut != "" {
+			if err := d.RebindScreenshotShortcut("", cfg.ScreenshotShortcut); err != nil {
+				d.mu.Lock()
+				if d.shortcutConflict == "" {
+					d.shortcutConflict = err.Error()
+				}
+				d.mu.Unlock()
+				d.Emit("shortcut:conflict", map[string]any{
+					"shortcut": cfg.ScreenshotShortcut,
+					"message":  err.Error(),
+				})
+			}
 		}
 	})
+}
+
+func (d *DesktopApp) RebindScreenshotShortcut(oldSc, newSc string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if oldSc != "" {
+		_ = d.wailsApp.GlobalShortcut.Unregister(normalizeWailsAccelerator(oldSc))
+	}
+	if strings.TrimSpace(newSc) == "" {
+		return nil
+	}
+	acc := normalizeWailsAccelerator(newSc)
+	if err := d.wailsApp.GlobalShortcut.Register(acc, func() {
+		d.StartScreenshot(false)
+	}); err != nil {
+		if oldSc != "" {
+			_ = d.wailsApp.GlobalShortcut.Register(normalizeWailsAccelerator(oldSc), func() {
+				d.StartScreenshot(false)
+			})
+		}
+		return fmt.Errorf("截图快捷键 %s 已被占用或无效: %w", newSc, err)
+	}
+	return nil
+}
+
+func (d *DesktopApp) ensureScreenshotWindow() *application.WebviewWindow {
+	if d.wailsApp == nil || d.shuttingDown.Load() {
+		return nil
+	}
+	d.mu.Lock()
+	if d.screenshotWin != nil {
+		win := d.screenshotWin
+		d.mu.Unlock()
+		return win
+	}
+	d.mu.Unlock()
+
+	win := d.wailsApp.Window.NewWithOptions(application.WebviewWindowOptions{
+		Name:             "screenshot",
+		Title:            "ClipGear Screenshot",
+		Width:            800,
+		Height:           600,
+		Frameless:        true,
+		AlwaysOnTop:      true,
+		Hidden:           true,
+		DisableResize:    true,
+		URL:              "/?view=screenshot",
+		BackgroundType:   application.BackgroundTypeTransparent,
+		BackgroundColour: application.NewRGBA(0, 0, 0, 0),
+		Mac: application.MacWindow{
+			WindowClass: application.MacWindowClassPanel,
+			PanelPreferences: application.MacPanelPreferences{
+				FloatingPanel: true,
+				NonActivating: true,
+			},
+			WindowLevel: application.MacWindowLevelPopUpMenu,
+			CollectionBehavior: application.MacWindowCollectionBehaviorCanJoinAllSpaces |
+				application.MacWindowCollectionBehaviorFullScreenAuxiliary |
+				application.MacWindowCollectionBehaviorTransient,
+		},
+		Windows: application.WindowsWindow{
+			HiddenOnTaskbar: true,
+			DisableMenu:     true,
+		},
+	})
+	win.RegisterHook(events.Common.WindowClosing, func(e *application.WindowEvent) {
+		d.HideScreenshotOverlay()
+		e.Cancel()
+	})
+	win.OnWindowEvent(events.Common.WindowLostFocus, func(_ *application.WindowEvent) {
+		if d.shuttingDown.Load() || time.Now().UnixMilli() < d.suppressScreenshotBlurUntil.Load() {
+			return
+		}
+		d.HideScreenshotOverlay()
+	})
+
+	d.mu.Lock()
+	d.screenshotWin = win
+	d.mu.Unlock()
+	return win
+}
+
+func (d *DesktopApp) HideScreenshotOverlay() {
+	if d.screenshotMgr != nil {
+		d.screenshotMgr.CancelSession("")
+	}
+	d.mu.Lock()
+	win := d.screenshotWin
+	d.mu.Unlock()
+	if win != nil {
+		win.Hide()
+	}
+	d.Emit("screenshot:cancelled", nil)
+}
+
+func (d *DesktopApp) TriggerScreenshotFromUI() error {
+	if d.cfgMgr != nil && !d.cfgMgr.Get().ScreenshotEnabled {
+		return errScreenshotDisabled
+	}
+	d.StartScreenshot(true)
+	return nil
+}
+
+func (d *DesktopApp) StartScreenshot(fromUI bool) {
+	if d.shuttingDown.Load() || d.screenshotMgr == nil {
+		return
+	}
+	if d.cfgMgr != nil && !d.cfgMgr.Get().ScreenshotEnabled {
+		return
+	}
+	if !d.screenshotStarting.CompareAndSwap(false, true) {
+		return
+	}
+
+	popupWasVisible := d.isPopupVisible()
+	if fromUI || popupWasVisible {
+		d.HidePopup()
+	}
+
+	go func() {
+		defer d.screenshotStarting.Store(false)
+
+		if !d.screenshotMgr.IsTrusted() {
+			msg := "请先在系统设置中授予屏幕录制权限（首次授权后需重启 ClipGear 生效）"
+			if d.wailsApp != nil {
+				application.InvokeAsync(func() {
+					d.OpenSettingsTab("general")
+					d.Emit("app:toast", map[string]any{"level": "warn", "message": msg})
+				})
+			} else {
+				d.OpenSettingsTab("general")
+				d.Emit("app:toast", map[string]any{"level": "warn", "message": msg})
+			}
+			return
+		}
+
+		if fromUI || popupWasVisible {
+			// 等待悬浮窗或托盘右键菜单淡出动画彻底结束，防止残影进入底图
+			time.Sleep(160 * time.Millisecond)
+		}
+
+		info, disp, err := d.screenshotMgr.StartSession()
+		if err != nil {
+			d.Emit("app:toast", map[string]any{"level": "error", "message": "截图失败: " + err.Error()})
+			return
+		}
+
+		showFn := func() {
+			if d.shuttingDown.Load() {
+				d.screenshotMgr.CancelSession(info.SessionID)
+				return
+			}
+			win := d.ensureScreenshotWindow()
+			if win == nil {
+				d.Emit("screenshot:session", info)
+				return
+			}
+			d.suppressScreenshotBlurUntil.Store(time.Now().Add(350 * time.Millisecond).UnixMilli())
+			win.SetPosition(disp.LogicalX, disp.LogicalY)
+			win.SetSize(disp.LogicalW, disp.LogicalH)
+			win.Show()
+			if d.capturer != nil {
+				if nw := win.NativeWindow(); nw != nil {
+					_ = d.capturer.ConfigureScreenshotWindow(uintptr(nw), disp)
+				}
+			}
+			win.Focus()
+			d.Emit("screenshot:session", info)
+		}
+
+		if d.wailsApp != nil {
+			application.InvokeAsync(showFn)
+		} else {
+			showFn()
+		}
+	}()
+}
+
+func (d *DesktopApp) RestartApp() error {
+	if err := spawnDetachedRelaunch(); err != nil {
+		return err
+	}
+	d.Quit()
+	return nil
 }
 
 func (d *DesktopApp) RebindGlobalShortcut(oldSc, newSc string) error {

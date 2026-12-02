@@ -5,6 +5,8 @@ import { isWindowsPlatform } from '../utils/shortcuts'
 defineProps<{
   modelValue: string
   paused: boolean
+  screenshotEnabled?: boolean
+  screenshotHint?: string
 }>()
 
 const isWin = isWindowsPlatform()
@@ -12,6 +14,7 @@ const isWin = isWindowsPlatform()
 const emit = defineEmits<{
   (e: 'update:modelValue', v: string): void
   (e: 'resume'): void
+  (e: 'startScreenshot'): void
   (e: 'openSettings'): void
 }>()
 
@@ -56,6 +59,28 @@ defineExpose({
       @click="emit('resume')"
     >
       已暂停
+    </button>
+
+    <button
+      v-if="screenshotEnabled"
+      type="button"
+      data-testid="popup-screenshot-btn"
+      :title="screenshotHint || '截图'"
+      class="p-1.5 rounded-lg text-neutral-500 hover:text-neutral-800 dark:hover:text-neutral-200 hover:bg-black/5 dark:hover:bg-white/10 transition-colors"
+      @click="emit('startScreenshot')"
+    >
+      <svg
+        class="w-3.5 h-3.5"
+        viewBox="0 0 16 16"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="1.5"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+      >
+        <path d="M4 1.8v9.2a1 1 0 0 0 1 1h9.2" />
+        <path d="M1.8 4H11a1 1 0 0 1 1 1v9.2" />
+      </svg>
     </button>
 
     <button

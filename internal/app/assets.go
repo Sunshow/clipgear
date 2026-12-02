@@ -15,6 +15,10 @@ const defaultAppIconSVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 
 </svg>`
 
 func NewLocalAssetMiddleware(blobs blob.Manager, next http.Handler) http.Handler {
+	return NewLocalAssetMiddlewareWithScreenshot(blobs, nil, next)
+}
+
+func NewLocalAssetMiddlewareWithScreenshot(blobs blob.Manager, screenshotMgr *ScreenshotManager, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasPrefix(r.URL.Path, "/local-assets/") {
 			if next != nil {
@@ -88,6 +92,13 @@ func NewLocalAssetMiddleware(blobs blob.Manager, next http.Handler) http.Handler
 			if r.Method != http.MethodHead {
 				_, _ = w.Write([]byte(defaultAppIconSVG))
 			}
+
+		case "screenshot":
+			if screenshotMgr == nil {
+				http.NotFound(w, r)
+				return
+			}
+			screenshotMgr.ServeAsset(w, r, key)
 
 		default:
 			http.Error(w, "unknown asset category", http.StatusBadRequest)

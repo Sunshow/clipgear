@@ -52,6 +52,11 @@ const CUSTOMIZABLE_SHORTCUTS: Array<{
     desc: '在任意应用中快速呼出或收起剪贴板悬浮窗',
   },
   {
+    field: 'screenshotShortcut',
+    label: '全局截图（可选）',
+    desc: '默认留空以免与常用办公软件冲突；需先在「通用」中启用截图功能',
+  },
+  {
     field: 'plainPasteShortcut',
     label: '纯文本粘贴选中项',
     desc: isWin
@@ -92,13 +97,14 @@ const BUILTIN_SHORTCUT_HINTS: Array<{ keys: string; label: string }> = isWin
       { keys: 'Esc', label: '退出编辑 / 预览 / 清空搜索 / 收起' },
     ]
 
-const appVersion = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.1.2'
+const appVersion = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.2.0'
 
 const activeTab = ref<SettingsTab>('general')
 const cfg = ref<AppConfig | null>(null)
 const stats = ref<StorageStats | null>(null)
 const recentApps = ref<SourceAppSummary[]>([])
 const axTrusted = ref(true)
+const scTrusted = ref(true)
 const shortcutError = ref('')
 const recordingField = ref<ShortcutField | null>(null)
 const customBundleInput = ref('')
@@ -134,6 +140,7 @@ const hasCustomShortcutChanges = computed(() => {
 function normalizeConfig(raw: AppConfig): AppConfig {
   return {
     ...withDefaultShortcuts(raw, isWin),
+    screenshotEnabled: Boolean(raw.screenshotEnabled),
     autoCheckUpdates: raw.autoCheckUpdates !== false,
     ignoredAppBundleIDs: Array.isArray(raw.ignoredAppBundleIDs)
       ? [...raw.ignoredAppBundleIDs]
@@ -228,6 +235,14 @@ async function loadAll() {
   if (myLoadSeq === loadSeq) {
     axTrusted.value = trusted
   }
+  if (loadedCfg.screenshotEnabled && !isWin && props.api.getScreenCaptureStatus) {
+    const scOk = await props.api.getScreenCaptureStatus().catch(() => false)
+    if (!unmounted && myLoadSeq === loadSeq) {
+      scTrusted.value = scOk
+    }
+  } else if (isWin && myLoadSeq === loadSeq) {
+    scTrusted.value = true
+  }
   if (myClipSeq === clipDataSeq) {
     stats.value = loadedStats
     recentApps.value = apps ?? []
@@ -299,6 +314,7 @@ function resetDefaultShortcuts() {
   if (!cfg.value) return
   recordingField.value = null
   cfg.value.globalShortcut = defaultShortcuts.globalShortcut
+  cfg.value.screenshotShortcut = defaultShortcuts.screenshotShortcut
   cfg.value.plainPasteShortcut = defaultShortcuts.plainPasteShortcut
   cfg.value.prevTabShortcut = defaultShortcuts.prevTabShortcut
   cfg.value.nextTabShortcut = defaultShortcuts.nextTabShortcut
@@ -360,6 +376,48 @@ async function onRequestAccessibility() {
     if (!unmounted) {
       axTrusted.value = ok
     }
+  } catch (err) {
+    reportError(err)
+  }
+}
+
+async function onToggleScreenshotEnabled() {
+  const ok = await saveConfig()
+  if (!ok || unmounted || !cfg.value?.screenshotEnabled || isWin) return
+  try {
+    if (props.api.getScreenCaptureStatus) {
+      const alreadyOk = await props.api.getScreenCaptureStatus()
+      if (unmounted) return
+      scTrusted.value = alreadyOk
+      if (alreadyOk) return
+    }
+    if (props.api.requestScreenCapturePermission) {
+      const granted = await props.api.requestScreenCapturePermission()
+      if (!unmounted) {
+        scTrusted.value = granted
+      }
+    }
+  } catch (err) {
+    reportError(err)
+  }
+}
+
+async function onRequestScreenCapture() {
+  if (!props.api.requestScreenCapturePermission) return
+  try {
+    const ok = await props.api.requestScreenCapturePermission()
+    if (!unmounted) {
+      scTrusted.value = ok
+    }
+  } catch (err) {
+    reportError(err)
+  }
+}
+
+async function onRestartApp() {
+  if (!props.api.restartApp) return
+  try {
+    await props.api.restartApp()
   } catch (err) {
     reportError(err)
   }
@@ -780,6 +838,67 @@ onUnmounted(() => {
           >
             前往系统设置授权
           </button>
+        </div>
+
+        <div
+          data-testid="screenshot-settings-card"
+          class="p-3 rounded-xl border border-black/10 dark:border-white/10 space-y-2.5"
+        >
+          <label class="flex items-start gap-2 cursor-pointer">
+            <input
+              v-model="cfg.screenshotEnabled"
+              data-testid="toggle-screenshot-enabled"
+              type="checkbox"
+              class="mt-0.5"
+              @change="onToggleScreenshotEnabled"
+            />
+            <div>
+              <div class="font-medium">启用应急截图功能</div>
+              <div class="text-neutral-500 mt-0.5">
+                开启后在主弹窗顶部与托盘右键菜单提供截图入口（支持框选、独立窗体与全屏，默认不占用全局快捷键）
+              </div>
+            </div>
+          </label>
+
+          <div
+            v-if="cfg.screenshotEnabled && !isWin"
+            data-testid="screencapture-permission-row"
+            class="pt-2 border-t border-black/8 dark:border-white/10 flex items-center justify-between gap-3"
+          >
+            <div class="min-w-0">
+              <div
+                class="font-medium"
+                :class="scTrusted ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'"
+              >
+                {{ scTrusted ? '屏幕录制权限已就绪' : '需要屏幕录制权限' }}
+              </div>
+              <div class="text-[11px] text-neutral-500 mt-0.5">
+                {{
+                  scTrusted
+                    ? '已支持全屏、区域框选及无遮挡独立窗体图层捕获'
+                    : 'macOS 首次勾选「屏幕录制」授权后，需重启 ClipGear 方可生效'
+                }}
+              </div>
+            </div>
+            <div v-if="!scTrusted" class="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                data-testid="request-screencapture-btn"
+                class="px-2.5 py-1.5 rounded-lg bg-blue-600 text-white"
+                @click="onRequestScreenCapture"
+              >
+                前往授权
+              </button>
+              <button
+                type="button"
+                data-testid="restart-for-screencapture-btn"
+                class="px-2.5 py-1.5 rounded-lg border border-black/15 dark:border-white/15 bg-white dark:bg-neutral-800 hover:bg-black/5 dark:hover:bg-white/10"
+                @click="onRestartApp"
+              >
+                立即重启
+              </button>
+            </div>
+          </div>
         </div>
       </section>
 

@@ -3,9 +3,13 @@ package platform
 import (
 	"context"
 	"errors"
+	"image"
+	"image/color"
 	"slices"
 	"strings"
 	"sync"
+
+	"clipgear/pkg/model"
 )
 
 type WrittenClipboard struct {
@@ -20,11 +24,18 @@ type MockPlatform struct {
 	current       RawSnapshot
 	frontmost     AppInfo
 	accessibility bool
+	screenCapture bool
 	secrets       map[string][]byte
-	LastWrite          WrittenClipboard
-	PasteCalls         int
-	SimulatedCmdV      bool
-	SettingsWindowOpen bool
+	mockDisplay   *CapturedDisplay
+	mockWindows   map[uint64]*CapturedWindow
+	LastWrite                  WrittenClipboard
+	PasteCalls                 int
+	SimulatedCmdV              bool
+	SettingsWindowOpen         bool
+	ScreenCaptureStatusChecks  int
+	ScreenCaptureRequestCalls  int
+	CaptureDisplayCalls        int
+	CaptureWindowCalls         int
 }
 
 var (
@@ -32,6 +43,7 @@ var (
 	_ AppDetector       = (*MockPlatform)(nil)
 	_ WindowIntegration = (*MockPlatform)(nil)
 	_ CredentialStore   = (*MockPlatform)(nil)
+	_ ScreenCapturer    = (*MockPlatform)(nil)
 )
 
 func NewMockPlatform() *MockPlatform {
@@ -39,7 +51,9 @@ func NewMockPlatform() *MockPlatform {
 		watchCh:       make(chan RawSnapshot, 32),
 		frontmost:     AppInfo{BundleID: "com.apple.Terminal", Name: "Terminal"},
 		accessibility: true,
+		screenCapture: true,
 		secrets:       make(map[string][]byte),
+		mockWindows:   make(map[uint64]*CapturedWindow),
 	}
 }
 
@@ -196,5 +210,95 @@ func (m *MockPlatform) DeleteSecret(account string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	delete(m.secrets, account)
+	return nil
+}
+
+func (m *MockPlatform) SetScreenCaptureTrusted(trusted bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.screenCapture = trusted
+}
+
+func (m *MockPlatform) SetMockDisplay(disp *CapturedDisplay) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.mockDisplay = disp
+}
+
+func (m *MockPlatform) SetMockWindow(win *CapturedWindow) {
+	if win == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.mockWindows == nil {
+		m.mockWindows = make(map[uint64]*CapturedWindow)
+	}
+	m.mockWindows[win.ID] = win
+}
+
+func (m *MockPlatform) IsScreenCaptureTrusted() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.ScreenCaptureStatusChecks++
+	return m.screenCapture
+}
+
+func (m *MockPlatform) RequestScreenCapturePermission() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.ScreenCaptureRequestCalls++
+	return m.screenCapture
+}
+
+func (m *MockPlatform) OpenScreenCaptureSettings() error {
+	return nil
+}
+
+func (m *MockPlatform) CaptureActiveDisplay() (*CapturedDisplay, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.CaptureDisplayCalls++
+	if !m.screenCapture {
+		return nil, errors.New("screen capture permission not granted")
+	}
+	if m.mockDisplay != nil {
+		return m.mockDisplay, nil
+	}
+	img := image.NewNRGBA(image.Rect(0, 0, 200, 120))
+	for y := 0; y < 120; y++ {
+		for x := 0; x < 200; x++ {
+			img.SetNRGBA(x, y, color.NRGBA{R: uint8(x % 256), G: uint8(y % 256), B: 160, A: 255})
+		}
+	}
+	return &CapturedDisplay{
+		LogicalX:    0,
+		LogicalY:    0,
+		LogicalW:    200,
+		LogicalH:    120,
+		PhysX:       0,
+		PhysY:       0,
+		ScaleFactor: 1.0,
+		Image:       img,
+		Windows: []model.ScreenshotWindowRect{
+			{ID: 101, AppName: "MockApp", Title: "Doc", X: 20, Y: 15, W: 100, H: 70},
+		},
+	}, nil
+}
+
+func (m *MockPlatform) CaptureWindow(windowID uint64) (*CapturedWindow, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.CaptureWindowCalls++
+	if !m.screenCapture {
+		return nil, errors.New("screen capture permission not granted")
+	}
+	if win, ok := m.mockWindows[windowID]; ok {
+		return win, nil
+	}
+	return nil, errors.New("window not found")
+}
+
+func (m *MockPlatform) ConfigureScreenshotWindow(_ uintptr, _ *CapturedDisplay) error {
 	return nil
 }

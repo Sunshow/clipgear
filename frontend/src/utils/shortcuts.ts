@@ -31,12 +31,14 @@ export function isPrimaryModifierOnly(
 
 export type ShortcutField =
   | 'globalShortcut'
+  | 'screenshotShortcut'
   | 'plainPasteShortcut'
   | 'prevTabShortcut'
   | 'nextTabShortcut'
 
 export const DEFAULT_SHORTCUTS: Record<ShortcutField, string> = {
   globalShortcut: 'Shift+Super+V',
+  screenshotShortcut: '',
   plainPasteShortcut: 'Super+Enter',
   prevTabShortcut: 'Shift+Super+[',
   nextTabShortcut: 'Shift+Super+]',
@@ -44,6 +46,7 @@ export const DEFAULT_SHORTCUTS: Record<ShortcutField, string> = {
 
 export const WINDOWS_DEFAULT_SHORTCUTS: Record<ShortcutField, string> = {
   globalShortcut: 'Alt+Shift+V',
+  screenshotShortcut: '',
   plainPasteShortcut: 'Ctrl+Enter',
   prevTabShortcut: 'Ctrl+Shift+[',
   nextTabShortcut: 'Ctrl+Shift+]',
@@ -57,6 +60,7 @@ export function getDefaultShortcuts(
 
 export const SHORTCUT_FIELD_LABELS: Record<ShortcutField, string> = {
   globalShortcut: '全局唤起弹窗',
+  screenshotShortcut: '全局截图',
   plainPasteShortcut: '纯文本粘贴',
   prevTabShortcut: '切换到左侧标签',
   nextTabShortcut: '切换到右侧标签',
@@ -363,7 +367,7 @@ export function formatShortcutDisplay(
 export function validateShortcutCandidate(
   field: ShortcutField,
   candidate: string,
-  currentCfg: Pick<AppConfig, ShortcutField>,
+  currentCfg: Partial<Pick<AppConfig, ShortcutField>>,
   isWin: boolean = isWindowsPlatform(),
 ): string | null {
   const canonical = canonicalizeShortcut(candidate)
@@ -377,7 +381,7 @@ export function validateShortcutCandidate(
     return `快捷键 ${formatShortcutDisplay(canonical, isWin)} 已被系统功能「${sysReserved}」保留`
   }
 
-  if (field !== 'globalShortcut') {
+  if (field !== 'globalShortcut' && field !== 'screenshotShortcut') {
     const popupReserved = popupMap[canonical]
     if (popupReserved) {
       return `快捷键 ${formatShortcutDisplay(canonical, isWin)} 已被弹窗内置功能「${popupReserved}」占用`
@@ -386,6 +390,7 @@ export function validateShortcutCandidate(
 
   const allFields: ShortcutField[] = [
     'globalShortcut',
+    'screenshotShortcut',
     'plainPasteShortcut',
     'prevTabShortcut',
     'nextTabShortcut',
@@ -403,12 +408,14 @@ export function validateShortcutCandidate(
 export function withDefaultShortcuts<T extends Partial<AppConfig>>(
   raw: T,
   isWin: boolean = isWindowsPlatform(),
-): T & Pick<AppConfig, ShortcutField> {
+): T & Required<Pick<AppConfig, ShortcutField>> {
   const defaults = getDefaultShortcuts(isWin)
   return {
     ...raw,
     globalShortcut:
       raw.globalShortcut === undefined ? defaults.globalShortcut : raw.globalShortcut,
+    screenshotShortcut:
+      raw.screenshotShortcut === undefined ? defaults.screenshotShortcut : raw.screenshotShortcut,
     plainPasteShortcut:
       raw.plainPasteShortcut === undefined
         ? defaults.plainPasteShortcut

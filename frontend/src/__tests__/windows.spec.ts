@@ -176,6 +176,7 @@ describe('Windows platform UI and shortcut adaptation', () => {
     const winDefaults = getDefaultShortcuts()
     expect(winDefaults).toEqual({
       globalShortcut: 'Alt+Shift+V',
+      screenshotShortcut: '',
       plainPasteShortcut: 'Ctrl+Enter',
       prevTabShortcut: 'Ctrl+Shift+[',
       nextTabShortcut: 'Ctrl+Shift+]',

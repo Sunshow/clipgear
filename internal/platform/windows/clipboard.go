@@ -43,6 +43,7 @@ var (
 	_ platform.AppDetector       = (*Adapter)(nil)
 	_ platform.WindowIntegration = (*Adapter)(nil)
 	_ platform.CredentialStore   = (*Adapter)(nil)
+	_ platform.ScreenCapturer    = (*Adapter)(nil)
 )
 
 func NewAdapter() *Adapter {

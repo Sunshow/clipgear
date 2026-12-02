@@ -19,6 +19,8 @@ type AppConfig struct {
 	PrevTabShortcut     string   `json:"prevTabShortcut"`
 	NextTabShortcut     string   `json:"nextTabShortcut"`
 	PlainPasteShortcut  string   `json:"plainPasteShortcut"`
+	ScreenshotEnabled   bool     `json:"screenshotEnabled"`
+	ScreenshotShortcut  string   `json:"screenshotShortcut"`
 	PopupPosition       string   `json:"popupPosition"`
 	LaunchAtLogin       bool     `json:"launchAtLogin"`
 	MoveToTopOnPaste    bool     `json:"moveToTopOnPaste"`
@@ -67,6 +69,8 @@ func DefaultConfigForOS(goos string) AppConfig {
 		PrevTabShortcut:    prevTabSc,
 		NextTabShortcut:    nextTabSc,
 		PlainPasteShortcut: plainPasteSc,
+		ScreenshotEnabled:  false,
+		ScreenshotShortcut: "",
 		PopupPosition:      "tray",
 		LaunchAtLogin:      false,
 		MoveToTopOnPaste:   true,
@@ -150,6 +154,7 @@ func normalizeConfig(c *AppConfig) {
 	c.PrevTabShortcut = strings.TrimSpace(c.PrevTabShortcut)
 	c.NextTabShortcut = strings.TrimSpace(c.NextTabShortcut)
 	c.PlainPasteShortcut = strings.TrimSpace(c.PlainPasteShortcut)
+	c.ScreenshotShortcut = strings.TrimSpace(c.ScreenshotShortcut)
 	if c.PopupPosition != "tray" && c.PopupPosition != "cursor" && c.PopupPosition != "center" {
 		c.PopupPosition = "tray"
 	}

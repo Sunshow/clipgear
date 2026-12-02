@@ -76,6 +76,7 @@ cd clipgear
 - **隐私与防循环保护**：自动跳过自身回写剪贴板事件，默认识别并忽略 1Password / Keychain / Bitwarden / KeePassXC 等密码管理器的敏感剪贴板标记（macOS `ConcealedType` / `TransientType` 与 Windows `ExcludeClipboardContentFromMonitorProcessing` / `CanIncludeInClipboardHistory` / `CanUploadToCloudClipboard`），支持按来源 App 黑名单过滤与托盘一键暂停记录。
 - **5~10 万级历史毫秒级检索**：SQLite WAL 读写连接池分离 + FTS5 `trigram` 索引（`>= 3` 字符走 FTS5 索引检索，`1~2` 字符走 `Limit + 1` 短词流式扫描），配合二进制 `/local-assets/*` 零 Base64 直出资源管线与虚拟滚动列表。
 - **零知识端到端加密跨平台同步（可选自托管）**：账号登录密码与端到端同步主密码完全分离；同步主密码仅在客户端内存经 `Argon2id` 派生密钥信封，剪贴板记录、收藏夹与图片均在本地使用 `XChaCha20-Poly1305` 加密且对象 ID 经 `HMAC-SHA256` 盲化后再上传，支持 **macOS <-> Windows 跨平台实时接力剪贴板**。
+- **按需启用的应急截图功能**：默认关闭且不申请任何屏幕录制权限、不预设默认快捷键（零冲突不抢键）；在「偏好设置 -> 通用」开启后，可在悬浮窗顶部与托盘右键菜单一键触发**基础框选、无遮挡独立窗体图层（macOS `ScreenCaptureKit` / Windows `PrintWindow`）与全屏截图**，支持 8 锚点微调并自动写入系统剪贴板与历史记录。
 - **内置性能基准自检**：在「偏好设置 -> 关于与更新」中支持一键生成 `50,000` / `100,000` 条混合仿真数据测算真实 P95 延迟，并支持无损一键清除压测数据（不影响真实用户记录）。
 - **版本更新检测与一键自动升级**：支持启动后及后台定期检测 GitHub Releases 最新正式版本（可在设置中开关），下载安装包时自动执行 `checksums.txt` SHA-256 完整性校验；macOS 自动完成 DMG 挂载、代码签名验证与 `.app` 原地替换重启，Windows 自动识别 NSIS 安装版静默覆盖升级与便携版 `.exe` 原地热替换重启。
 
@@ -234,12 +235,12 @@ ClipGear/
 仓库已配置 [.github/workflows/release.yml](.github/workflows/release.yml)，支持两种使用方式：
 
 1. **按需单独打出 Windows 安装包（无需打 Tag）**：
-   - 进入 GitHub 仓库 **Actions -> Release -> Run workflow**，将 `platform` 选择为 `windows`（或执行 `gh workflow run release.yml -f platform=windows -f version=0.1.2-dev`）。
+   - 进入 GitHub 仓库 **Actions -> Release -> Run workflow**，将 `platform` 选择为 `windows`（或执行 `gh workflow run release.yml -f platform=windows -f version=0.2.0-dev`）。
    - 构建完成后在运行页底部的 **Artifacts** 中下载 `ClipGear-<version>-windows`，内含 `x64` 与 `arm64` 两个架构的 `_setup.exe` 安装向导、`.zip` 免安装便携包以及 `checksums_windows.txt`。
 2. **推送 `v*` 标签自动发布双平台正式版 Release**：
    - 并行运行 macOS 与 Windows 前后端全量测试门禁，自动构建 **macOS (`arm64` / `x64` `.dmg`)** 与 **Windows (`x64` / `arm64` `_setup.exe` + `.zip`)** 全套安装包及合并后的 `checksums.txt` 并发布 GitHub Release：
 
 ```bash
-git tag v0.1.2
-git push origin v0.1.2
+git tag v0.2.0
+git push origin v0.2.0
 ```

@@ -84,11 +84,11 @@ func TestFileManager_DefaultsPersistenceAndSubscribe(t *testing.T) {
 	}
 
 	macDef := config.DefaultConfigForOS("darwin")
-	if macDef.GlobalShortcut != "Shift+Super+V" || macDef.PlainPasteShortcut != "Super+Enter" || macDef.PrevTabShortcut != "Shift+Super+[" || macDef.NextTabShortcut != "Shift+Super+]" {
+	if macDef.GlobalShortcut != "Shift+Super+V" || macDef.PlainPasteShortcut != "Super+Enter" || macDef.PrevTabShortcut != "Shift+Super+[" || macDef.NextTabShortcut != "Shift+Super+]" || macDef.ScreenshotEnabled || macDef.ScreenshotShortcut != "" {
 		t.Fatalf("unexpected darwin defaults: %+v", macDef)
 	}
 	winDef := config.DefaultConfigForOS("windows")
-	if winDef.GlobalShortcut != "Alt+Shift+V" || winDef.PlainPasteShortcut != "Ctrl+Enter" || winDef.PrevTabShortcut != "Ctrl+Shift+[" || winDef.NextTabShortcut != "Ctrl+Shift+]" {
+	if winDef.GlobalShortcut != "Alt+Shift+V" || winDef.PlainPasteShortcut != "Ctrl+Enter" || winDef.PrevTabShortcut != "Ctrl+Shift+[" || winDef.NextTabShortcut != "Ctrl+Shift+]" || winDef.ScreenshotEnabled || winDef.ScreenshotShortcut != "" {
 		t.Fatalf("unexpected windows defaults: %+v", winDef)
 	}
 

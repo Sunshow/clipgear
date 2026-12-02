@@ -3,8 +3,11 @@ package platform
 import (
 	"context"
 	"errors"
+	"image"
 	"net/url"
 	"strings"
+
+	"clipgear/pkg/model"
 )
 
 const SyncKeychainService = "com.sunshow.clipgear.sync"
@@ -63,6 +66,33 @@ type CredentialStore interface {
 	SetSecret(account string, secret []byte) error
 	GetSecret(account string) ([]byte, error)
 	DeleteSecret(account string) error
+}
+
+type CapturedDisplay struct {
+	LogicalX    int
+	LogicalY    int
+	LogicalW    int
+	LogicalH    int
+	PhysX       int
+	PhysY       int
+	ScaleFactor float64
+	Image       *image.NRGBA
+	Windows     []model.ScreenshotWindowRect
+}
+
+type CapturedWindow struct {
+	ID          uint64
+	ScaleFactor float64
+	Image       *image.NRGBA
+}
+
+type ScreenCapturer interface {
+	IsScreenCaptureTrusted() bool
+	RequestScreenCapturePermission() bool
+	OpenScreenCaptureSettings() error
+	CaptureActiveDisplay() (*CapturedDisplay, error)
+	CaptureWindow(windowID uint64) (*CapturedWindow, error)
+	ConfigureScreenshotWindow(nativeWindowPtr uintptr, display *CapturedDisplay) error
 }
 
 func NormalizeServerURL(serverURL string) string {

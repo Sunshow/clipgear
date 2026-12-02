@@ -178,22 +178,48 @@ func TestAssetMiddleware_Thumbs_CachedIcon_Methods_AndMissingAssets(t *testing.T
 }
 
 type mockWinCtrl struct {
-	mu          stdsync.Mutex
-	hideCount   int
-	openSetCnt  int
-	lastTab     string
-	pendingTab  string
-	ctxMenuOpen bool
-	quitCount   int
-	rebindErr   error
-	lastOldSc   string
-	lastNewSc   string
+	mu               stdsync.Mutex
+	hideCount        int
+	hideScreenshotCn int
+	triggerScCount   int
+	restartCount     int
+	openSetCnt       int
+	lastTab          string
+	pendingTab       string
+	ctxMenuOpen      bool
+	quitCount        int
+	rebindErr        error
+	rebindScErr      error
+	lastOldSc        string
+	lastNewSc        string
+	lastOldShotSc    string
+	lastNewShotSc    string
 }
 
 func (m *mockWinCtrl) HidePopup() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.hideCount++
+}
+
+func (m *mockWinCtrl) HideScreenshotOverlay() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.hideScreenshotCn++
+}
+
+func (m *mockWinCtrl) TriggerScreenshotFromUI() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.triggerScCount++
+	return nil
+}
+
+func (m *mockWinCtrl) RestartApp() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.restartCount++
+	return nil
 }
 
 func (m *mockWinCtrl) OpenSettings() {
@@ -232,6 +258,14 @@ func (m *mockWinCtrl) RebindGlobalShortcut(oldShortcut, newShortcut string) erro
 	m.lastOldSc = oldShortcut
 	m.lastNewSc = newShortcut
 	return m.rebindErr
+}
+
+func (m *mockWinCtrl) RebindScreenshotShortcut(oldShortcut, newShortcut string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.lastOldShotSc = oldShortcut
+	m.lastNewShotSc = newShortcut
+	return m.rebindScErr
 }
 
 func (m *mockWinCtrl) Quit() {

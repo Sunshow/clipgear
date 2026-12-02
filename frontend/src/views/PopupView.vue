@@ -41,6 +41,10 @@ const plainPasteHintLabel = computed(() => {
   const formatted = formatShortcutDisplay(effectiveShortcuts.value.plainPasteShortcut, isWin)
   return formatted || (isWin ? 'Shift+Enter' : '⇧↩')
 })
+const screenshotHintLabel = computed(() => {
+  const formatted = formatShortcutDisplay(effectiveShortcuts.value.screenshotShortcut, isWin)
+  return formatted ? `截图 (${formatted})` : '截图'
+})
 
 const statusCountLabel = computed(() => {
   if (state.totalCount.value === -1 && state.hasMore.value) {
@@ -335,6 +339,11 @@ async function onRequestAccessibility() {
 
 function onOpenSettings() {
   void props.api.openSettingsWindow().catch(reportError)
+}
+
+function onStartScreenshot() {
+  if (!props.api.startScreenshot) return
+  void props.api.startScreenshot().catch(reportError)
 }
 
 function onOpenSyncSettings() {
@@ -659,8 +668,11 @@ onUnmounted(() => {
       ref="searchBarRef"
       :model-value="state.keyword.value"
       :paused="Boolean(state.config.value?.pauseCapture)"
+      :screenshot-enabled="Boolean(state.config.value?.screenshotEnabled)"
+      :screenshot-hint="screenshotHintLabel"
       @update:model-value="state.setKeywordDebounced"
       @resume="onResumeCapture"
+      @start-screenshot="onStartScreenshot"
       @open-settings="onOpenSettings"
     />
 

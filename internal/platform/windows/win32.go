@@ -58,13 +58,24 @@ var (
 	procPrivateExtractIconsW     = modUser32.NewProc("PrivateExtractIconsW")
 	procDestroyIcon              = modUser32.NewProc("DestroyIcon")
 	procGetIconInfo              = modUser32.NewProc("GetIconInfo")
+	procGetDC                    = modUser32.NewProc("GetDC")
+	procReleaseDC                = modUser32.NewProc("ReleaseDC")
+	procEnumWindows              = modUser32.NewProc("EnumWindows")
+	procGetWindowRect            = modUser32.NewProc("GetWindowRect")
+	procGetWindowTextLengthW     = modUser32.NewProc("GetWindowTextLengthW")
+	procGetWindowTextW           = modUser32.NewProc("GetWindowTextW")
+	procGetClassNameW            = modUser32.NewProc("GetClassNameW")
+	procPrintWindow              = modUser32.NewProc("PrintWindow")
 
 	// GDI (gdi32)
-	procGetObjectW           = modGdi32.NewProc("GetObjectW")
-	procGetDIBits            = modGdi32.NewProc("GetDIBits")
-	procCreateCompatibleDC   = modGdi32.NewProc("CreateCompatibleDC")
-	procDeleteDC             = modGdi32.NewProc("DeleteDC")
-	procDeleteObject         = modGdi32.NewProc("DeleteObject")
+	procGetObjectW             = modGdi32.NewProc("GetObjectW")
+	procGetDIBits              = modGdi32.NewProc("GetDIBits")
+	procCreateCompatibleDC     = modGdi32.NewProc("CreateCompatibleDC")
+	procCreateCompatibleBitmap = modGdi32.NewProc("CreateCompatibleBitmap")
+	procSelectObject           = modGdi32.NewProc("SelectObject")
+	procBitBlt                 = modGdi32.NewProc("BitBlt")
+	procDeleteDC               = modGdi32.NewProc("DeleteDC")
+	procDeleteObject           = modGdi32.NewProc("DeleteObject")
 
 	// Shell (shell32)
 	procDragQueryFileW   = modShell32.NewProc("DragQueryFileW")
@@ -73,6 +84,7 @@ var (
 
 	// DWM & Shcore (dwmapi / shcore)
 	procDwmSetWindowAttribute = modDwmapi.NewProc("DwmSetWindowAttribute")
+	procDwmGetWindowAttribute = modDwmapi.NewProc("DwmGetWindowAttribute")
 	procGetDpiForMonitor      = modShcore.NewProc("GetDpiForMonitor")
 
 	// Credential Manager (advapi32)
@@ -105,13 +117,23 @@ const (
 	swpNoZOrder     = 0x0004
 	swpNoActivate   = 0x0010
 	swpFrameChanged = 0x0020
+	swpShowWindow   = 0x0040
 
-	gwlExStyle     = -20
-	wsExToolWindow = 0x00000080
-	wsExAppWindow  = 0x00040000
+	gwlExStyle      = -20
+	wsExTransparent = 0x00000020
+	wsExToolWindow  = 0x00000080
+	wsExAppWindow   = 0x00040000
+	wsExLayered     = 0x00080000
+	wsExNoActivate  = 0x08000000
 
+	dwmwaExtendedFrameBounds    = 9
+	dwmwaCloaked                = 14
 	dwmwaWindowCornerPreference = 33
 	dwmwcpRound                 = 2
+
+	srccopy             = 0x00CC0020
+	captureBlt          = 0x40000000
+	pwRenderFullContent = 0x00000002
 
 	monitorDefaultToNearest = 0x00000002
 	mdtEffectiveDPI         = 0

@@ -4,7 +4,7 @@ package darwin
 
 /*
 #cgo CFLAGS: -x objective-c
-#cgo LDFLAGS: -framework Cocoa -framework ApplicationServices -framework ServiceManagement
+#cgo LDFLAGS: -framework Cocoa -framework ApplicationServices -framework ServiceManagement -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo -framework CoreImage
 #include <stdlib.h>
 #include "bridge.h"
 */
@@ -27,6 +27,7 @@ var (
 	_ platform.ClipboardProvider = (*Adapter)(nil)
 	_ platform.AppDetector       = (*Adapter)(nil)
 	_ platform.WindowIntegration = (*Adapter)(nil)
+	_ platform.ScreenCapturer    = (*Adapter)(nil)
 )
 
 func NewAdapter() *Adapter {

@@ -60,6 +60,8 @@ export interface AppConfig {
   prevTabShortcut: string
   nextTabShortcut: string
   plainPasteShortcut: string
+  screenshotEnabled?: boolean
+  screenshotShortcut?: string
   popupPosition: 'tray' | 'cursor' | 'center'
   launchAtLogin: boolean
   moveToTopOnPaste: boolean
@@ -175,4 +177,40 @@ export interface UpdateStatus {
   canAutoInstall: boolean
   lastCheckedAt?: number
   lastError?: string
+}
+
+export interface ScreenshotWindowRect {
+  id: number
+  appName?: string
+  title?: string
+  x: number
+  y: number
+  w: number
+  h: number
+}
+
+export interface ScreenshotSessionInfo {
+  sessionId: string
+  displayUrl: string
+  pixelWidth: number
+  pixelHeight: number
+  scaleFactor: number
+  windows: ScreenshotWindowRect[]
+}
+
+export interface ScreenshotWindowLayerInfo {
+  windowId: number
+  layerUrl: string
+  pixelWidth: number
+  pixelHeight: number
+}
+
+export interface ScreenshotSelectionInput {
+  sessionId: string
+  mode: 'region' | 'window' | 'fullscreen'
+  windowId?: number
+  x: number
+  y: number
+  w: number
+  h: number
 }

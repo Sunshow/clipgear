@@ -309,6 +309,21 @@ int cg_is_window_visible(uintptr_t ns_window_ptr) {
     return vis;
 }
 
+uintptr_t cg_get_settings_window_number_if_open(void) {
+    __block uintptr_t winNum = 0;
+    run_on_main_sync(^{
+        @autoreleasepool {
+            if (gSettingsWindowOpen && gSettingsWindow != nil && [gSettingsWindow isVisible] && ![gSettingsWindow isMiniaturized]) {
+                NSInteger num = [gSettingsWindow windowNumber];
+                if (num > 0) {
+                    winNum = (uintptr_t)num;
+                }
+            }
+        }
+    });
+    return winNum;
+}
+
 void cg_set_settings_window_open(uintptr_t ns_window_ptr, int is_open) {
     run_on_main_sync(^{
         @autoreleasepool {

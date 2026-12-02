@@ -8,6 +8,9 @@ import type {
   ListQuery,
   ListResult,
   PasteMode,
+  ScreenshotSelectionInput,
+  ScreenshotSessionInfo,
+  ScreenshotWindowLayerInfo,
   SourceAppSummary,
   StorageStats,
   SyncAccountSwitchCheck,
@@ -66,6 +69,17 @@ export interface BackendAPI {
   downloadAndInstallUpdate?(): Promise<UpdateStatus>
   cancelUpdateDownload?(): Promise<UpdateStatus>
   openExternalURL?(url: string): Promise<void>
+  restartApp?(): Promise<void>
+  getScreenCaptureStatus?(): Promise<boolean>
+  requestScreenCapturePermission?(): Promise<boolean>
+  startScreenshot?(): Promise<void>
+  getActiveScreenshotSession?(): Promise<ScreenshotSessionInfo | null>
+  prepareScreenshotWindowLayer?(
+    sessionId: string,
+    windowId: number,
+  ): Promise<ScreenshotWindowLayerInfo>
+  finishScreenshot?(input: ScreenshotSelectionInput): Promise<void>
+  cancelScreenshot?(sessionId: string): Promise<void>
   onEvent(name: string, cb: (data: any) => void): () => void
 }
 
@@ -122,5 +136,15 @@ export const defaultBackendAPI: BackendAPI = {
   downloadAndInstallUpdate: () => Call.ByName(BINDING_PREFIX + 'DownloadAndInstallUpdate'),
   cancelUpdateDownload: () => Call.ByName(BINDING_PREFIX + 'CancelUpdateDownload'),
   openExternalURL: (url) => Call.ByName(BINDING_PREFIX + 'OpenExternalURL', url),
+  restartApp: () => Call.ByName(BINDING_PREFIX + 'RestartApp'),
+  getScreenCaptureStatus: () => Call.ByName(BINDING_PREFIX + 'GetScreenCaptureStatus'),
+  requestScreenCapturePermission: () =>
+    Call.ByName(BINDING_PREFIX + 'RequestScreenCapturePermission'),
+  startScreenshot: () => Call.ByName(BINDING_PREFIX + 'StartScreenshot'),
+  getActiveScreenshotSession: () => Call.ByName(BINDING_PREFIX + 'GetActiveScreenshotSession'),
+  prepareScreenshotWindowLayer: (sessionId, windowId) =>
+    Call.ByName(BINDING_PREFIX + 'PrepareScreenshotWindowLayer', sessionId, windowId),
+  finishScreenshot: (input) => Call.ByName(BINDING_PREFIX + 'FinishScreenshot', input),
+  cancelScreenshot: (sessionId) => Call.ByName(BINDING_PREFIX + 'CancelScreenshot', sessionId),
   onEvent: (name, cb) => Events.On(name, (ev: any) => cb(ev?.data ?? ev)),
 }

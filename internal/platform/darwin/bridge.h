@@ -100,4 +100,51 @@ int cg_keychain_set(const char *service, const char *account, const unsigned cha
 int cg_keychain_get(const char *service, const char *account, unsigned char **out_data, size_t *out_len);
 int cg_keychain_delete(const char *service, const char *account);
 
+typedef struct {
+    uint64_t window_id;
+    char *app_name;
+    char *title;
+    int x;
+    int y;
+    int w;
+    int h;
+} CGScreenshotWinEntry;
+
+typedef struct {
+    int ok;
+    char *err_msg;
+    int logical_x;
+    int logical_y;
+    int logical_w;
+    int logical_h;
+    double scale_factor;
+    int pixel_w;
+    int pixel_h;
+    unsigned char *nrgba_bytes;
+    size_t nrgba_len;
+    CGScreenshotWinEntry *windows;
+    size_t window_count;
+} CGCapturedDisplayResult;
+
+typedef struct {
+    int ok;
+    char *err_msg;
+    uint64_t window_id;
+    double scale_factor;
+    int pixel_w;
+    int pixel_h;
+    unsigned char *nrgba_bytes;
+    size_t nrgba_len;
+} CGCapturedWindowResult;
+
+int cg_is_screen_capture_trusted(void);
+int cg_request_screen_capture_permission(void);
+void cg_open_screen_capture_settings(void);
+CGCapturedDisplayResult cg_capture_active_display(void);
+void cg_free_captured_display(CGCapturedDisplayResult res);
+CGCapturedWindowResult cg_capture_window(uint64_t window_id);
+void cg_free_captured_window(CGCapturedWindowResult res);
+void cg_configure_screenshot_window(uintptr_t ns_window_ptr, int logical_x, int logical_y, int logical_w, int logical_h);
+uintptr_t cg_get_settings_window_number_if_open(void);
+
 #endif
