@@ -95,6 +95,11 @@ type ScreenCapturer interface {
 	ConfigureScreenshotWindow(nativeWindowPtr uintptr, display *CapturedDisplay) error
 }
 
+type InputSourceManager interface {
+	ListInputSources() ([]model.InputSourceInfo, error)
+	SelectInputSource(nativeWindowPtr uintptr, sourceID string) error
+}
+
 func NormalizeServerURL(serverURL string) string {
 	s := strings.TrimSpace(serverURL)
 	if s == "" {

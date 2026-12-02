@@ -16,6 +16,7 @@ import {
 import type {
   AppConfig,
   BenchmarkReport,
+  InputSourceInfo,
   SourceAppSummary,
   StorageStats,
   UpdateStatus,
@@ -97,12 +98,13 @@ const BUILTIN_SHORTCUT_HINTS: Array<{ keys: string; label: string }> = isWin
       { keys: 'Esc', label: '退出编辑 / 预览 / 清空搜索 / 收起' },
     ]
 
-const appVersion = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.2.0'
+const appVersion = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.2.1'
 
 const activeTab = ref<SettingsTab>('general')
 const cfg = ref<AppConfig | null>(null)
 const stats = ref<StorageStats | null>(null)
 const recentApps = ref<SourceAppSummary[]>([])
+const inputSources = ref<InputSourceInfo[]>([])
 const axTrusted = ref(true)
 const scTrusted = ref(true)
 const shortcutError = ref('')
@@ -141,6 +143,8 @@ function normalizeConfig(raw: AppConfig): AppConfig {
   return {
     ...withDefaultShortcuts(raw, isWin),
     screenshotEnabled: Boolean(raw.screenshotEnabled),
+    forcePopupInputSource: Boolean(raw.forcePopupInputSource),
+    popupInputSourceId: raw.popupInputSourceId ?? '',
     autoCheckUpdates: raw.autoCheckUpdates !== false,
     ignoredAppBundleIDs: Array.isArray(raw.ignoredAppBundleIDs)
       ? [...raw.ignoredAppBundleIDs]
@@ -221,12 +225,13 @@ async function loadAll() {
   const myLoadSeq = ++loadSeq
   const myClipSeq = ++clipDataSeq
   const myUpdSeq = ++updateSeq
-  const [loadedCfg, trusted, loadedStats, apps, loadedUpdate] = await Promise.all([
+  const [loadedCfg, trusted, loadedStats, apps, loadedUpdate, loadedInputs] = await Promise.all([
     props.api.getConfig(),
     props.api.getAccessibilityStatus(),
     props.api.getStorageStats(),
     props.api.listRecentSourceApps(),
     props.api.getUpdateStatus ? props.api.getUpdateStatus().catch(() => null) : Promise.resolve(null),
+    props.api.listInputSources ? props.api.listInputSources().catch(() => []) : Promise.resolve([]),
   ])
   if (unmounted) return
   if (myCfgSeq === cfgSeq) {
@@ -234,6 +239,7 @@ async function loadAll() {
   }
   if (myLoadSeq === loadSeq) {
     axTrusted.value = trusted
+    inputSources.value = Array.isArray(loadedInputs) ? loadedInputs : []
   }
   if (loadedCfg.screenshotEnabled && !isWin && props.api.getScreenCaptureStatus) {
     const scOk = await props.api.getScreenCaptureStatus().catch(() => false)
@@ -421,6 +427,29 @@ async function onRestartApp() {
   } catch (err) {
     reportError(err)
   }
+}
+
+const hasSavedMissingInputSource = computed(() => {
+  const curId = cfg.value?.popupInputSourceId
+  if (!curId) return false
+  return !inputSources.value.some((s) => s.id === curId)
+})
+
+async function onToggleForceInputSource() {
+  if (!cfg.value) return
+  if (cfg.value.forcePopupInputSource) {
+    if (props.api.listInputSources) {
+      const latest = await props.api.listInputSources().catch(() => inputSources.value)
+      if (!unmounted && Array.isArray(latest)) {
+        inputSources.value = latest
+      }
+    }
+    if (!cfg.value.popupInputSourceId && inputSources.value.length > 0) {
+      const preferred = inputSources.value.find((s) => s.isAscii) ?? inputSources.value[0]
+      cfg.value.popupInputSourceId = preferred.id
+    }
+  }
+  await saveConfig()
 }
 
 async function onRunMaintenance() {
@@ -817,6 +846,55 @@ onUnmounted(() => {
           <input v-model="cfg.moveToTopOnPaste" type="checkbox" @change="saveConfig" />
           <span>粘贴历史记录后将其移至列表顶部</span>
         </label>
+
+        <div
+          data-testid="input-source-settings-card"
+          class="p-3 rounded-xl border border-black/10 dark:border-white/10 space-y-2.5"
+        >
+          <label class="flex items-start gap-2 cursor-pointer">
+            <input
+              v-model="cfg.forcePopupInputSource"
+              data-testid="toggle-force-input-source"
+              type="checkbox"
+              class="mt-0.5"
+              @change="onToggleForceInputSource"
+            />
+            <div>
+              <div class="font-medium">唤醒主窗口时强制切换至指定输入法</div>
+              <div class="text-neutral-500 mt-0.5">
+                默认关闭；开启后每次唤起悬浮窗会自动切换至所选输入法（例如固定英文以便快捷键与字母检索）
+              </div>
+            </div>
+          </label>
+
+          <div
+            v-if="cfg.forcePopupInputSource"
+            class="pt-2 border-t border-black/8 dark:border-white/10 flex items-center justify-between gap-3"
+          >
+            <label class="text-neutral-600 dark:text-neutral-300 shrink-0">目标输入法</label>
+            <select
+              v-model="cfg.popupInputSourceId"
+              data-testid="select-popup-input-source"
+              class="min-w-[200px] max-w-[300px] px-2.5 py-1.5 rounded-lg border border-black/15 dark:border-white/15 bg-white dark:bg-neutral-800"
+              @change="saveConfig"
+            >
+              <option value="" disabled>请选择输入法...</option>
+              <option
+                v-for="src in inputSources"
+                :key="src.id"
+                :value="src.id"
+              >
+                {{ src.name }}
+              </option>
+              <option
+                v-if="hasSavedMissingInputSource"
+                :value="cfg.popupInputSourceId"
+              >
+                {{ cfg.popupInputSourceId }} (当前未启用)
+              </option>
+            </select>
+          </div>
+        </div>
 
         <div class="p-3 rounded-xl border border-black/10 dark:border-white/10 flex items-center justify-between">
           <div>

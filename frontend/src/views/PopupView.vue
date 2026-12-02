@@ -338,19 +338,23 @@ async function onRequestAccessibility() {
 }
 
 function onOpenSettings() {
+  searchBarRef.value?.blur()
   void props.api.openSettingsWindow().catch(reportError)
 }
 
 function onStartScreenshot() {
   if (!props.api.startScreenshot) return
+  searchBarRef.value?.blur()
   void props.api.startScreenshot().catch(reportError)
 }
 
 function onOpenSyncSettings() {
+  searchBarRef.value?.blur()
   void props.api.openSettingsTab('sync').catch(reportError)
 }
 
 function onOpenUpdateSettings() {
+  searchBarRef.value?.blur()
   void props.api.openSettingsTab('about').catch(reportError)
 }
 
@@ -589,6 +593,9 @@ onMounted(async () => {
     props.api.onEvent('popup:shown', (data: any) => {
       if (unmounted) return
       closeContextMenu()
+      if (state.keyword.value === '') {
+        searchBarRef.value?.blur()
+      }
       if (state.previewDetail.value) {
         void state.togglePreview().catch(reportError)
       } else {
@@ -713,6 +720,7 @@ onUnmounted(() => {
           :title="syncStatus?.lastError || syncBadgeInfo.label"
           class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md transition-colors hover:bg-black/5 dark:hover:bg-white/10 truncate"
           :class="syncBadgeInfo.colorClass"
+          @mousedown.prevent
           @click="onOpenSyncSettings"
         >
           <!-- 旋转同步指示 -->
@@ -790,6 +798,7 @@ onUnmounted(() => {
           type="button"
           data-testid="popup-update-badge"
           class="px-1.5 py-0.5 rounded-md bg-blue-500/12 text-blue-600 dark:text-blue-400 hover:bg-blue-500/20 font-medium transition-colors"
+          @mousedown.prevent
           @click="onOpenUpdateSettings"
         >
           {{ popupUpdateLabel }}
@@ -798,6 +807,7 @@ onUnmounted(() => {
           v-if="!state.accessibilityTrusted.value"
           type="button"
           class="shrink-0 text-blue-600 dark:text-blue-400 hover:underline"
+          @mousedown.prevent
           @click="onRequestAccessibility"
         >
           开启自动粘贴权限

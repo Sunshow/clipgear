@@ -106,6 +106,10 @@ function createMockAPI(initialCfg: Partial<AppConfig> = {}) {
     setContextMenuOpen: vi.fn(async () => {}),
     quitApp: vi.fn(async () => {}),
     restartApp: vi.fn(async () => {}),
+    listInputSources: vi.fn(async () => [
+      { id: 'com.apple.inputmethod.SCIM.ITABC', name: '简体拼音', isAscii: false },
+      { id: 'com.apple.keylayout.ABC', name: 'ABC', isAscii: true },
+    ]),
     getSyncStatus: vi.fn(async () => ({
       state: 'disabled' as const,
       enabled: false,
@@ -337,5 +341,62 @@ describe('Screenshot Feature (Opt-in Permission, Entry Points & Overlay)', () =>
     })
 
     sub.unmount()
+  })
+
+  it('prevents SearchBar focus race on button click and supports opt-in wakeup input source selection', async () => {
+    setPlatformOverrideForTest('darwin')
+    const { api, emit } = createMockAPI()
+
+    // 1. 搜索框聚焦状态下点击设置按钮：mousedown 阻止默认失焦竞态，单次点击直接触发打开设置
+    const popup = mount(PopupView, { props: { api }, attachTo: document.body })
+    await flushPromises()
+
+    const searchInput = popup.get('input[placeholder="Type to Search..."]')
+    ;(searchInput.element as HTMLInputElement).focus()
+    expect(document.activeElement).toBe(searchInput.element)
+
+    const settingsBtn = popup.findAll('button').find((b) => b.text().includes('⚙️'))!
+    const mdEvent = new MouseEvent('mousedown', { bubbles: true, cancelable: true })
+    settingsBtn.element.dispatchEvent(mdEvent)
+    expect(mdEvent.defaultPrevented).toBe(true)
+
+    await settingsBtn.trigger('click')
+    expect(api.openSettingsWindow).toHaveBeenCalledTimes(1)
+
+    // 再次唤起且搜索词为空时，主动清理残留搜索框焦点以避免意外激活中文输入法气泡
+    ;(searchInput.element as HTMLInputElement).focus()
+    emit('popup:shown', { accessibilityTrusted: true })
+    await flushPromises()
+    expect(document.activeElement).not.toBe(searchInput.element)
+    popup.unmount()
+
+    // 2. 偏好设置「通用」：唤醒强制输入法默认关闭，开启后自动预选首个 ASCII 输入法并支持切换指定输入法
+    const settings = mount(SettingsView, { props: { api } })
+    await flushPromises()
+
+    expect(settings.find('[data-testid="select-popup-input-source"]').exists()).toBe(false)
+    const forceToggle = settings.get('[data-testid="toggle-force-input-source"]')
+    await forceToggle.setValue(true)
+    await flushPromises()
+
+    const selectEl = settings.get('[data-testid="select-popup-input-source"]')
+    expect((selectEl.element as HTMLSelectElement).value).toBe('com.apple.keylayout.ABC')
+    expect(api.updateConfig).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        forcePopupInputSource: true,
+        popupInputSourceId: 'com.apple.keylayout.ABC',
+      }),
+    )
+
+    await selectEl.setValue('com.apple.inputmethod.SCIM.ITABC')
+    await flushPromises()
+    expect(api.updateConfig).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        forcePopupInputSource: true,
+        popupInputSourceId: 'com.apple.inputmethod.SCIM.ITABC',
+      }),
+    )
+
+    settings.unmount()
   })
 })

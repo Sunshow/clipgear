@@ -36,14 +36,18 @@ type MockPlatform struct {
 	ScreenCaptureRequestCalls  int
 	CaptureDisplayCalls        int
 	CaptureWindowCalls         int
+	InputSources               []model.InputSourceInfo
+	LastSelectedInputSourceID  string
+	SelectInputSourceCalls     int
 }
 
 var (
-	_ ClipboardProvider = (*MockPlatform)(nil)
-	_ AppDetector       = (*MockPlatform)(nil)
-	_ WindowIntegration = (*MockPlatform)(nil)
-	_ CredentialStore   = (*MockPlatform)(nil)
-	_ ScreenCapturer    = (*MockPlatform)(nil)
+	_ ClipboardProvider  = (*MockPlatform)(nil)
+	_ AppDetector        = (*MockPlatform)(nil)
+	_ WindowIntegration  = (*MockPlatform)(nil)
+	_ CredentialStore    = (*MockPlatform)(nil)
+	_ ScreenCapturer     = (*MockPlatform)(nil)
+	_ InputSourceManager = (*MockPlatform)(nil)
 )
 
 func NewMockPlatform() *MockPlatform {
@@ -54,6 +58,10 @@ func NewMockPlatform() *MockPlatform {
 		screenCapture: true,
 		secrets:       make(map[string][]byte),
 		mockWindows:   make(map[uint64]*CapturedWindow),
+		InputSources: []model.InputSourceInfo{
+			{ID: "com.apple.keylayout.ABC", Name: "ABC", IsASCII: true},
+			{ID: "com.apple.inputmethod.SCIM.ITABC", Name: "简体拼音", IsASCII: false},
+		},
 	}
 }
 
@@ -300,5 +308,19 @@ func (m *MockPlatform) CaptureWindow(windowID uint64) (*CapturedWindow, error) {
 }
 
 func (m *MockPlatform) ConfigureScreenshotWindow(_ uintptr, _ *CapturedDisplay) error {
+	return nil
+}
+
+func (m *MockPlatform) ListInputSources() ([]model.InputSourceInfo, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.Clone(m.InputSources), nil
+}
+
+func (m *MockPlatform) SelectInputSource(_ uintptr, sourceID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.SelectInputSourceCalls++
+	m.LastSelectedInputSourceID = sourceID
 	return nil
 }

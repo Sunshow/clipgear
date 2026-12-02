@@ -730,6 +730,7 @@ void cg_configure_screenshot_window(uintptr_t ns_window_ptr, int logical_x, int 
             [win setOpaque:NO];
             [win setBackgroundColor:[NSColor clearColor]];
             [win setHasShadow:NO];
+            [win setMovableByWindowBackground:NO];
             [win setLevel:NSScreenSaverWindowLevel];
             [win setCollectionBehavior:
                 NSWindowCollectionBehaviorCanJoinAllSpaces |

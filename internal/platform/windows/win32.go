@@ -17,6 +17,7 @@ var (
 	modShcore   = xwin.NewLazySystemDLL("shcore.dll")
 	modAdvapi32 = xwin.NewLazySystemDLL("advapi32.dll")
 	modVersion  = xwin.NewLazySystemDLL("version.dll")
+	modImm32    = xwin.NewLazySystemDLL("imm32.dll")
 
 	// Clipboard (user32)
 	procGetClipboardSequenceNumber = modUser32.NewProc("GetClipboardSequenceNumber")
@@ -66,6 +67,20 @@ var (
 	procGetWindowTextW           = modUser32.NewProc("GetWindowTextW")
 	procGetClassNameW            = modUser32.NewProc("GetClassNameW")
 	procPrintWindow              = modUser32.NewProc("PrintWindow")
+	procGetKeyboardLayoutList    = modUser32.NewProc("GetKeyboardLayoutList")
+	procActivateKeyboardLayout   = modUser32.NewProc("ActivateKeyboardLayout")
+	procPostMessageW             = modUser32.NewProc("PostMessageW")
+	procSendMessageTimeoutW      = modUser32.NewProc("SendMessageTimeoutW")
+
+	// Kernel32 locale
+	procGetLocaleInfoW = modKernel32.NewProc("GetLocaleInfoW")
+
+	// IMM32 (imm32)
+	procImmGetContext          = modImm32.NewProc("ImmGetContext")
+	procImmReleaseContext      = modImm32.NewProc("ImmReleaseContext")
+	procImmSetOpenStatus       = modImm32.NewProc("ImmSetOpenStatus")
+	procImmSetConversionStatus = modImm32.NewProc("ImmSetConversionStatus")
+	procImmGetDefaultIMEWnd    = modImm32.NewProc("ImmGetDefaultIMEWnd")
 
 	// GDI (gdi32)
 	procGetObjectW             = modGdi32.NewProc("GetObjectW")

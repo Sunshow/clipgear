@@ -474,6 +474,13 @@ func (b *ClipGearBinding) RestartApp() error {
 	return b.winCtrl.RestartApp()
 }
 
+func (b *ClipGearBinding) ListInputSources() ([]model.InputSourceInfo, error) {
+	if imMgr, ok := b.winInt.(platform.InputSourceManager); ok {
+		return imMgr.ListInputSources()
+	}
+	return []model.InputSourceInfo{}, nil
+}
+
 func (b *ClipGearBinding) GetScreenCaptureStatus() bool {
 	if b.screenshotMgr == nil {
 		return false

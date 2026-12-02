@@ -114,6 +114,7 @@ onUnmounted(() => window.removeEventListener('click', closeColMenu))
           ? 'bg-blue-500/15 text-blue-600 dark:text-blue-400 font-medium'
           : 'text-neutral-600 dark:text-neutral-400 hover:bg-black/5 dark:hover:bg-white/8'
       "
+      @mousedown.prevent
       @click="emit('selectBuiltin', tab.key)"
     >
       {{ tab.label }}
@@ -144,6 +145,7 @@ onUnmounted(() => window.removeEventListener('click', closeColMenu))
             ? 'bg-blue-500/15 text-blue-600 dark:text-blue-400 font-medium'
             : 'text-neutral-600 dark:text-neutral-400 hover:bg-black/5 dark:hover:bg-white/8'
         "
+        @mousedown.prevent
         @click="emit('selectCollection', col.id)"
         @contextmenu.prevent.stop="openColMenu(col, $event)"
       >
@@ -193,6 +195,7 @@ onUnmounted(() => window.removeEventListener('click', closeColMenu))
       type="button"
       title="新建收藏分组"
       class="px-1.5 py-0.5 rounded-md text-neutral-500 hover:bg-black/5 dark:hover:bg-white/8"
+      @mousedown.prevent
       @click="startCreate"
     >
       +

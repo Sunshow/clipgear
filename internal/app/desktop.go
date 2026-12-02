@@ -1026,12 +1026,19 @@ func (d *DesktopApp) showPopupInternal(fromTrayClick bool) {
 			setPos(x, y)
 		}
 	}
+	var nwPtr uintptr
 	if d.popupWin != nil {
 		if nw := d.popupWin.NativeWindow(); nw != nil {
-			_ = d.winInt.ConfigureFloatingPanel(uintptr(nw))
+			nwPtr = uintptr(nw)
+			_ = d.winInt.ConfigureFloatingPanel(nwPtr)
 		}
 		d.popupWin.Show()
 		d.popupWin.Focus()
+	}
+	if cfg.ForcePopupInputSource && cfg.PopupInputSourceID != "" {
+		if imMgr, ok := d.winInt.(platform.InputSourceManager); ok {
+			_ = imMgr.SelectInputSource(nwPtr, cfg.PopupInputSourceID)
+		}
 	}
 	d.Emit("popup:shown", map[string]any{
 		"accessibilityTrusted": d.winInt.IsAccessibilityTrusted(false),

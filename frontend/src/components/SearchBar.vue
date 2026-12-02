@@ -21,6 +21,7 @@ const emit = defineEmits<{
 const inputEl = ref<HTMLInputElement | null>(null)
 defineExpose({
   focus: () => inputEl.value?.focus(),
+  blur: () => inputEl.value?.blur(),
   isFocused: () => document.activeElement === inputEl.value,
 })
 </script>
@@ -45,6 +46,7 @@ defineExpose({
         v-if="modelValue"
         type="button"
         class="absolute right-2 top-1/2 -translate-y-1/2 text-[11px] text-neutral-400 hover:text-neutral-600"
+        @mousedown.prevent
         @click="emit('update:modelValue', '')"
       >
         ✕
@@ -56,6 +58,7 @@ defineExpose({
       type="button"
       title="点击恢复剪贴板记录"
       class="px-2 py-1 text-[11px] font-medium rounded-md bg-amber-500/15 text-amber-600 dark:text-amber-400"
+      @mousedown.prevent
       @click="emit('resume')"
     >
       已暂停
@@ -67,6 +70,7 @@ defineExpose({
       data-testid="popup-screenshot-btn"
       :title="screenshotHint || '截图'"
       class="p-1.5 rounded-lg text-neutral-500 hover:text-neutral-800 dark:hover:text-neutral-200 hover:bg-black/5 dark:hover:bg-white/10 transition-colors"
+      @mousedown.prevent
       @click="emit('startScreenshot')"
     >
       <svg
@@ -87,6 +91,7 @@ defineExpose({
       type="button"
       :title="isWin ? '偏好设置 (Ctrl+,)' : '偏好设置 (⌘,)'"
       class="p-1.5 rounded-lg text-neutral-500 hover:bg-black/5 dark:hover:bg-white/10"
+      @mousedown.prevent
       @click="emit('openSettings')"
     >
       ⚙️

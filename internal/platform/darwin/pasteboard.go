@@ -4,7 +4,7 @@ package darwin
 
 /*
 #cgo CFLAGS: -x objective-c
-#cgo LDFLAGS: -framework Cocoa -framework ApplicationServices -framework ServiceManagement -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo -framework CoreImage
+#cgo LDFLAGS: -framework Cocoa -framework Carbon -framework ApplicationServices -framework ServiceManagement -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo -framework CoreImage
 #include <stdlib.h>
 #include "bridge.h"
 */
@@ -24,10 +24,11 @@ import (
 type Adapter struct{}
 
 var (
-	_ platform.ClipboardProvider = (*Adapter)(nil)
-	_ platform.AppDetector       = (*Adapter)(nil)
-	_ platform.WindowIntegration = (*Adapter)(nil)
-	_ platform.ScreenCapturer    = (*Adapter)(nil)
+	_ platform.ClipboardProvider  = (*Adapter)(nil)
+	_ platform.AppDetector        = (*Adapter)(nil)
+	_ platform.WindowIntegration  = (*Adapter)(nil)
+	_ platform.ScreenCapturer     = (*Adapter)(nil)
+	_ platform.InputSourceManager = (*Adapter)(nil)
 )
 
 func NewAdapter() *Adapter {

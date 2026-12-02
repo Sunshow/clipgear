@@ -147,4 +147,19 @@ void cg_free_captured_window(CGCapturedWindowResult res);
 void cg_configure_screenshot_window(uintptr_t ns_window_ptr, int logical_x, int logical_y, int logical_w, int logical_h);
 uintptr_t cg_get_settings_window_number_if_open(void);
 
+typedef struct {
+    char *source_id;
+    char *name;
+    int is_ascii;
+} CGInputSourceEntry;
+
+typedef struct {
+    CGInputSourceEntry *items;
+    size_t count;
+} CGInputSourceList;
+
+CGInputSourceList cg_list_input_sources(void);
+void cg_free_input_sources(CGInputSourceList list);
+int cg_select_input_source(const char *source_id);
+
 #endif

@@ -283,6 +283,7 @@ void cg_configure_floating_panel(uintptr_t ns_window_ptr) {
     run_on_main_sync(^{
         @autoreleasepool {
             NSWindow *win = (NSWindow *)ns_window_ptr;
+            [win setMovableByWindowBackground:NO];
             [win setLevel:NSPopUpMenuWindowLevel];
             [win setCollectionBehavior:
                 NSWindowCollectionBehaviorCanJoinAllSpaces |
@@ -292,6 +293,7 @@ void cg_configure_floating_panel(uintptr_t ns_window_ptr) {
                 NSPanel *panel = (NSPanel *)win;
                 [panel setFloatingPanel:YES];
                 [panel setHidesOnDeactivate:NO];
+                [panel setBecomesKeyOnlyIfNeeded:NO];
             }
         }
     });

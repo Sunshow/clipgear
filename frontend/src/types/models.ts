@@ -62,6 +62,8 @@ export interface AppConfig {
   plainPasteShortcut: string
   screenshotEnabled?: boolean
   screenshotShortcut?: string
+  forcePopupInputSource?: boolean
+  popupInputSourceId?: string
   popupPosition: 'tray' | 'cursor' | 'center'
   launchAtLogin: boolean
   moveToTopOnPaste: boolean
@@ -213,4 +215,10 @@ export interface ScreenshotSelectionInput {
   y: number
   w: number
   h: number
+}
+
+export interface InputSourceInfo {
+  id: string
+  name: string
+  isAscii?: boolean
 }

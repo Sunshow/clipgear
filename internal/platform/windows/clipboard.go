@@ -39,11 +39,12 @@ type Adapter struct {
 }
 
 var (
-	_ platform.ClipboardProvider = (*Adapter)(nil)
-	_ platform.AppDetector       = (*Adapter)(nil)
-	_ platform.WindowIntegration = (*Adapter)(nil)
-	_ platform.CredentialStore   = (*Adapter)(nil)
-	_ platform.ScreenCapturer    = (*Adapter)(nil)
+	_ platform.ClipboardProvider  = (*Adapter)(nil)
+	_ platform.AppDetector        = (*Adapter)(nil)
+	_ platform.WindowIntegration  = (*Adapter)(nil)
+	_ platform.CredentialStore    = (*Adapter)(nil)
+	_ platform.ScreenCapturer     = (*Adapter)(nil)
+	_ platform.InputSourceManager = (*Adapter)(nil)
 )
 
 func NewAdapter() *Adapter {

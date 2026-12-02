@@ -5,6 +5,7 @@ import type {
   ClipItemDetail,
   Collection,
   DeviceInfo,
+  InputSourceInfo,
   ListQuery,
   ListResult,
   PasteMode,
@@ -70,6 +71,7 @@ export interface BackendAPI {
   cancelUpdateDownload?(): Promise<UpdateStatus>
   openExternalURL?(url: string): Promise<void>
   restartApp?(): Promise<void>
+  listInputSources?(): Promise<InputSourceInfo[]>
   getScreenCaptureStatus?(): Promise<boolean>
   requestScreenCapturePermission?(): Promise<boolean>
   startScreenshot?(): Promise<void>
@@ -137,6 +139,7 @@ export const defaultBackendAPI: BackendAPI = {
   cancelUpdateDownload: () => Call.ByName(BINDING_PREFIX + 'CancelUpdateDownload'),
   openExternalURL: (url) => Call.ByName(BINDING_PREFIX + 'OpenExternalURL', url),
   restartApp: () => Call.ByName(BINDING_PREFIX + 'RestartApp'),
+  listInputSources: () => Call.ByName(BINDING_PREFIX + 'ListInputSources'),
   getScreenCaptureStatus: () => Call.ByName(BINDING_PREFIX + 'GetScreenCaptureStatus'),
   requestScreenCapturePermission: () =>
     Call.ByName(BINDING_PREFIX + 'RequestScreenCapturePermission'),

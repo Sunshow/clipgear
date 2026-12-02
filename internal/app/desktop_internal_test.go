@@ -380,3 +380,44 @@ func TestDesktopApp_ShortcutUsesPopupOriginWhileTrayClickUsesTrayOrigin(t *testi
 			mockPlat.trayPopupOriginCalls, mockPlat.lastTrayClickArg)
 	}
 }
+
+func TestDesktopApp_ShowPopup_ForceInputSourceOnlyWhenEnabled(t *testing.T) {
+	cfgMgr, err := config.NewFileManager(t.TempDir() + "/config.json")
+	if err != nil {
+		t.Fatalf("NewFileManager() error = %v", err)
+	}
+	mockPlat := platform.NewMockPlatform()
+
+	d := &DesktopApp{
+		cfgMgr: cfgMgr,
+		winInt: mockPlat,
+		emitFn: func(_ string, _ any) {},
+	}
+
+	// 1. 默认关闭时，唤醒主窗口绝不切换输入法
+	d.ShowPopup()
+	if mockPlat.SelectInputSourceCalls != 0 {
+		t.Fatalf("expected 0 SelectInputSource calls when ForcePopupInputSource=false, got %d", mockPlat.SelectInputSourceCalls)
+	}
+
+	// 2. 开启开关并指定目标输入法后，每次唤醒主窗口自动切换至指定输入法
+	if _, err := cfgMgr.Update(func(c *config.AppConfig) error {
+		c.ForcePopupInputSource = true
+		c.PopupInputSourceID = "com.apple.keylayout.ABC"
+		return nil
+	}); err != nil {
+		t.Fatalf("cfgMgr.Update() error = %v", err)
+	}
+
+	d.ShowPopup()
+	if mockPlat.SelectInputSourceCalls != 1 || mockPlat.LastSelectedInputSourceID != "com.apple.keylayout.ABC" {
+		t.Fatalf("expected SelectInputSource('com.apple.keylayout.ABC') once, got calls=%d id=%q",
+			mockPlat.SelectInputSourceCalls, mockPlat.LastSelectedInputSourceID)
+	}
+
+	b := NewClipGearBinding(t.TempDir(), cfgMgr, nil, mockPlat, nil, nil)
+	sources, err := b.ListInputSources()
+	if err != nil || len(sources) != 2 || sources[0].ID != "com.apple.keylayout.ABC" {
+		t.Fatalf("ListInputSources() unexpected: %+v, err=%v", sources, err)
+	}
+}

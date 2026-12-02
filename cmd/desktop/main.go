@@ -29,6 +29,7 @@ type desktopPlatform interface {
 	platform.WindowIntegration
 	platform.CredentialStore
 	platform.ScreenCapturer
+	platform.InputSourceManager
 	PrepareRuntime()
 	AcquireSingleInstance(dataRoot string, onActivate func()) (release func(), alreadyRunning bool)
 }

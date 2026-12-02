@@ -229,3 +229,9 @@ type ScreenshotSelectionInput struct {
 	W         int    `json:"w"`
 	H         int    `json:"h"`
 }
+
+type InputSourceInfo struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	IsASCII bool   `json:"isAscii,omitempty"`
+}
