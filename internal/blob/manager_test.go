@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 
 	"golang.org/x/image/tiff"
@@ -369,5 +370,26 @@ func TestBlobManager_PutThumbBytesAndEnsureBlobRemoteProvider(t *testing.T) {
 	}
 	if got := fetchCalls.Load(); got != 1 {
 		t.Fatalf("expected second read to hit local disk with remote calls kept at 1, got %d", got)
+	}
+}
+
+func TestIsTransientWindowsFileLockErrForOS(t *testing.T) {
+	sharingViolation := &os.PathError{Op: "open", Path: "blob", Err: syscall.Errno(32)}
+	lockViolation := &os.PathError{Op: "open", Path: "blob", Err: syscall.Errno(33)}
+	accessDenied := &os.PathError{Op: "rename", Path: "blob", Err: syscall.Errno(5)}
+
+	for _, err := range []error{sharingViolation, lockViolation, accessDenied, os.ErrPermission} {
+		if !blob.IsTransientWindowsFileLockErrForOS("windows", err) {
+			t.Fatalf("expected %v to be recognized as transient on windows", err)
+		}
+		if blob.IsTransientWindowsFileLockErrForOS("darwin", err) {
+			t.Fatalf("expected %v not to be treated as windows lock err on darwin", err)
+		}
+	}
+	if blob.IsTransientWindowsFileLockErrForOS("windows", os.ErrNotExist) {
+		t.Fatal("expected os.ErrNotExist not to be retried")
+	}
+	if blob.IsTransientWindowsFileLockErrForOS("windows", nil) {
+		t.Fatal("expected nil error not to be retried")
 	}
 }

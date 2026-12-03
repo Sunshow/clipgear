@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
+	"time"
 
 	"clipgear/pkg/model"
 )
@@ -276,9 +278,35 @@ func (m *FileManager) saveLocked() error {
 	if err := os.WriteFile(tmpPath, data, 0o600); err != nil {
 		return fmt.Errorf("write temp config: %w", err)
 	}
-	if err := os.Rename(tmpPath, m.path); err != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("rename config: %w", err)
+	attempts := 1
+	if runtime.GOOS == "windows" {
+		attempts = 6
 	}
-	return nil
+	var renameErr error
+	for i := 0; i < attempts; i++ {
+		if renameErr = os.Rename(tmpPath, m.path); renameErr == nil {
+			return nil
+		}
+		if i+1 < attempts && isTransientConfigLockErr(renameErr) {
+			time.Sleep(time.Duration(i+1) * 10 * time.Millisecond)
+			continue
+		}
+		break
+	}
+	_ = os.Remove(tmpPath)
+	return fmt.Errorf("rename config: %w", renameErr)
+}
+
+func isTransientConfigLockErr(err error) bool {
+	if runtime.GOOS != "windows" || err == nil {
+		return false
+	}
+	if errors.Is(err, os.ErrPermission) {
+		return true
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		return errno == 5 || errno == 32 || errno == 33
+	}
+	return false
 }

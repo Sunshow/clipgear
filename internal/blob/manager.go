@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -31,6 +32,25 @@ func IsValidSHA256Hex(h string) bool {
 
 func IsValidBundleID(id string) bool {
 	return id != "" && id != "." && id != ".." && !strings.Contains(id, "..") && bundleIDRe.MatchString(id)
+}
+
+func IsTransientWindowsFileLockErrForOS(goos string, err error) bool {
+	if goos != "windows" || err == nil {
+		return false
+	}
+	if errors.Is(err, os.ErrPermission) {
+		return true
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		// Win32 ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33)
+		return errno == 5 || errno == 32 || errno == 33
+	}
+	return false
+}
+
+func isTransientWindowsFileLockErr(err error) bool {
+	return IsTransientWindowsFileLockErrForOS(runtime.GOOS, err)
 }
 
 type ImageMeta struct {
@@ -166,7 +186,7 @@ func (m *FSManager) writeFileAtomic(target string, data []byte, perm os.FileMode
 	var lastErr error
 	attempts := 1
 	if runtime.GOOS == "windows" {
-		attempts = 6
+		attempts = 8
 	}
 	for i := 0; i < attempts; i++ {
 		if err := os.Rename(tmpName, target); err == nil {
@@ -180,8 +200,8 @@ func (m *FSManager) writeFileAtomic(target string, data []byte, perm os.FileMode
 				return nil
 			}
 		}
-		if i+1 < attempts && errors.Is(lastErr, os.ErrPermission) {
-			time.Sleep(time.Duration(i+1) * 8 * time.Millisecond)
+		if i+1 < attempts && isTransientWindowsFileLockErr(lastErr) {
+			time.Sleep(time.Duration(i+1) * 10 * time.Millisecond)
 		} else {
 			break
 		}
@@ -257,12 +277,33 @@ func (m *FSManager) EnsureBlob(ctx context.Context, sha256Hex string) error {
 	return err
 }
 
+func readFileWithRetry(target string) ([]byte, error) {
+	attempts := 1
+	if runtime.GOOS == "windows" {
+		attempts = 8
+	}
+	var lastErr error
+	for i := 0; i < attempts; i++ {
+		data, err := os.ReadFile(target)
+		if err == nil {
+			return data, nil
+		}
+		lastErr = err
+		if i+1 < attempts && isTransientWindowsFileLockErr(err) {
+			time.Sleep(time.Duration(i+1) * 10 * time.Millisecond)
+			continue
+		}
+		return nil, err
+	}
+	return nil, lastErr
+}
+
 func (m *FSManager) GetBytes(sha256Hex string) ([]byte, error) {
 	target := m.BlobPath(sha256Hex)
 	if target == "" {
 		return nil, ErrInvalidHash
 	}
-	return os.ReadFile(target)
+	return readFileWithRetry(target)
 }
 
 func (m *FSManager) GetBytesContext(ctx context.Context, sha256Hex string) ([]byte, error) {
