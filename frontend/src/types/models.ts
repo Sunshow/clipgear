@@ -55,6 +55,13 @@ export interface Collection {
   itemCount: number
 }
 
+export type KeepAwakeMode = 'display' | 'system'
+
+export interface KeepAwakeStatus {
+  active: boolean
+  mode: KeepAwakeMode
+}
+
 export interface AppConfig {
   globalShortcut: string
   prevTabShortcut: string
@@ -62,6 +69,9 @@ export interface AppConfig {
   plainPasteShortcut: string
   screenshotEnabled?: boolean
   screenshotShortcut?: string
+  keepAwakeEnabled?: boolean
+  keepAwakeMode?: KeepAwakeMode
+  keepAwakeShortcut?: string
   forcePopupInputSource?: boolean
   popupInputSourceId?: string
   popupPosition: 'tray' | 'cursor' | 'center'

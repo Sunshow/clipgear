@@ -43,6 +43,7 @@ type DesktopApp struct {
 	winInt        platform.WindowIntegration
 	capturer      platform.ScreenCapturer
 	screenshotMgr *ScreenshotManager
+	keepAwakeMgr  *KeepAwakeManager
 	binding       *ClipGearBinding
 	syncCtrl      sync.Controller
 	updateCtrl    updater.Controller
@@ -58,6 +59,7 @@ type DesktopApp struct {
 	screenshotWin  *application.WebviewWindow
 	showItem       *application.MenuItem
 	screenshotItem *application.MenuItem
+	keepAwakeItem  *application.MenuItem
 	pauseItem      *application.MenuItem
 	updateItem     *application.MenuItem
 
@@ -174,6 +176,9 @@ func (d *DesktopApp) Emit(eventName string, payload any) {
 func (d *DesktopApp) runShutdown() {
 	d.shuttingDown.Store(true)
 	d.shutdownOnce.Do(func() {
+		if d.keepAwakeMgr != nil {
+			d.keepAwakeMgr.Shutdown()
+		}
 		d.restorePopupInputSource()
 		if d.unsubCfg != nil {
 			d.unsubCfg()
@@ -453,6 +458,18 @@ func formatScreenshotMenuLabel(sc string) string {
 	return formatScreenshotMenuLabelForOS(runtime.GOOS, sc)
 }
 
+func formatKeepAwakeMenuLabelForOS(goos, sc string) string {
+	formatted := formatShortcutForOS(goos, sc)
+	if formatted == "" {
+		return "阻止休眠"
+	}
+	return fmt.Sprintf("阻止休眠 (%s)", formatted)
+}
+
+func formatKeepAwakeMenuLabel(sc string) string {
+	return formatKeepAwakeMenuLabelForOS(runtime.GOOS, sc)
+}
+
 func NewDesktopApp(
 	frontendFS fs.FS,
 	trayIcon []byte,
@@ -474,6 +491,17 @@ func NewDesktopApp(
 	binding := NewClipGearBinding(dataDir, cfgMgr, svc, winInt, d, d)
 	d.binding = binding
 	d.screenshotMgr = binding.screenshotMgr
+	d.keepAwakeMgr = binding.keepAwakeMgr
+	if d.keepAwakeMgr != nil {
+		d.keepAwakeMgr.SetOnChange(func(st model.KeepAwakeStatus) {
+			if d.shuttingDown.Load() {
+				return
+			}
+			if d.keepAwakeItem != nil {
+				d.keepAwakeItem.SetChecked(st.Active)
+			}
+		})
+	}
 
 	baseFileServer := application.AssetFileServerFS(frontendFS)
 
@@ -637,6 +665,21 @@ func (d *DesktopApp) setupTray(iconBytes []byte) {
 	d.screenshotItem.OnClick(func(_ *application.Context) {
 		_ = d.TriggerScreenshotFromUI()
 	})
+	d.keepAwakeItem = menu.AddCheckbox(
+		formatKeepAwakeMenuLabel(cfg.KeepAwakeShortcut),
+		d.keepAwakeMgr != nil && d.keepAwakeMgr.GetStatus().Active,
+	)
+	d.keepAwakeItem.SetHidden(!cfg.KeepAwakeEnabled)
+	d.keepAwakeItem.OnClick(func(ctx *application.Context) {
+		checked := ctx.ClickedMenuItem().Checked()
+		if d.keepAwakeMgr == nil {
+			return
+		}
+		if _, err := d.keepAwakeMgr.SetActive(checked); err != nil {
+			d.keepAwakeItem.SetChecked(d.keepAwakeMgr.GetStatus().Active)
+			d.Emit("app:toast", map[string]any{"level": "error", "message": "切换阻止休眠失败: " + err.Error()})
+		}
+	})
 	d.pauseItem = menu.AddCheckbox("暂停剪贴板记录", cfg.PauseCapture)
 	d.pauseItem.OnClick(func(ctx *application.Context) {
 		checked := ctx.ClickedMenuItem().Checked()
@@ -693,6 +736,13 @@ func (d *DesktopApp) setupConfigSync() {
 			d.screenshotItem.SetLabel(formatScreenshotMenuLabel(newCfg.ScreenshotShortcut))
 			d.screenshotItem.SetHidden(!newCfg.ScreenshotEnabled)
 		}
+		if d.keepAwakeItem != nil {
+			d.keepAwakeItem.SetLabel(formatKeepAwakeMenuLabel(newCfg.KeepAwakeShortcut))
+			d.keepAwakeItem.SetHidden(!newCfg.KeepAwakeEnabled)
+		}
+		if d.keepAwakeMgr != nil {
+			d.keepAwakeMgr.SyncWithConfig(newCfg)
+		}
 		if d.pauseItem != nil {
 			d.pauseItem.SetChecked(newCfg.PauseCapture)
 		}
@@ -740,7 +790,56 @@ func (d *DesktopApp) setupInitialShortcut() {
 				})
 			}
 		}
+		if cfg.KeepAwakeEnabled && cfg.KeepAwakeShortcut != "" {
+			if err := d.RebindKeepAwakeShortcut("", cfg.KeepAwakeShortcut); err != nil {
+				d.mu.Lock()
+				if d.shortcutConflict == "" {
+					d.shortcutConflict = err.Error()
+				}
+				d.mu.Unlock()
+				d.Emit("shortcut:conflict", map[string]any{
+					"shortcut": cfg.KeepAwakeShortcut,
+					"message":  err.Error(),
+				})
+			}
+		}
 	})
+}
+
+func (d *DesktopApp) ToggleKeepAwakeFromShortcut() {
+	if d.shuttingDown.Load() || d.keepAwakeMgr == nil {
+		return
+	}
+	if d.cfgMgr != nil && !d.cfgMgr.Get().KeepAwakeEnabled {
+		return
+	}
+	if _, err := d.keepAwakeMgr.Toggle(); err != nil {
+		d.Emit("app:toast", map[string]any{"level": "error", "message": "切换阻止休眠失败: " + err.Error()})
+	}
+}
+
+func (d *DesktopApp) RebindKeepAwakeShortcut(oldSc, newSc string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if oldSc != "" {
+		_ = d.wailsApp.GlobalShortcut.Unregister(normalizeWailsAccelerator(oldSc))
+	}
+	if strings.TrimSpace(newSc) == "" {
+		return nil
+	}
+	acc := normalizeWailsAccelerator(newSc)
+	if err := d.wailsApp.GlobalShortcut.Register(acc, func() {
+		d.ToggleKeepAwakeFromShortcut()
+	}); err != nil {
+		if oldSc != "" {
+			_ = d.wailsApp.GlobalShortcut.Register(normalizeWailsAccelerator(oldSc), func() {
+				d.ToggleKeepAwakeFromShortcut()
+			})
+		}
+		return fmt.Errorf("阻止休眠快捷键 %s 已被占用或无效: %w", newSc, err)
+	}
+	return nil
 }
 
 func (d *DesktopApp) RebindScreenshotShortcut(oldSc, newSc string) error {

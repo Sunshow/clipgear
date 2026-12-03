@@ -4,7 +4,7 @@ package darwin
 
 /*
 #cgo CFLAGS: -x objective-c
-#cgo LDFLAGS: -framework Cocoa -framework QuartzCore -framework Carbon -framework ApplicationServices -framework ServiceManagement -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo -framework CoreImage
+#cgo LDFLAGS: -framework Cocoa -framework QuartzCore -framework Carbon -framework ApplicationServices -framework ServiceManagement -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo -framework CoreImage -framework IOKit
 #include <stdlib.h>
 #include "bridge.h"
 */
@@ -29,6 +29,7 @@ var (
 	_ platform.WindowIntegration  = (*Adapter)(nil)
 	_ platform.ScreenCapturer     = (*Adapter)(nil)
 	_ platform.InputSourceManager = (*Adapter)(nil)
+	_ platform.SleepInhibitor     = (*Adapter)(nil)
 )
 
 func NewAdapter() *Adapter {

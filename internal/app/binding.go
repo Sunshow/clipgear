@@ -37,6 +37,7 @@ type WindowController interface {
 	SetContextMenuOpen(open bool)
 	RebindGlobalShortcut(oldShortcut, newShortcut string) error
 	RebindScreenshotShortcut(oldShortcut, newShortcut string) error
+	RebindKeepAwakeShortcut(oldShortcut, newShortcut string) error
 	RestartApp() error
 	Quit()
 }
@@ -48,6 +49,7 @@ type ClipGearBinding struct {
 	svc           history.Service
 	winInt        platform.WindowIntegration
 	screenshotMgr *ScreenshotManager
+	keepAwakeMgr  *KeepAwakeManager
 	winCtrl       WindowController
 	emitter       history.EventEmitter
 
@@ -71,12 +73,17 @@ func NewClipGearBinding(
 		clip, _ := winInt.(platform.ClipboardProvider)
 		scMgr = NewScreenshotManager(cfgMgr, capturer, clip, svc)
 	}
+	var kaMgr *KeepAwakeManager
+	if inhibitor, ok := winInt.(platform.SleepInhibitor); ok {
+		kaMgr = NewKeepAwakeManager(cfgMgr, inhibitor, emitter)
+	}
 	return &ClipGearBinding{
 		dataDir:       dataDir,
 		cfgMgr:        cfgMgr,
 		svc:           svc,
 		winInt:        winInt,
 		screenshotMgr: scMgr,
+		keepAwakeMgr:  kaMgr,
 		winCtrl:       winCtrl,
 		emitter:       emitter,
 	}
@@ -319,6 +326,7 @@ func canonicalizeShortcut(raw string) string {
 func validateAndNormalizeShortcutsForOS(goos string, c *config.AppConfig) error {
 	c.GlobalShortcut = canonicalizeShortcut(c.GlobalShortcut)
 	c.ScreenshotShortcut = canonicalizeShortcut(c.ScreenshotShortcut)
+	c.KeepAwakeShortcut = canonicalizeShortcut(c.KeepAwakeShortcut)
 	c.PlainPasteShortcut = canonicalizeShortcut(c.PlainPasteShortcut)
 	c.PrevTabShortcut = canonicalizeShortcut(c.PrevTabShortcut)
 	c.NextTabShortcut = canonicalizeShortcut(c.NextTabShortcut)
@@ -333,6 +341,7 @@ func validateAndNormalizeShortcutsForOS(goos string, c *config.AppConfig) error 
 	entries := []entry{
 		{label: "全局唤起弹窗", val: c.GlobalShortcut, popup: false},
 		{label: "全局截图", val: c.ScreenshotShortcut, popup: false},
+		{label: "切换阻止休眠", val: c.KeepAwakeShortcut, popup: false},
 		{label: "纯文本粘贴", val: c.PlainPasteShortcut, popup: true},
 		{label: "切换到左侧标签", val: c.PrevTabShortcut, popup: true},
 		{label: "切换到右侧标签", val: c.NextTabShortcut, popup: true},
@@ -370,6 +379,13 @@ func effectiveScreenshotShortcut(c config.AppConfig) string {
 	return c.ScreenshotShortcut
 }
 
+func effectiveKeepAwakeShortcut(c config.AppConfig) string {
+	if !c.KeepAwakeEnabled {
+		return ""
+	}
+	return c.KeepAwakeShortcut
+}
+
 func (b *ClipGearBinding) UpdateConfig(next config.AppConfig) (config.AppConfig, error) {
 	prev := b.cfgMgr.Get()
 	if err := validateAndNormalizeShortcuts(&next); err != nil {
@@ -384,6 +400,19 @@ func (b *ClipGearBinding) UpdateConfig(next config.AppConfig) (config.AppConfig,
 	nextScEff := effectiveScreenshotShortcut(next)
 	if b.winCtrl != nil && nextScEff != prevScEff {
 		if err := b.winCtrl.RebindScreenshotShortcut(prevScEff, nextScEff); err != nil {
+			if next.GlobalShortcut != prev.GlobalShortcut {
+				_ = b.winCtrl.RebindGlobalShortcut(next.GlobalShortcut, prev.GlobalShortcut)
+			}
+			return prev, err
+		}
+	}
+	prevKaEff := effectiveKeepAwakeShortcut(prev)
+	nextKaEff := effectiveKeepAwakeShortcut(next)
+	if b.winCtrl != nil && nextKaEff != prevKaEff {
+		if err := b.winCtrl.RebindKeepAwakeShortcut(prevKaEff, nextKaEff); err != nil {
+			if nextScEff != prevScEff {
+				_ = b.winCtrl.RebindScreenshotShortcut(nextScEff, prevScEff)
+			}
 			if next.GlobalShortcut != prev.GlobalShortcut {
 				_ = b.winCtrl.RebindGlobalShortcut(next.GlobalShortcut, prev.GlobalShortcut)
 			}
@@ -419,6 +448,9 @@ func (b *ClipGearBinding) UpdateConfig(next config.AppConfig) (config.AppConfig,
 		if uCtrl := b.getUpdateController(); uCtrl != nil {
 			uCtrl.OnConfigChanged()
 		}
+	}
+	if b.keepAwakeMgr != nil {
+		b.keepAwakeMgr.SyncWithConfig(updated)
 	}
 	return updated, nil
 }
@@ -537,6 +569,31 @@ func (b *ClipGearBinding) CancelScreenshot(sessionID string) {
 	if b.winCtrl != nil {
 		b.winCtrl.HideScreenshotOverlay()
 	}
+}
+
+func (b *ClipGearBinding) GetKeepAwakeStatus() model.KeepAwakeStatus {
+	if b.keepAwakeMgr == nil {
+		mode := model.KeepAwakeModeDisplay
+		if b.cfgMgr != nil {
+			mode = normalizeKeepAwakeMode(b.cfgMgr.Get().KeepAwakeMode)
+		}
+		return model.KeepAwakeStatus{Active: false, Mode: mode}
+	}
+	return b.keepAwakeMgr.GetStatus()
+}
+
+func (b *ClipGearBinding) SetKeepAwake(active bool) (model.KeepAwakeStatus, error) {
+	if b.keepAwakeMgr == nil {
+		return model.KeepAwakeStatus{Active: false, Mode: model.KeepAwakeModeDisplay}, errKeepAwakeNotSupported
+	}
+	return b.keepAwakeMgr.SetActive(active)
+}
+
+func (b *ClipGearBinding) ToggleKeepAwake() (model.KeepAwakeStatus, error) {
+	if b.keepAwakeMgr == nil {
+		return model.KeepAwakeStatus{Active: false, Mode: model.KeepAwakeModeDisplay}, errKeepAwakeNotSupported
+	}
+	return b.keepAwakeMgr.Toggle()
 }
 
 func (b *ClipGearBinding) GetSyncStatus() (*model.SyncStatus, error) {

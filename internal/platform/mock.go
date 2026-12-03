@@ -41,6 +41,10 @@ type MockPlatform struct {
 	LastSelectedInputSourceID  string
 	SelectInputSourceCalls     int
 	SelectInputSourceHistory   []string
+	PreventSleepActive         bool
+	PreventDisplaySleep        bool
+	SetPreventSleepCalls       int
+	SetPreventSleepErr         error
 }
 
 var (
@@ -50,6 +54,7 @@ var (
 	_ CredentialStore    = (*MockPlatform)(nil)
 	_ ScreenCapturer     = (*MockPlatform)(nil)
 	_ InputSourceManager = (*MockPlatform)(nil)
+	_ SleepInhibitor     = (*MockPlatform)(nil)
 )
 
 func NewMockPlatform() *MockPlatform {
@@ -339,5 +344,21 @@ func (m *MockPlatform) SelectInputSource(_ uintptr, sourceID string) error {
 	m.LastSelectedInputSourceID = sourceID
 	m.CurrentInputSourceID = sourceID
 	m.SelectInputSourceHistory = append(m.SelectInputSourceHistory, sourceID)
+	return nil
+}
+
+func (m *MockPlatform) SetPreventSleep(active bool, preventDisplay bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.SetPreventSleepCalls++
+	if m.SetPreventSleepErr != nil {
+		return m.SetPreventSleepErr
+	}
+	m.PreventSleepActive = active
+	if active {
+		m.PreventDisplaySleep = preventDisplay
+	} else {
+		m.PreventDisplaySleep = false
+	}
 	return nil
 }

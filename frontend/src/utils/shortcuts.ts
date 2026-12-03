@@ -32,6 +32,7 @@ export function isPrimaryModifierOnly(
 export type ShortcutField =
   | 'globalShortcut'
   | 'screenshotShortcut'
+  | 'keepAwakeShortcut'
   | 'plainPasteShortcut'
   | 'prevTabShortcut'
   | 'nextTabShortcut'
@@ -39,6 +40,7 @@ export type ShortcutField =
 export const DEFAULT_SHORTCUTS: Record<ShortcutField, string> = {
   globalShortcut: 'Shift+Super+V',
   screenshotShortcut: '',
+  keepAwakeShortcut: '',
   plainPasteShortcut: 'Super+Enter',
   prevTabShortcut: 'Shift+Super+[',
   nextTabShortcut: 'Shift+Super+]',
@@ -47,6 +49,7 @@ export const DEFAULT_SHORTCUTS: Record<ShortcutField, string> = {
 export const WINDOWS_DEFAULT_SHORTCUTS: Record<ShortcutField, string> = {
   globalShortcut: 'Alt+Shift+V',
   screenshotShortcut: '',
+  keepAwakeShortcut: '',
   plainPasteShortcut: 'Ctrl+Enter',
   prevTabShortcut: 'Ctrl+Shift+[',
   nextTabShortcut: 'Ctrl+Shift+]',
@@ -61,6 +64,7 @@ export function getDefaultShortcuts(
 export const SHORTCUT_FIELD_LABELS: Record<ShortcutField, string> = {
   globalShortcut: '全局唤起弹窗',
   screenshotShortcut: '全局截图',
+  keepAwakeShortcut: '切换阻止休眠',
   plainPasteShortcut: '纯文本粘贴',
   prevTabShortcut: '切换到左侧标签',
   nextTabShortcut: '切换到右侧标签',
@@ -381,7 +385,11 @@ export function validateShortcutCandidate(
     return `快捷键 ${formatShortcutDisplay(canonical, isWin)} 已被系统功能「${sysReserved}」保留`
   }
 
-  if (field !== 'globalShortcut' && field !== 'screenshotShortcut') {
+  if (
+    field !== 'globalShortcut' &&
+    field !== 'screenshotShortcut' &&
+    field !== 'keepAwakeShortcut'
+  ) {
     const popupReserved = popupMap[canonical]
     if (popupReserved) {
       return `快捷键 ${formatShortcutDisplay(canonical, isWin)} 已被弹窗内置功能「${popupReserved}」占用`
@@ -391,6 +399,7 @@ export function validateShortcutCandidate(
   const allFields: ShortcutField[] = [
     'globalShortcut',
     'screenshotShortcut',
+    'keepAwakeShortcut',
     'plainPasteShortcut',
     'prevTabShortcut',
     'nextTabShortcut',
@@ -416,6 +425,8 @@ export function withDefaultShortcuts<T extends Partial<AppConfig>>(
       raw.globalShortcut === undefined ? defaults.globalShortcut : raw.globalShortcut,
     screenshotShortcut:
       raw.screenshotShortcut === undefined ? defaults.screenshotShortcut : raw.screenshotShortcut,
+    keepAwakeShortcut:
+      raw.keepAwakeShortcut === undefined ? defaults.keepAwakeShortcut : raw.keepAwakeShortcut,
     plainPasteShortcut:
       raw.plainPasteShortcut === undefined
         ? defaults.plainPasteShortcut

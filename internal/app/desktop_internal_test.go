@@ -493,3 +493,55 @@ func TestInputSourcesMatch_WindowsAndDarwinTokens(t *testing.T) {
 		}
 	}
 }
+
+func TestDesktopApp_KeepAwakeMenuLabelsShortcutToggleAndShutdownRelease(t *testing.T) {
+	if got := formatKeepAwakeMenuLabelForOS("darwin", ""); got != "阻止休眠" {
+		t.Fatalf("darwin empty label = %q, want 阻止休眠", got)
+	}
+	if got := formatKeepAwakeMenuLabelForOS("darwin", "Alt+Shift+K"); got != "阻止休眠 (⌥⇧K)" {
+		t.Fatalf("darwin shortcut label = %q, want 阻止休眠 (⌥⇧K)", got)
+	}
+	if got := formatKeepAwakeMenuLabelForOS("windows", "Alt+Shift+K"); got != "阻止休眠 (Alt+Shift+K)" {
+		t.Fatalf("windows shortcut label = %q, want 阻止休眠 (Alt+Shift+K)", got)
+	}
+
+	cfgMgr, err := config.NewFileManager(t.TempDir() + "/config.json")
+	if err != nil {
+		t.Fatalf("NewFileManager() error = %v", err)
+	}
+	mockPlat := platform.NewMockPlatform()
+	kaMgr := NewKeepAwakeManager(cfgMgr, mockPlat, nil)
+	d := &DesktopApp{
+		cfgMgr:       cfgMgr,
+		winInt:       mockPlat,
+		keepAwakeMgr: kaMgr,
+		emitFn:       func(string, any) {},
+	}
+
+	// 未启用时快捷键触发安全忽略
+	d.ToggleKeepAwakeFromShortcut()
+	if mockPlat.PreventSleepActive {
+		t.Fatal("expected ToggleKeepAwakeFromShortcut to be ignored while disabled")
+	}
+
+	if _, err := cfgMgr.Update(func(c *config.AppConfig) error {
+		c.KeepAwakeEnabled = true
+		c.KeepAwakeMode = model.KeepAwakeModeDisplay
+		return nil
+	}); err != nil {
+		t.Fatalf("cfgMgr.Update() error = %v", err)
+	}
+
+	d.ToggleKeepAwakeFromShortcut()
+	if !mockPlat.PreventSleepActive || !mockPlat.PreventDisplaySleep {
+		t.Fatalf("expected PreventSleepActive=true PreventDisplaySleep=true, got active=%v display=%v",
+			mockPlat.PreventSleepActive, mockPlat.PreventDisplaySleep)
+	}
+
+	// 退出应用 (runShutdown) 自动释放防休眠断言
+	d.runShutdown()
+	if mockPlat.PreventSleepActive || mockPlat.PreventDisplaySleep {
+		t.Fatalf("expected runShutdown to release sleep prevention, got active=%v display=%v",
+			mockPlat.PreventSleepActive, mockPlat.PreventDisplaySleep)
+	}
+}

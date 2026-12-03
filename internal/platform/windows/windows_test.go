@@ -119,6 +119,28 @@ func TestWindowsAdapter_SelfWriteRoundtripFilesSensitiveAndWindowHelpers(t *test
 	if adapter.IsWindowVisible(0) {
 		t.Fatal("expected IsWindowVisible(0) to return false")
 	}
+
+	// Power request lifecycle (Display+System -> System-only -> Release) across OS threads
+	t.Cleanup(func() {
+		_ = adapter.SetPreventSleep(false, false)
+	})
+	powerErrCh := make(chan error, 1)
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		if err := adapter.SetPreventSleep(true, true); err != nil {
+			powerErrCh <- err
+			return
+		}
+		if err := adapter.SetPreventSleep(true, false); err != nil {
+			powerErrCh <- err
+			return
+		}
+		powerErrCh <- adapter.SetPreventSleep(false, false)
+	}()
+	if err := <-powerErrCh; err != nil {
+		t.Fatalf("SetPreventSleep() sequence error = %v", err)
+	}
 	if !adapter.IsAccessibilityTrusted(false) {
 		t.Fatal("expected IsAccessibilityTrusted to return true on Windows")
 	}

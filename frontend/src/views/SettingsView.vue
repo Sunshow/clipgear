@@ -58,6 +58,11 @@ const CUSTOMIZABLE_SHORTCUTS: Array<{
     desc: '默认留空以免与常用办公软件冲突；需先在「通用」中启用截图功能',
   },
   {
+    field: 'keepAwakeShortcut',
+    label: '切换阻止休眠（可选）',
+    desc: '默认留空以免冲突；需先在「通用」中启用阻止休眠快捷功能',
+  },
+  {
     field: 'plainPasteShortcut',
     label: '纯文本粘贴选中项',
     desc: isWin
@@ -98,7 +103,7 @@ const BUILTIN_SHORTCUT_HINTS: Array<{ keys: string; label: string }> = isWin
       { keys: 'Esc', label: '退出编辑 / 预览 / 清空搜索 / 收起' },
     ]
 
-const appVersion = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.2.2'
+const appVersion = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.3.0'
 
 const activeTab = ref<SettingsTab>('general')
 const cfg = ref<AppConfig | null>(null)
@@ -143,6 +148,8 @@ function normalizeConfig(raw: AppConfig): AppConfig {
   return {
     ...withDefaultShortcuts(raw, isWin),
     screenshotEnabled: Boolean(raw.screenshotEnabled),
+    keepAwakeEnabled: Boolean(raw.keepAwakeEnabled),
+    keepAwakeMode: raw.keepAwakeMode === 'system' ? 'system' : 'display',
     forcePopupInputSource: Boolean(raw.forcePopupInputSource),
     popupInputSourceId: raw.popupInputSourceId ?? '',
     autoCheckUpdates: raw.autoCheckUpdates !== false,
@@ -321,6 +328,7 @@ function resetDefaultShortcuts() {
   recordingField.value = null
   cfg.value.globalShortcut = defaultShortcuts.globalShortcut
   cfg.value.screenshotShortcut = defaultShortcuts.screenshotShortcut
+  cfg.value.keepAwakeShortcut = defaultShortcuts.keepAwakeShortcut
   cfg.value.plainPasteShortcut = defaultShortcuts.plainPasteShortcut
   cfg.value.prevTabShortcut = defaultShortcuts.prevTabShortcut
   cfg.value.nextTabShortcut = defaultShortcuts.nextTabShortcut
@@ -976,6 +984,44 @@ onUnmounted(() => {
                 立即重启
               </button>
             </div>
+          </div>
+        </div>
+
+        <div
+          data-testid="keep-awake-settings-card"
+          class="p-3 rounded-xl border border-black/10 dark:border-white/10 space-y-2.5"
+        >
+          <label class="flex items-start gap-2 cursor-pointer">
+            <input
+              v-model="cfg.keepAwakeEnabled"
+              data-testid="toggle-keep-awake-enabled"
+              type="checkbox"
+              class="mt-0.5"
+              @change="saveConfig"
+            />
+            <div>
+              <div class="font-medium">启用阻止休眠快捷功能</div>
+              <div class="text-neutral-500 mt-0.5">
+                开启后在主弹窗顶部（截图按钮旁）与托盘右键菜单提供一键防休眠开关（重启应用默认恢复关闭，无需额外系统权限）
+              </div>
+            </div>
+          </label>
+
+          <div
+            v-if="cfg.keepAwakeEnabled"
+            data-testid="keep-awake-mode-row"
+            class="pt-2 border-t border-black/8 dark:border-white/10 flex items-center justify-between gap-3"
+          >
+            <label class="text-neutral-600 dark:text-neutral-300 shrink-0">开启时阻止范围</label>
+            <select
+              v-model="cfg.keepAwakeMode"
+              data-testid="select-keep-awake-mode"
+              class="min-w-[200px] max-w-[300px] px-2.5 py-1.5 rounded-lg border border-black/15 dark:border-white/15 bg-white dark:bg-neutral-800"
+              @change="saveConfig"
+            >
+              <option value="display">同时阻止屏幕关闭与系统休眠（防锁屏）</option>
+              <option value="system">仅阻止系统休眠（允许屏幕正常变暗/锁屏）</option>
+            </select>
           </div>
         </div>
       </section>

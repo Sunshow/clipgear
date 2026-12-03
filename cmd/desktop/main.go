@@ -30,6 +30,7 @@ type desktopPlatform interface {
 	platform.CredentialStore
 	platform.ScreenCapturer
 	platform.InputSourceManager
+	platform.SleepInhibitor
 	PrepareRuntime()
 	AcquireSingleInstance(dataRoot string, onActivate func()) (release func(), alreadyRunning bool)
 }

@@ -14,7 +14,13 @@ import {
   matchesShortcut,
   withDefaultShortcuts,
 } from '../utils/shortcuts'
-import type { ClipItemSummary, PasteMode, SyncStatus, UpdateStatus } from '../types/models'
+import type {
+  ClipItemSummary,
+  KeepAwakeStatus,
+  PasteMode,
+  SyncStatus,
+  UpdateStatus,
+} from '../types/models'
 
 const props = withDefaults(defineProps<{ api?: BackendAPI }>(), {
   api: () => defaultBackendAPI,
@@ -27,10 +33,12 @@ const searchBarRef = ref<InstanceType<typeof SearchBar> | null>(null)
 const contextMenu = ref<{ item: ClipItemSummary; x: number; y: number } | null>(null)
 const syncStatus = ref<SyncStatus | null>(null)
 const updateStatus = ref<UpdateStatus | null>(null)
+const keepAwakeStatus = ref<KeepAwakeStatus>({ active: false, mode: 'display' })
 
 let toastTimer: ReturnType<typeof setTimeout> | null = null
 let syncStatusSeq = 0
 let updateStatusSeq = 0
+let keepAwakeSeq = 0
 let unmounted = false
 
 const themeMode = computed(() => state.config.value?.theme ?? 'system')
@@ -44,6 +52,18 @@ const plainPasteHintLabel = computed(() => {
 const screenshotHintLabel = computed(() => {
   const formatted = formatShortcutDisplay(effectiveShortcuts.value.screenshotShortcut, isWin)
   return formatted ? `截图 (${formatted})` : '截图'
+})
+const keepAwakeHintLabel = computed(() => {
+  const formatted = formatShortcutDisplay(effectiveShortcuts.value.keepAwakeShortcut, isWin)
+  const mode = state.config.value?.keepAwakeMode ?? keepAwakeStatus.value.mode
+  let base = '开启阻止休眠'
+  if (keepAwakeStatus.value.active) {
+    base =
+      mode === 'system'
+        ? '正在阻止系统休眠（点击关闭）'
+        : '正在阻止息屏与休眠（点击关闭）'
+  }
+  return formatted ? `${base} (${formatted})` : base
 })
 
 const statusCountLabel = computed(() => {
@@ -139,6 +159,19 @@ async function refreshUpdateStatus() {
     }
   } catch {
     // 非阻塞忽略版本状态查询异常
+  }
+}
+
+async function refreshKeepAwakeStatus() {
+  if (!props.api.getKeepAwakeStatus) return
+  const seq = ++keepAwakeSeq
+  try {
+    const latest = await props.api.getKeepAwakeStatus()
+    if (!unmounted && seq === keepAwakeSeq && latest) {
+      keepAwakeStatus.value = latest
+    }
+  } catch {
+    // 非阻塞忽略防休眠状态查询异常
   }
 }
 
@@ -346,6 +379,23 @@ function onStartScreenshot() {
   if (!props.api.startScreenshot) return
   searchBarRef.value?.blur()
   void props.api.startScreenshot().catch(reportError)
+}
+
+async function onToggleKeepAwake() {
+  const seq = ++keepAwakeSeq
+  try {
+    let next: KeepAwakeStatus | undefined
+    if (props.api.toggleKeepAwake) {
+      next = await props.api.toggleKeepAwake()
+    } else if (props.api.setKeepAwake) {
+      next = await props.api.setKeepAwake(!keepAwakeStatus.value.active)
+    }
+    if (!unmounted && seq === keepAwakeSeq && next) {
+      keepAwakeStatus.value = next
+    }
+  } catch (err) {
+    reportError(err)
+  }
 }
 
 function onOpenSyncSettings() {
@@ -610,6 +660,7 @@ onMounted(async () => {
       }
       void refreshSyncStatus()
       void refreshUpdateStatus()
+      void refreshKeepAwakeStatus()
     }),
     props.api.onEvent('sync:status', (next: SyncStatus) => {
       if (unmounted || !next) return
@@ -621,9 +672,21 @@ onMounted(async () => {
       ++updateStatusSeq
       updateStatus.value = next
     }),
+    props.api.onEvent('keepawake:status', (next: KeepAwakeStatus) => {
+      if (unmounted || !next) return
+      ++keepAwakeSeq
+      keepAwakeStatus.value = next
+    }),
     props.api.onEvent('config:changed', (cfg: any) => {
       if (unmounted) return
       state.config.value = cfg
+      if (cfg && !cfg.keepAwakeEnabled && keepAwakeStatus.value.active) {
+        ++keepAwakeSeq
+        keepAwakeStatus.value = {
+          active: false,
+          mode: cfg.keepAwakeMode === 'system' ? 'system' : 'display',
+        }
+      }
     }),
     props.api.onEvent('app:toast', (t: any) => {
       if (unmounted) return
@@ -633,6 +696,7 @@ onMounted(async () => {
 
   void refreshSyncStatus()
   void refreshUpdateStatus()
+  void refreshKeepAwakeStatus()
 
   try {
     const cfg = await props.api.getConfig()
@@ -677,9 +741,13 @@ onUnmounted(() => {
       :paused="Boolean(state.config.value?.pauseCapture)"
       :screenshot-enabled="Boolean(state.config.value?.screenshotEnabled)"
       :screenshot-hint="screenshotHintLabel"
+      :keep-awake-enabled="Boolean(state.config.value?.keepAwakeEnabled)"
+      :keep-awake-active="keepAwakeStatus.active"
+      :keep-awake-hint="keepAwakeHintLabel"
       @update:model-value="state.setKeywordDebounced"
       @resume="onResumeCapture"
       @start-screenshot="onStartScreenshot"
+      @toggle-keep-awake="onToggleKeepAwake"
       @open-settings="onOpenSettings"
     />
 

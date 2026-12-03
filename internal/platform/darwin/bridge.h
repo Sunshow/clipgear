@@ -163,4 +163,6 @@ void cg_free_input_sources(CGInputSourceList list);
 char *cg_current_input_source(void);
 int cg_select_input_source(const char *source_id);
 
+int cg_set_prevent_sleep(int active, int prevent_display);
+
 #endif

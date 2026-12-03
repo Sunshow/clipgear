@@ -21,6 +21,9 @@ type AppConfig struct {
 	PlainPasteShortcut  string   `json:"plainPasteShortcut"`
 	ScreenshotEnabled     bool     `json:"screenshotEnabled"`
 	ScreenshotShortcut    string   `json:"screenshotShortcut"`
+	KeepAwakeEnabled      bool     `json:"keepAwakeEnabled"`
+	KeepAwakeMode         string   `json:"keepAwakeMode"`
+	KeepAwakeShortcut     string   `json:"keepAwakeShortcut"`
 	ForcePopupInputSource bool     `json:"forcePopupInputSource"`
 	PopupInputSourceID    string   `json:"popupInputSourceId"`
 	PopupPosition         string   `json:"popupPosition"`
@@ -73,6 +76,9 @@ func DefaultConfigForOS(goos string) AppConfig {
 		PlainPasteShortcut: plainPasteSc,
 		ScreenshotEnabled:     false,
 		ScreenshotShortcut:    "",
+		KeepAwakeEnabled:      false,
+		KeepAwakeMode:         model.KeepAwakeModeDisplay,
+		KeepAwakeShortcut:     "",
 		ForcePopupInputSource: false,
 		PopupInputSourceID:    "",
 		PopupPosition:         "tray",
@@ -159,6 +165,10 @@ func normalizeConfig(c *AppConfig) {
 	c.NextTabShortcut = strings.TrimSpace(c.NextTabShortcut)
 	c.PlainPasteShortcut = strings.TrimSpace(c.PlainPasteShortcut)
 	c.ScreenshotShortcut = strings.TrimSpace(c.ScreenshotShortcut)
+	c.KeepAwakeShortcut = strings.TrimSpace(c.KeepAwakeShortcut)
+	if c.KeepAwakeMode != model.KeepAwakeModeDisplay && c.KeepAwakeMode != model.KeepAwakeModeSystem {
+		c.KeepAwakeMode = model.KeepAwakeModeDisplay
+	}
 	c.PopupInputSourceID = strings.TrimSpace(c.PopupInputSourceID)
 	if c.PopupPosition != "tray" && c.PopupPosition != "cursor" && c.PopupPosition != "center" {
 		c.PopupPosition = "tray"

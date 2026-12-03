@@ -29,13 +29,16 @@ var (
 	procSetClipboardData           = modUser32.NewProc("SetClipboardData")
 	procRegisterClipboardFormatW   = modUser32.NewProc("RegisterClipboardFormatW")
 
-	// Global memory (kernel32)
-	procGlobalAlloc     = modKernel32.NewProc("GlobalAlloc")
-	procGlobalFree      = modKernel32.NewProc("GlobalFree")
-	procGlobalLock      = modKernel32.NewProc("GlobalLock")
-	procGlobalUnlock    = modKernel32.NewProc("GlobalUnlock")
-	procGlobalSize      = modKernel32.NewProc("GlobalSize")
-	procGetCurrentTID   = modKernel32.NewProc("GetCurrentThreadId")
+	// Global memory & power (kernel32)
+	procGlobalAlloc        = modKernel32.NewProc("GlobalAlloc")
+	procGlobalFree         = modKernel32.NewProc("GlobalFree")
+	procGlobalLock         = modKernel32.NewProc("GlobalLock")
+	procGlobalUnlock       = modKernel32.NewProc("GlobalUnlock")
+	procGlobalSize         = modKernel32.NewProc("GlobalSize")
+	procGetCurrentTID      = modKernel32.NewProc("GetCurrentThreadId")
+	procPowerCreateRequest = modKernel32.NewProc("PowerCreateRequest")
+	procPowerSetRequest    = modKernel32.NewProc("PowerSetRequest")
+	procPowerClearRequest  = modKernel32.NewProc("PowerClearRequest")
 
 	// Window, focus, monitor, input, icons (user32)
 	procGetForegroundWindow      = modUser32.NewProc("GetForegroundWindow")
@@ -186,6 +189,12 @@ const (
 	credTypeGeneric         = 1
 	credPersistLocalMachine = 2
 	credMaxBlobSize         = 5 * 512 // CRED_MAX_CREDENTIAL_BLOB_SIZE = 2560
+
+	powerRequestContextVersion      = 0
+	powerRequestContextSimpleString = 0x00000001
+	powerRequestDisplayRequired     = 0
+	powerRequestSystemRequired      = 1
+	powerRequestExecutionRequired   = 3
 )
 
 type winPoint struct {
@@ -284,6 +293,16 @@ type credentialW struct {
 	Attributes         uintptr
 	TargetAlias        *uint16
 	UserName           *uint16
+}
+
+// powerReasonContext matches Win32 REASON_CONTEXT (sizeof = 32 on 64-bit, 24 on 32-bit).
+type powerReasonContext struct {
+	Version            uint32
+	Flags              uint32
+	SimpleReasonString *uint16
+	_                  uint32
+	_                  uint32
+	_                  uintptr
 }
 
 func makeKeyInput(vk uint16, keyUp bool) keyboardInputRecord {

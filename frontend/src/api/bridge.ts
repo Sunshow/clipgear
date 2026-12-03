@@ -6,6 +6,7 @@ import type {
   Collection,
   DeviceInfo,
   InputSourceInfo,
+  KeepAwakeStatus,
   ListQuery,
   ListResult,
   PasteMode,
@@ -82,6 +83,9 @@ export interface BackendAPI {
   ): Promise<ScreenshotWindowLayerInfo>
   finishScreenshot?(input: ScreenshotSelectionInput): Promise<void>
   cancelScreenshot?(sessionId: string): Promise<void>
+  getKeepAwakeStatus?(): Promise<KeepAwakeStatus>
+  setKeepAwake?(active: boolean): Promise<KeepAwakeStatus>
+  toggleKeepAwake?(): Promise<KeepAwakeStatus>
   onEvent(name: string, cb: (data: any) => void): () => void
 }
 
@@ -149,5 +153,8 @@ export const defaultBackendAPI: BackendAPI = {
     Call.ByName(BINDING_PREFIX + 'PrepareScreenshotWindowLayer', sessionId, windowId),
   finishScreenshot: (input) => Call.ByName(BINDING_PREFIX + 'FinishScreenshot', input),
   cancelScreenshot: (sessionId) => Call.ByName(BINDING_PREFIX + 'CancelScreenshot', sessionId),
+  getKeepAwakeStatus: () => Call.ByName(BINDING_PREFIX + 'GetKeepAwakeStatus'),
+  setKeepAwake: (active) => Call.ByName(BINDING_PREFIX + 'SetKeepAwake', active),
+  toggleKeepAwake: () => Call.ByName(BINDING_PREFIX + 'ToggleKeepAwake'),
   onEvent: (name, cb) => Events.On(name, (ev: any) => cb(ev?.data ?? ev)),
 }

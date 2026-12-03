@@ -84,11 +84,11 @@ func TestFileManager_DefaultsPersistenceAndSubscribe(t *testing.T) {
 	}
 
 	macDef := config.DefaultConfigForOS("darwin")
-	if macDef.GlobalShortcut != "Shift+Super+V" || macDef.PlainPasteShortcut != "Super+Enter" || macDef.PrevTabShortcut != "Shift+Super+[" || macDef.NextTabShortcut != "Shift+Super+]" || macDef.ScreenshotEnabled || macDef.ScreenshotShortcut != "" || macDef.ForcePopupInputSource || macDef.PopupInputSourceID != "" {
+	if macDef.GlobalShortcut != "Shift+Super+V" || macDef.PlainPasteShortcut != "Super+Enter" || macDef.PrevTabShortcut != "Shift+Super+[" || macDef.NextTabShortcut != "Shift+Super+]" || macDef.ScreenshotEnabled || macDef.ScreenshotShortcut != "" || macDef.KeepAwakeEnabled || macDef.KeepAwakeMode != "display" || macDef.KeepAwakeShortcut != "" || macDef.ForcePopupInputSource || macDef.PopupInputSourceID != "" {
 		t.Fatalf("unexpected darwin defaults: %+v", macDef)
 	}
 	winDef := config.DefaultConfigForOS("windows")
-	if winDef.GlobalShortcut != "Alt+Shift+V" || winDef.PlainPasteShortcut != "Ctrl+Enter" || winDef.PrevTabShortcut != "Ctrl+Shift+[" || winDef.NextTabShortcut != "Ctrl+Shift+]" || winDef.ScreenshotEnabled || winDef.ScreenshotShortcut != "" || winDef.ForcePopupInputSource || winDef.PopupInputSourceID != "" {
+	if winDef.GlobalShortcut != "Alt+Shift+V" || winDef.PlainPasteShortcut != "Ctrl+Enter" || winDef.PrevTabShortcut != "Ctrl+Shift+[" || winDef.NextTabShortcut != "Ctrl+Shift+]" || winDef.ScreenshotEnabled || winDef.ScreenshotShortcut != "" || winDef.KeepAwakeEnabled || winDef.KeepAwakeMode != "display" || winDef.KeepAwakeShortcut != "" || winDef.ForcePopupInputSource || winDef.PopupInputSourceID != "" {
 		t.Fatalf("unexpected windows defaults: %+v", winDef)
 	}
 
@@ -129,7 +129,7 @@ func TestFileManager_NormalizeRollbackUnsubscribeAndCloneIsolation(t *testing.T)
 		t.Fatalf("MkdirAll() error = %v", err)
 	}
 	// Write partial/invalid fields to verify normalization on load
-	raw := `{"popupPosition":"invalid","theme":"neon","maxBlobSizeMB":-1,"maxTextSizeMB":0,"retentionDays":-5,"maxItems":-10,"deviceId":"","ignoredAppBundleIDs":null}`
+	raw := `{"popupPosition":"invalid","theme":"neon","keepAwakeMode":"bogus","maxBlobSizeMB":-1,"maxTextSizeMB":0,"retentionDays":-5,"maxItems":-10,"deviceId":"","ignoredAppBundleIDs":null}`
 	if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
 		t.Fatalf("WriteFile() error = %v", err)
 	}
@@ -140,7 +140,7 @@ func TestFileManager_NormalizeRollbackUnsubscribeAndCloneIsolation(t *testing.T)
 	}
 
 	got := mgr.Get()
-	if got.PopupPosition != "tray" || got.Theme != "system" || got.MaxBlobSizeMB != 50 || got.MaxTextSizeMB != 5 {
+	if got.PopupPosition != "tray" || got.Theme != "system" || got.KeepAwakeMode != "display" || got.MaxBlobSizeMB != 50 || got.MaxTextSizeMB != 5 {
 		t.Fatalf("normalization failed: %+v", got)
 	}
 	if got.RetentionDays != 0 || got.MaxItems != 0 || got.DeviceID == "" || got.IgnoredAppBundleIDs == nil {

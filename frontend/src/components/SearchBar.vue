@@ -7,6 +7,9 @@ defineProps<{
   paused: boolean
   screenshotEnabled?: boolean
   screenshotHint?: string
+  keepAwakeEnabled?: boolean
+  keepAwakeActive?: boolean
+  keepAwakeHint?: string
 }>()
 
 const isWin = isWindowsPlatform()
@@ -15,6 +18,7 @@ const emit = defineEmits<{
   (e: 'update:modelValue', v: string): void
   (e: 'resume'): void
   (e: 'startScreenshot'): void
+  (e: 'toggleKeepAwake'): void
   (e: 'openSettings'): void
 }>()
 
@@ -84,6 +88,36 @@ defineExpose({
       >
         <path d="M4 1.8v9.2a1 1 0 0 0 1 1h9.2" />
         <path d="M1.8 4H11a1 1 0 0 1 1 1v9.2" />
+      </svg>
+    </button>
+
+    <button
+      v-if="keepAwakeEnabled"
+      type="button"
+      data-testid="popup-keep-awake-btn"
+      :aria-pressed="Boolean(keepAwakeActive)"
+      :title="keepAwakeHint || (keepAwakeActive ? '正在阻止休眠（点击关闭）' : '开启阻止休眠')"
+      class="p-1.5 rounded-lg transition-colors"
+      :class="
+        keepAwakeActive
+          ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400 hover:bg-amber-500/25'
+          : 'text-neutral-500 hover:text-neutral-800 dark:hover:text-neutral-200 hover:bg-black/5 dark:hover:bg-white/10'
+      "
+      @mousedown.prevent
+      @click="emit('toggleKeepAwake')"
+    >
+      <svg
+        class="w-3.5 h-3.5"
+        viewBox="0 0 16 16"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="1.5"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+      >
+        <path v-if="keepAwakeActive" d="M5.2 2.2v1.9M8.3 2.2v1.9" />
+        <path d="M3 6.2h7.5v3.5A3.3 3.3 0 0 1 7.2 13H6.3A3.3 3.3 0 0 1 3 9.7V6.2Z" />
+        <path d="M10.5 7.2h1.1a1.6 1.6 0 0 1 0 3.2h-1.1" />
       </svg>
     </button>
 

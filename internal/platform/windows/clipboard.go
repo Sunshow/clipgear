@@ -36,6 +36,12 @@ type Adapter struct {
 	settingsHwnd          uintptr
 	settingsOpen          bool
 	pasteTargetIsSettings bool
+
+	powerMu         sync.Mutex
+	powerHandle     uintptr
+	powerSystemSet  bool
+	powerDisplaySet bool
+	powerExecSet    bool
 }
 
 var (
@@ -45,6 +51,7 @@ var (
 	_ platform.CredentialStore    = (*Adapter)(nil)
 	_ platform.ScreenCapturer     = (*Adapter)(nil)
 	_ platform.InputSourceManager = (*Adapter)(nil)
+	_ platform.SleepInhibitor     = (*Adapter)(nil)
 )
 
 func NewAdapter() *Adapter {

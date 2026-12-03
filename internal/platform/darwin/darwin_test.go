@@ -389,6 +389,36 @@ func TestDarwinAdapter_WatchChangesAndAppIcon(t *testing.T) {
 	if err := adapter.ConfigureFloatingPanel(0); err != nil {
 		t.Fatalf("ConfigureFloatingPanel(0) error = %v", err)
 	}
+
+	// 测试 IOKit 防休眠断言（防息屏 -> 仅防系统睡眠 -> 幂等重复 -> 释放，且在独立 OS 线程安全）
+	t.Cleanup(func() {
+		_ = adapter.SetPreventSleep(false, false)
+	})
+	powerErrCh := make(chan error, 1)
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		if err := adapter.SetPreventSleep(true, true); err != nil {
+			powerErrCh <- err
+			return
+		}
+		if err := adapter.SetPreventSleep(true, true); err != nil {
+			powerErrCh <- err
+			return
+		}
+		if err := adapter.SetPreventSleep(true, false); err != nil {
+			powerErrCh <- err
+			return
+		}
+		if err := adapter.SetPreventSleep(false, false); err != nil {
+			powerErrCh <- err
+			return
+		}
+		powerErrCh <- adapter.SetPreventSleep(false, false)
+	}()
+	if err := <-powerErrCh; err != nil {
+		t.Fatalf("SetPreventSleep() sequence error = %v", err)
+	}
 }
 
 func TestDarwinAdapter_GoroutinePoolAndInvalidArguments(t *testing.T) {

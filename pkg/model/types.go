@@ -235,3 +235,13 @@ type InputSourceInfo struct {
 	Name    string `json:"name"`
 	IsASCII bool   `json:"isAscii,omitempty"`
 }
+
+const (
+	KeepAwakeModeDisplay = "display"
+	KeepAwakeModeSystem  = "system"
+)
+
+type KeepAwakeStatus struct {
+	Active bool   `json:"active"`
+	Mode   string `json:"mode"`
+}

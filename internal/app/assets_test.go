@@ -190,10 +190,13 @@ type mockWinCtrl struct {
 	quitCount        int
 	rebindErr        error
 	rebindScErr      error
+	rebindKaErr      error
 	lastOldSc        string
 	lastNewSc        string
 	lastOldShotSc    string
 	lastNewShotSc    string
+	lastOldAwakeSc   string
+	lastNewAwakeSc   string
 }
 
 func (m *mockWinCtrl) HidePopup() {
@@ -266,6 +269,14 @@ func (m *mockWinCtrl) RebindScreenshotShortcut(oldShortcut, newShortcut string) 
 	m.lastOldShotSc = oldShortcut
 	m.lastNewShotSc = newShortcut
 	return m.rebindScErr
+}
+
+func (m *mockWinCtrl) RebindKeepAwakeShortcut(oldShortcut, newShortcut string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.lastOldAwakeSc = oldShortcut
+	m.lastNewAwakeSc = newShortcut
+	return m.rebindKaErr
 }
 
 func (m *mockWinCtrl) Quit() {
