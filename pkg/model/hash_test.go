@@ -94,3 +94,70 @@ func TestMakeSnippet(t *testing.T) {
 		t.Fatalf("expected 2-emoji snippet, got %q (truncated=%v)", emoji, truncated)
 	}
 }
+
+func TestVirtualPlaceholderAndSafeFileHelpers(t *testing.T) {
+	// 1. 网易 UU 远程 .uuremote_* 虚拟占位文件识别（跨平台路径与大小写）
+	placeholders := []string{
+		"/private/var/folders/xx/T/.uuremote_aeawu877252028485871",
+		".uuremote_aeawu877252028485871",
+		`C:\Users\demo\AppData\Local\Temp\.UURemote_998877`,
+	}
+	for _, p := range placeholders {
+		if !model.IsVirtualPlaceholderFilePath(p) {
+			t.Fatalf("expected %q to be recognized as virtual placeholder", p)
+		}
+	}
+	realFiles := []string{
+		"/Users/demo/report.pdf",
+		"/Users/demo/.gitignore",
+		"/Users/demo/.env.local",
+		`D:\Projects\uuremote_notes.txt`,
+	}
+	for _, p := range realFiles {
+		if model.IsVirtualPlaceholderFilePath(p) {
+			t.Fatalf("expected %q NOT to be treated as virtual placeholder", p)
+		}
+	}
+
+	// 2. 文件名安全清洗与重名去重（大小写不敏感）
+	if got := model.SanitizeFileName("../../etc/passwd"); got != "passwd" {
+		t.Fatalf("SanitizeFileName traversal = %q, want passwd", got)
+	}
+	if got := model.SanitizeFileName("CON.txt"); got != "_CON.txt" {
+		t.Fatalf("SanitizeFileName Windows reserved = %q, want _CON.txt", got)
+	}
+	names := model.UniqueSafeFileNames([]string{"Report.pdf", "report.pdf", "report.pdf"})
+	wantNames := []string{"Report.pdf", "report (2).pdf", "report (3).pdf"}
+	if !reflect.DeepEqual(names, wantNames) {
+		t.Fatalf("UniqueSafeFileNames = %v, want %v", names, wantNames)
+	}
+
+	// 3. 同步文件格式 UTI、PreviewMeta 解析与内容哈希顺序无关性
+	uti := model.FormatSyncedFileUTI(2)
+	if !model.IsSyncedFileFormatUTI(uti) {
+		t.Fatalf("IsSyncedFileFormatUTI(%q) = false, want true", uti)
+	}
+	rawMeta := `{"count":2,"fileSync":true,"totalBytes":5,"syncedFiles":[{"name":"a.txt","byteSize":5,"sha256":"1111","uti":"com.sunshow.clipgear.file-data:0"},{"name":"b.txt","byteSize":0,"sha256":"2222","uti":"com.sunshow.clipgear.file-data:1"}]}`
+	if !model.HasSyncedFilesMeta(rawMeta) {
+		t.Fatal("expected HasSyncedFilesMeta=true")
+	}
+	parsed, totalBytes, ok := model.ParseSyncedFilesMeta(rawMeta)
+	if !ok || totalBytes != 5 || len(parsed) != 2 || parsed[0].Name != "a.txt" || parsed[1].Name != "b.txt" {
+		t.Fatalf("ParseSyncedFilesMeta unexpected: ok=%v total=%d parsed=%+v", ok, totalBytes, parsed)
+	}
+	if model.HasSyncedFilesMeta(`{"count":1,"firstName":"local.zip"}`) {
+		t.Fatal("expected HasSyncedFilesMeta=false for local-only file meta")
+	}
+
+	ha := model.HashSyncedFiles([]model.SyncedFileMeta{
+		{Name: "b.txt", ByteSize: 10, SHA256: "bbbb"},
+		{Name: "a.txt", ByteSize: 5, SHA256: "aaaa"},
+	})
+	hb := model.HashSyncedFiles([]model.SyncedFileMeta{
+		{Name: "a.txt", ByteSize: 5, SHA256: "aaaa"},
+		{Name: "b.txt", ByteSize: 10, SHA256: "bbbb"},
+	})
+	if ha != hb || ha == model.HashFiles([]string{"/tmp/a.txt", "/tmp/b.txt"}) {
+		t.Fatalf("expected deterministic isolated synced-file hash, got %q vs %q", ha, hb)
+	}
+}

@@ -213,12 +213,28 @@ function openContextMenu(payload: { item: ClipItemSummary; x: number; y: number 
   }
 }
 
+function canSaveAsItem(item: { primaryType: string } | null | undefined): boolean {
+  return item?.primaryType === 'file' || item?.primaryType === 'image'
+}
+
 async function onContextPaste(itemId: string, mode: PasteMode) {
   closeContextMenu()
   try {
     state.previewDetail.value = null
     state.isEditingPreview.value = false
     await props.api.pasteItem(itemId, mode)
+  } catch (err) {
+    reportError(err)
+  }
+}
+
+async function onContextSaveAs(itemId: string) {
+  closeContextMenu()
+  if (!props.api.saveItemAs) return
+  try {
+    state.previewDetail.value = null
+    state.isEditingPreview.value = false
+    await props.api.saveItemAs(itemId)
   } catch (err) {
     reportError(err)
   }
@@ -469,6 +485,15 @@ function onGlobalKeyDown(e: KeyboardEvent) {
   const shortcuts = effectiveShortcuts.value
 
   if (state.previewDetail.value) {
+    if (
+      isPrimaryModifierOnly(e, isWin) &&
+      e.key.toLowerCase() === 's' &&
+      canSaveAsItem(state.previewDetail.value)
+    ) {
+      e.preventDefault()
+      void onContextSaveAs(state.previewDetail.value.id)
+      return
+    }
     if (matchesShortcut(e, shortcuts.plainPasteShortcut)) {
       e.preventDefault()
       pasteFromPreview('plaintext')
@@ -575,6 +600,16 @@ function onGlobalKeyDown(e: KeyboardEvent) {
     void state
       .triggerPaste(state.selectedIndex.value, e.shiftKey ? 'plaintext' : 'original')
       .catch(reportError)
+    return
+  }
+
+  if (
+    isPrimaryModifierOnly(e, isWin) &&
+    e.key.toLowerCase() === 's' &&
+    canSaveAsItem(state.selectedItem.value)
+  ) {
+    e.preventDefault()
+    void onContextSaveAs(state.selectedItem.value!.id)
     return
   }
 
@@ -912,6 +947,15 @@ onUnmounted(() => {
         预览 / 编辑 (Space)
       </button>
       <button
+        v-if="canSaveAsItem(contextMenu.item)"
+        type="button"
+        data-testid="context-save-as"
+        class="w-full px-3 py-1.5 text-left hover:bg-blue-500 hover:text-white"
+        @click="onContextSaveAs(contextMenu.item.id)"
+      >
+        {{ isWin ? '另存为... (Ctrl+S)' : '另存为... (⌘S)' }}
+      </button>
+      <button
         type="button"
         class="w-full px-3 py-1.5 text-left hover:bg-blue-500 hover:text-white"
         @click="onContextTogglePin(contextMenu.item)"
@@ -949,6 +993,7 @@ onUnmounted(() => {
       @start-edit="state.isEditingPreview.value = true"
       @cancel-edit="state.isEditingPreview.value = false"
       @save-edit="onSaveEdit"
+      @save-as="state.previewDetail.value && onContextSaveAs(state.previewDetail.value.id)"
     />
   </div>
 </template>

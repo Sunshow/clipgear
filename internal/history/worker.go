@@ -115,6 +115,9 @@ func (s *DefaultService) RunMaintenanceNow(ctx context.Context) error {
 			return err
 		}
 		purgeCommitted = true
+		if activeFiles, fErr := s.store.ListActiveFileItemIDs(ctx); fErr == nil {
+			_, _ = s.blobs.PruneStagedFiles(activeFiles)
+		}
 		_, err = s.blobs.DeleteUnreferenced(refs)
 		return err
 	}()

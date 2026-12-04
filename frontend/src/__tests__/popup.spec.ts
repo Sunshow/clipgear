@@ -855,4 +855,130 @@ describe('QuickPreviewModal specialized types', () => {
     expect(items[1].find('span').classes()).toContain('line-through')
     fileWrapper.unmount()
   })
+
+  it('supports Save As in QuickPreviewModal and PopupView context menu / Cmd+S, and renders synced file badges', async () => {
+    const remoteFileDetail: ClipItemDetail = {
+      id: 'file-remote-1',
+      primaryType: 'file',
+      snippet: 'design.fig',
+      plainText: 'design.fig\nvideo.mp4',
+      truncated: false,
+      charCount: 20,
+      byteSize: 2048,
+      previewMeta: JSON.stringify({
+        count: 2,
+        firstName: 'design.fig',
+        fileSync: true,
+        totalBytes: 5 * 1024 * 1024,
+      }),
+      sourceAppId: 'com.apple.finder',
+      sourceAppName: 'Finder',
+      isPinned: false,
+      collectionIds: [],
+      copyCount: 1,
+      lastCopiedAt: 2000,
+      createdAt: 2000,
+      files: [
+        {
+          path: 'design.fig',
+          name: 'design.fig',
+          byteSize: 512 * 1024,
+          isDir: false,
+          exists: true,
+          synced: true,
+          cached: true,
+        },
+        {
+          path: 'video.mp4',
+          name: 'video.mp4',
+          byteSize: 4 * 1024 * 1024,
+          isDir: false,
+          exists: false,
+          synced: true,
+          cached: false,
+        },
+      ],
+    }
+
+    const modal = mount(QuickPreviewModal, {
+      props: { detail: remoteFileDetail, editing: false },
+    })
+    expect(modal.text()).toContain('已缓存可粘贴')
+    expect(modal.text()).toContain('云端按需下载')
+    expect(modal.text()).toContain('2 个项目 · 5.00 MB')
+    const saveBtn = modal.find('[data-testid="preview-save-as-btn"]')
+    expect(saveBtn.exists()).toBe(true)
+    await saveBtn.trigger('click')
+    expect(modal.emitted('saveAs')).toHaveLength(1)
+    modal.unmount()
+
+    // PopupView 右键菜单与 ⌘S 快捷键触发 saveItemAs
+    const seed: ClipItemSummary[] = [
+      {
+        id: 'file-sync-item',
+        primaryType: 'file',
+        snippet: 'report.pdf',
+        truncated: false,
+        charCount: 10,
+        byteSize: 102400,
+        previewMeta: JSON.stringify({
+          count: 1,
+          firstName: 'report.pdf',
+          fileSync: true,
+          totalBytes: 102400,
+        }),
+        sourceAppId: 'com.apple.finder',
+        sourceAppName: 'Finder',
+        isPinned: false,
+        collectionIds: [],
+        copyCount: 1,
+        lastCopiedAt: Date.now(),
+        createdAt: Date.now(),
+      } as any,
+      {
+        id: 'text-item',
+        primaryType: 'text',
+        snippet: 'plain note',
+        truncated: false,
+        charCount: 10,
+        byteSize: 10,
+        previewMeta: '{}',
+        sourceAppId: 'com.apple.Notes',
+        sourceAppName: 'Notes',
+        isPinned: false,
+        collectionIds: [],
+        copyCount: 1,
+        lastCopiedAt: Date.now() - 1000,
+      },
+    ]
+    const api = createMockAPI(seed)
+    api.saveItemAs = vi.fn(async () => '/Users/demo/Saved/report.pdf')
+
+    const popup = mount(PopupView, { props: { api } })
+    await flushPromises()
+
+    // ClipCard 展示云端同步徽标与文件体积
+    expect(popup.text()).toContain('云端')
+    expect(popup.text()).toContain('100.0 KB')
+
+    // 文件条目右键菜单包含「另存为...」，文本条目不包含
+    const cards = popup.findAllComponents({ name: 'ClipCard' })
+    await cards[1].find('.group').trigger('contextmenu', { clientX: 80, clientY: 120 })
+    expect(popup.find('[data-testid="context-save-as"]').exists()).toBe(false)
+
+    await cards[0].find('.group').trigger('contextmenu', { clientX: 80, clientY: 100 })
+    const ctxSaveBtn = popup.find('[data-testid="context-save-as"]')
+    expect(ctxSaveBtn.exists()).toBe(true)
+    await ctxSaveBtn.trigger('click')
+    await flushPromises()
+    expect(api.saveItemAs).toHaveBeenCalledTimes(1)
+    expect(api.saveItemAs).toHaveBeenLastCalledWith('file-sync-item')
+
+    // 选中文件条目按 ⌘S 直接触发另存为
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', metaKey: true }))
+    await flushPromises()
+    expect(api.saveItemAs).toHaveBeenCalledTimes(2)
+
+    popup.unmount()
+  })
 })

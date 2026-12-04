@@ -41,6 +41,7 @@ void cg_configure_floating_panel(uintptr_t ns_window_ptr);
 int cg_is_window_visible(uintptr_t ns_window_ptr);
 void cg_set_settings_window_open(uintptr_t ns_window_ptr, int is_open);
 void cg_set_accessory_policy(void);
+void cg_activate_app_foreground(void);
 void cg_capture_previous_app(const char *self_bundle_id);
 
 typedef struct {

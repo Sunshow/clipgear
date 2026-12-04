@@ -349,3 +349,29 @@ func TestCoordinator_AllowsSensitiveWhenIgnoreConcealedDisabled(t *testing.T) {
 		t.Fatalf("expected sensitive item allowed when IgnoreConcealed=false, got %+v", got)
 	}
 }
+
+func TestClassifySnapshot_DropsUURemoteVirtualPlaceholderFiles(t *testing.T) {
+	// 1. 仅含 .uuremote_* 虚拟占位文件（即便伴随文件名纯文本与图标 TIFF），整条快照直接丢弃，绝不降级为文本或图片
+	uuOnlySnap := platform.RawSnapshot{
+		FileURLs: []string{"/private/var/folders/tmp/.uuremote_aeawu877252028485871"},
+		Formats: []platform.FormatData{
+			{UTI: "public.utf8-plain-text", Bytes: []byte(".uuremote_aeawu877252028485871")},
+			{UTI: "public.tiff", Bytes: []byte("fake-generic-file-icon")},
+		},
+	}
+	if _, ok, oversized := capture.ClassifySnapshot(uuOnlySnap, 50*1024*1024, 5*1024*1024); ok || oversized {
+		t.Fatalf("expected .uuremote_* placeholder snapshot dropped completely, got ok=%v oversized=%v", ok, oversized)
+	}
+
+	// 2. 混合真实文件与虚拟占位文件时，仅剔除虚拟占位文件并保留真实文件
+	mixedSnap := platform.RawSnapshot{
+		FileURLs: []string{
+			"/private/var/folders/tmp/.uuremote_aeawu877252028485871",
+			"/Users/demo/design.sketch",
+		},
+	}
+	res, ok, _ := capture.ClassifySnapshot(mixedSnap, 50*1024*1024, 5*1024*1024)
+	if !ok || res.PrimaryType != model.TypeFile || len(res.FileURLs) != 1 || res.PreviewMeta["firstName"] != "design.sketch" {
+		t.Fatalf("expected only real file retained, got ok=%v res=%+v", ok, res)
+	}
+}

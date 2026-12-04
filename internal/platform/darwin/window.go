@@ -29,6 +29,10 @@ func (a *Adapter) SetAccessoryPolicy() {
 	C.cg_set_accessory_policy()
 }
 
+func (a *Adapter) ActivateAppForeground() {
+	C.cg_activate_app_foreground()
+}
+
 func (a *Adapter) ConfigureFloatingPanel(nativeWindowPtr uintptr) error {
 	C.cg_configure_floating_panel(C.uintptr_t(nativeWindowPtr))
 	return nil

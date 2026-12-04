@@ -1,11 +1,13 @@
 package model
 
 const (
-	AppBundleID          = "com.sunshow.clipgear"
-	SelfWriteMarkerUTI   = "com.sunshow.clipgear.internal"
-	BenchmarkAppBundleID = "dev.clipgear.benchmark"
-	MaxSnippetRunes      = 300
-	InlineFormatMaxBytes = 16 * 1024
+	AppBundleID            = "com.sunshow.clipgear"
+	SelfWriteMarkerUTI     = "com.sunshow.clipgear.internal"
+	BenchmarkAppBundleID   = "dev.clipgear.benchmark"
+	FileURLFormatUTI       = "public.file-url"
+	SyncedFileFormatPrefix = "com.sunshow.clipgear.file-data:"
+	MaxSnippetRunes        = 300
+	InlineFormatMaxBytes   = 16 * 1024
 )
 
 type PrimaryType string
@@ -39,6 +41,21 @@ const (
 	PastePlainText PasteMode = "plaintext"
 )
 
+type SaveAsMode string
+
+const (
+	SaveAsSingleFile SaveAsMode = "single_file"
+	SaveAsDirectory  SaveAsMode = "directory"
+)
+
+type SaveAsPlan struct {
+	ItemID          string      `json:"itemId"`
+	PrimaryType     PrimaryType `json:"primaryType"`
+	Mode            SaveAsMode  `json:"mode"`
+	DefaultFileName string      `json:"defaultFileName,omitempty"`
+	FileCount       int         `json:"fileCount"`
+}
+
 type ListQuery struct {
 	Filter       FilterTab `json:"filter"`
 	CollectionID string    `json:"collectionId,omitempty"`
@@ -71,11 +88,22 @@ type ListResult struct {
 	TotalCount int64             `json:"totalCount"`
 }
 
+type SyncedFileMeta struct {
+	Name      string `json:"name"`
+	ByteSize  int64  `json:"byteSize"`
+	SHA256    string `json:"sha256"`
+	UTI       string `json:"uti"`
+	ModTimeMs int64  `json:"modTimeMs,omitempty"`
+}
+
 type FileEntryStatus struct {
-	Path   string `json:"path"`
-	Name   string `json:"name"`
-	IsDir  bool   `json:"isDir"`
-	Exists bool   `json:"exists"`
+	Path     string `json:"path"`
+	Name     string `json:"name"`
+	ByteSize int64  `json:"byteSize,omitempty"`
+	IsDir    bool   `json:"isDir"`
+	Exists   bool   `json:"exists"`
+	Synced   bool   `json:"synced,omitempty"`
+	Cached   bool   `json:"cached,omitempty"`
 }
 
 type ClipItemDetail struct {

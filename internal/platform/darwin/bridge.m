@@ -279,6 +279,16 @@ void cg_set_accessory_policy(void) {
     });
 }
 
+void cg_activate_app_foreground(void) {
+    run_on_main_sync(^{
+        @autoreleasepool {
+            if (NSApp != nil) {
+                [NSApp activateIgnoringOtherApps:YES];
+            }
+        }
+    });
+}
+
 static void make_subview_webviews_transparent(NSView *root) {
     if (!root) return;
     NSColor *clear = [NSColor clearColor];

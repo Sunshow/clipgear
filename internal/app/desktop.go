@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -127,10 +128,10 @@ func isRemoteSyncClipChange(payload any) bool {
 	switch m := payload.(type) {
 	case map[string]any:
 		reason, _ := m["reason"].(string)
-		return reason == "synced" || reason == "remote_thumb_ready"
+		return reason == "synced" || reason == "remote_thumb_ready" || reason == "remote_blob_ready"
 	case map[string]string:
 		reason := m["reason"]
-		return reason == "synced" || reason == "remote_thumb_ready"
+		return reason == "synced" || reason == "remote_thumb_ready" || reason == "remote_blob_ready"
 	default:
 		return false
 	}
@@ -1287,6 +1288,83 @@ func (d *DesktopApp) ConsumePendingSettingsTab() string {
 
 func (d *DesktopApp) SetContextMenuOpen(open bool) {
 	d.contextMenuOpen.Store(open)
+}
+
+type foregroundActivator interface {
+	ActivateAppForeground()
+}
+
+func isDialogCancelledErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(strings.TrimSpace(err.Error()))
+	return msg == "cancelled" || msg == "canceled"
+}
+
+func defaultUserDownloadsDir() string {
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		dl := filepath.Join(home, "Downloads")
+		if st, statErr := os.Stat(dl); statErr == nil && st.IsDir() {
+			return dl
+		}
+		return home
+	}
+	return ""
+}
+
+func (d *DesktopApp) PromptSaveFile(defaultFilename string) (string, error) {
+	if d.wailsApp == nil {
+		return "", errors.New("application dialog manager is unavailable")
+	}
+	if activator, ok := d.winInt.(foregroundActivator); ok {
+		activator.ActivateAppForeground()
+	}
+	dlg := d.wailsApp.Dialog.SaveFile().
+		CanCreateDirectories(true).
+		AllowsOtherFileTypes(true)
+	if dir := defaultUserDownloadsDir(); dir != "" {
+		dlg.SetDirectory(dir)
+	}
+	if strings.TrimSpace(defaultFilename) != "" {
+		dlg.SetFilename(strings.TrimSpace(defaultFilename))
+	}
+	selected, err := dlg.PromptForSingleSelection()
+	if isDialogCancelledErr(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(selected), nil
+}
+
+func (d *DesktopApp) PromptSelectDirectory(message string) (string, error) {
+	if d.wailsApp == nil {
+		return "", errors.New("application dialog manager is unavailable")
+	}
+	if activator, ok := d.winInt.(foregroundActivator); ok {
+		activator.ActivateAppForeground()
+	}
+	dlg := d.wailsApp.Dialog.OpenFile().
+		CanChooseDirectories(true).
+		CanChooseFiles(false).
+		CanCreateDirectories(true)
+	if dir := defaultUserDownloadsDir(); dir != "" {
+		dlg.SetDirectory(dir)
+	}
+	if strings.TrimSpace(message) != "" {
+		dlg.SetTitle(strings.TrimSpace(message))
+		dlg.SetMessage(strings.TrimSpace(message))
+	}
+	selected, err := dlg.PromptForSingleSelection()
+	if isDialogCancelledErr(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(selected), nil
 }
 
 func (d *DesktopApp) Quit() {

@@ -37,8 +37,11 @@ export interface ListResult {
 export interface FileEntryStatus {
   path: string
   name: string
+  byteSize?: number
   isDir: boolean
   exists: boolean
+  synced?: boolean
+  cached?: boolean
 }
 
 export interface ClipItemDetail extends ClipItemSummary {
@@ -93,6 +96,9 @@ export interface AppConfig {
   deviceName: string
   autoRelayClipboard: boolean
   autoPrefetchMaxMB: number
+  syncFilesEnabled?: boolean
+  maxFileSyncSizeMB?: number
+  autoPrefetchFileMaxMB?: number
   autoCheckUpdates?: boolean
 }
 

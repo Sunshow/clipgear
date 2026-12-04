@@ -31,9 +31,10 @@ func (s *SQLiteStore) ClearUnprotectedHistory(ctx context.Context, nowMs int64) 
 		prevUpdated int64
 		primaryType string
 		sourceAppID string
+		previewMeta string
 	}
 	rows, err := tx.QueryContext(ctx,
-		`SELECT id, updated_at, primary_type, source_app_id
+		`SELECT id, updated_at, primary_type, source_app_id, preview_meta
 		 FROM clip_items
 		 WHERE deleted_at IS NULL AND `+unprotectedFilterSQL,
 	)
@@ -43,7 +44,7 @@ func (s *SQLiteStore) ClearUnprotectedHistory(ctx context.Context, nowMs int64) 
 	var candidates []clearCandidate
 	for rows.Next() {
 		var c clearCandidate
-		if scanErr := rows.Scan(&c.id, &c.prevUpdated, &c.primaryType, &c.sourceAppID); scanErr != nil {
+		if scanErr := rows.Scan(&c.id, &c.prevUpdated, &c.primaryType, &c.sourceAppID, &c.previewMeta); scanErr != nil {
 			_ = rows.Close()
 			return 0, scanErr
 		}
@@ -79,7 +80,7 @@ func (s *SQLiteStore) ClearUnprotectedHistory(ctx context.Context, nowMs int64) 
 		if _, err := stmtUpdate.ExecContext(ctx, nextTs, nextTs, c.id); err != nil {
 			return 0, err
 		}
-		if bound && isSyncableItem(c.primaryType, c.sourceAppID) {
+		if bound && isSyncableItem(c.primaryType, c.sourceAppID, c.previewMeta) {
 			if err := enqueueOutboxTx(ctx, tx, syncproto.EntityTypeClipItem, c.id, nextTs); err != nil {
 				return 0, err
 			}
@@ -91,6 +92,27 @@ func (s *SQLiteStore) ClearUnprotectedHistory(ctx context.Context, nowMs int64) 
 		return 0, err
 	}
 	return int64(len(candidates)), nil
+}
+
+func (s *SQLiteStore) ListActiveFileItemIDs(ctx context.Context) (map[string]struct{}, error) {
+	rows, err := s.readDB.QueryContext(ctx,
+		`SELECT id FROM clip_items WHERE deleted_at IS NULL AND primary_type = ?`,
+		string(model.TypeFile),
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make(map[string]struct{})
+	for rows.Next() {
+		var id string
+		if scanErr := rows.Scan(&id); scanErr != nil {
+			return nil, scanErr
+		}
+		out[id] = struct{}{}
+	}
+	return out, rows.Err()
 }
 
 func (s *SQLiteStore) RunRetentionAndPurge(

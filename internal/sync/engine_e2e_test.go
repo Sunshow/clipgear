@@ -416,7 +416,7 @@ func (b *clientEventBus) Emit(eventName string, payload any) {
 	if eventName == "clip:changed" && ctrl != nil {
 		if m, ok := payload.(map[string]any); ok {
 			reason, _ := m["reason"].(string)
-			if reason == "synced" || reason == "remote_thumb_ready" {
+			if reason == "synced" || reason == "remote_thumb_ready" || reason == "remote_blob_ready" {
 				return
 			}
 		}
@@ -2180,5 +2180,185 @@ func TestSyncE2E_LocalFSStorageDriver_ZeroS3Dependency(t *testing.T) {
 	fetchedBytes, err := clientB.blobs.GetBytesContext(ctx, syncedImgHash)
 	if err != nil || len(fetchedBytes) == 0 {
 		t.Fatalf("GetBytesContext on B via LocalFSStore failed: len=%d err=%v", len(fetchedBytes), err)
+	}
+}
+
+func TestSyncE2E_FileSync_PrefetchRelay_PrivacyStrip_AndOnDemandPaste(t *testing.T) {
+	srv := newSyncTestServer(t)
+	clientA := newDesktopTestClient(t, "FileA", "dev-file-a")
+	clientB := newDesktopTestClient(t, "FileB", "dev-file-b")
+	ctx := context.Background()
+
+	// B 开启跨设备实时接力剪贴板与 10 MB 自动预下载远端文件
+	if _, err := clientB.cfgMgr.Update(func(c *config.AppConfig) error {
+		c.AutoRelayClipboard = true
+		c.AutoPrefetchFileMaxMB = 10
+		return nil
+	}); err != nil {
+		t.Fatalf("configure clientB: %v", err)
+	}
+
+	if _, err := clientA.engine.Register(ctx, model.SyncAuthInput{
+		ServerURL:  srv.httpSrv.URL,
+		Username:   "fileuser",
+		Password:   "login-file-pass-123",
+		DeviceName: "Mac A",
+	}); err != nil {
+		t.Fatalf("Register A: %v", err)
+	}
+	if _, err := clientA.engine.InitVault(ctx, "file-vault-secret-888"); err != nil {
+		t.Fatalf("InitVault A: %v", err)
+	}
+	if _, err := clientB.engine.Login(ctx, model.SyncAuthInput{
+		ServerURL:  srv.httpSrv.URL,
+		Username:   "fileuser",
+		Password:   "login-file-pass-123",
+		DeviceName: "Win B",
+	}); err != nil {
+		t.Fatalf("Login B: %v", err)
+	}
+	if _, err := clientB.engine.UnlockVault(ctx, "file-vault-secret-888"); err != nil {
+		t.Fatalf("UnlockVault B: %v", err)
+	}
+
+	waitForCondition(t, 5*time.Second, "both devices idle", func() bool {
+		stA, _ := clientA.engine.GetStatus(ctx)
+		stB, _ := clientB.engine.GetStatus(ctx)
+		return stA.State == model.SyncStateIdle && stB.State == model.SyncStateIdle
+	})
+
+	// 1. A 复制两个普通文件（内联小文件 + >16KB 外部加密 Blob）与一个本地文件夹
+	secretDir := filepath.Join(t.TempDir(), "secret-private-path")
+	_ = os.MkdirAll(secretDir, 0o755)
+	inlineDoc := filepath.Join(secretDir, "notes.md")
+	largeBin := filepath.Join(secretDir, "dataset.bin")
+	inlineBytes := []byte("# Cross-Device Synced Note\n")
+	largeBytes := bytes.Repeat([]byte("encrypted-blob-chunk-"), 1200) // ~25.2 KB > 16 KB
+	_ = os.WriteFile(inlineDoc, inlineBytes, 0o644)
+	_ = os.WriteFile(largeBin, largeBytes, 0o644)
+
+	localFolder := filepath.Join(secretDir, "node_modules")
+	_ = os.MkdirAll(localFolder, 0o755)
+
+	if err := clientA.hist.Ingest(ctx, capture.IngestPayload{
+		PrimaryType: model.TypeFile,
+		FileURLs:    []string{localFolder},
+		PreviewMeta: map[string]any{"isDir": true},
+		SourceApp:   platform.AppInfo{BundleID: "com.apple.finder", Name: "Finder"},
+	}); err != nil {
+		t.Fatalf("Ingest folder on A: %v", err)
+	}
+	if err := clientA.hist.Ingest(ctx, capture.IngestPayload{
+		PrimaryType: model.TypeFile,
+		FileURLs:    []string{inlineDoc, largeBin},
+		PreviewMeta: map[string]any{},
+		SourceApp:   platform.AppInfo{BundleID: "com.apple.finder", Name: "Finder"},
+	}); err != nil {
+		t.Fatalf("Ingest synced files on A: %v", err)
+	}
+
+	// 验证 B 仅收到普通文件条目（文件夹不上传），且 B 自动预下载暂存并接力写入系统剪贴板 FileURLs！
+	var syncedFileID string
+	waitForCondition(t, 6*time.Second, "Client B prefetches, stages, and relays synced files to clipboard", func() bool {
+		res, err := clientB.hist.ListItems(ctx, model.ListQuery{Filter: model.FilterFile, Limit: 10})
+		if err != nil || len(res.Items) != 1 {
+			return false
+		}
+		syncedFileID = res.Items[0].ID
+		lastClip, ok := clientB.clipboard.LastWritten()
+		if !ok || !lastClip.MarkSelfWrite || len(lastClip.FileURLs) != 2 {
+			return false
+		}
+		for _, p := range lastClip.FileURLs {
+			if _, stErr := os.Stat(p); stErr != nil {
+				return false
+			}
+		}
+		return true
+	})
+
+	// 验证隐私脱敏：B 收到的记录绝不包含 A 的本地私有目录路径 "secret-private-path"
+	detailB, err := clientB.hist.GetItemDetail(ctx, syncedFileID)
+	if err != nil {
+		t.Fatalf("GetItemDetail on B: %v", err)
+	}
+	if strings.Contains(detailB.PlainText, "secret-private-path") || strings.Contains(detailB.PreviewMeta, "secret-private-path") {
+		t.Fatalf("expected sender local path stripped before upload, got plain=%q meta=%s", detailB.PlainText, detailB.PreviewMeta)
+	}
+	if len(detailB.Files) != 2 || !detailB.Files[0].Synced || !detailB.Files[0].Cached || !detailB.Files[1].Synced || !detailB.Files[1].Cached {
+		t.Fatalf("expected both files Synced=true Cached=true on B, got %+v", detailB.Files)
+	}
+	lastClip, _ := clientB.clipboard.LastWritten()
+	relayedByName := make(map[string][]byte, len(lastClip.FileURLs))
+	for _, p := range lastClip.FileURLs {
+		b, readErr := os.ReadFile(p)
+		if readErr != nil {
+			t.Fatalf("read relayed staged file %q: %v", p, readErr)
+		}
+		relayedByName[filepath.Base(p)] = b
+	}
+	if !bytes.Equal(relayedByName["notes.md"], inlineBytes) || !bytes.Equal(relayedByName["dataset.bin"], largeBytes) {
+		t.Fatalf("relayed staged file contents mismatch on B: keys=%d", len(relayedByName))
+	}
+
+	// 2. 将 B 的 AutoPrefetchFileMaxMB 设为 0（仅按需下载）：新大文件仅同步元数据，粘贴或另存为时再按需拉取
+	if _, err := clientB.cfgMgr.Update(func(c *config.AppConfig) error {
+		c.AutoPrefetchFileMaxMB = 0
+		return nil
+	}); err != nil {
+		t.Fatalf("set AutoPrefetchFileMaxMB=0 on B: %v", err)
+	}
+	clientB.engine.OnConfigChanged()
+
+	lazyFile := filepath.Join(secretDir, "lazy-spec.pdf")
+	lazyBytes := bytes.Repeat([]byte("on-demand-pdf-data-"), 1500) // ~28.5 KB > 16 KB
+	_ = os.WriteFile(lazyFile, lazyBytes, 0o644)
+	writesBeforeLazy := clientB.clipboard.WriteCount()
+
+	if err := clientA.hist.Ingest(ctx, capture.IngestPayload{
+		PrimaryType: model.TypeFile,
+		FileURLs:    []string{lazyFile},
+		PreviewMeta: map[string]any{},
+		SourceApp:   platform.AppInfo{BundleID: "com.apple.finder", Name: "Finder"},
+	}); err != nil {
+		t.Fatalf("Ingest lazyFile on A: %v", err)
+	}
+
+	var lazyItemID string
+	waitForCondition(t, 6*time.Second, "Client B receives lazy file metadata", func() bool {
+		res, err := clientB.hist.ListItems(ctx, model.ListQuery{Filter: model.FilterFile, Limit: 10})
+		if err != nil || len(res.Items) != 2 {
+			return false
+		}
+		lazyItemID = res.Items[0].ID
+		return lazyItemID != syncedFileID
+	})
+
+	// 此时 AutoPrefetchFileMaxMB=0：未预下载，也不自动接力覆盖剪贴板
+	lazyDetailBefore, err := clientB.hist.GetItemDetail(ctx, lazyItemID)
+	if err != nil || len(lazyDetailBefore.Files) != 1 {
+		t.Fatalf("GetItemDetail(lazy before paste) error = %v", err)
+	}
+	if lazyDetailBefore.Files[0].Cached || lazyDetailBefore.Files[0].Exists || !lazyDetailBefore.Files[0].Synced {
+		t.Fatalf("expected lazy file Synced=true Cached=false Exists=false before on-demand paste, got %+v", lazyDetailBefore.Files[0])
+	}
+	if clientB.clipboard.WriteCount() != writesBeforeLazy {
+		t.Fatalf("expected no clipboard relay when AutoPrefetchFileMaxMB=0")
+	}
+
+	// B 上触发另存为与原格式粘贴：自动按需拉取解密并落盘暂存成功
+	saveTarget := filepath.Join(t.TempDir(), "downloaded-spec.pdf")
+	if _, err := clientB.hist.SaveItemToPath(ctx, lazyItemID, saveTarget); err != nil {
+		t.Fatalf("SaveItemToPath on-demand on B failed: %v", err)
+	}
+	if savedBytes, err := os.ReadFile(saveTarget); err != nil || !bytes.Equal(savedBytes, lazyBytes) {
+		t.Fatalf("on-demand SaveItemToPath bytes mismatch, err=%v", err)
+	}
+	if err := clientB.hist.PasteItem(ctx, lazyItemID, model.PasteOriginal); err != nil {
+		t.Fatalf("PasteItem on-demand on B failed: %v", err)
+	}
+	pastedClip, ok := clientB.clipboard.LastWritten()
+	if !ok || len(pastedClip.FileURLs) != 1 || filepath.Base(pastedClip.FileURLs[0]) != "lazy-spec.pdf" {
+		t.Fatalf("expected staged lazy-spec.pdf written to clipboard on B, got %+v", pastedClip)
 	}
 }

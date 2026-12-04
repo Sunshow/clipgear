@@ -395,7 +395,7 @@ func (e *Engine) runWorkerLoop(ctx context.Context) {
 				e.emitStatusAsync()
 				continue
 			}
-			if cfg.AutoPrefetchMaxMB <= 0 {
+			if cfg.AutoPrefetchMaxMB <= 0 && cfg.AutoPrefetchFileMaxMB <= 0 {
 				e.blobTransfer.ClearPrefetchQueue()
 			}
 			e.mu.Lock()
@@ -645,11 +645,12 @@ func (e *Engine) runPull(ctx context.Context, sess sessionSnapshot) error {
 	localLastCapturedAtMs, _ := e.store.MaxLocalDeviceCopiedAt(ctx, sess.deviceID)
 
 	var (
-		anyChanged  bool
-		allThumbs   []store.PendingThumbDownload
-		allPrefetch []store.PendingBlobPrefetch
-		bestRelay   *store.RelayCandidate
-		isSnapshot  bool
+		anyChanged        bool
+		allThumbs         []store.PendingThumbDownload
+		allPrefetch       []store.PendingBlobPrefetch
+		allSyncedFileItem []string
+		bestRelay         *store.RelayCandidate
+		isSnapshot        bool
 	)
 
 	for {
@@ -670,7 +671,7 @@ func (e *Engine) runPull(ctx context.Context, sess sessionSnapshot) error {
 
 		if resp.ResetRequired {
 			isSnapshot = true
-			snapChanged, snapThumbs, snapPrefetch, finalSeq, snapErr := e.runSnapshotReconciliation(ctx, sess, prevLastSyncAt)
+			snapChanged, snapThumbs, snapPrefetch, snapFileItems, finalSeq, snapErr := e.runSnapshotReconciliation(ctx, sess, prevLastSyncAt)
 			if snapErr != nil {
 				return snapErr
 			}
@@ -679,6 +680,7 @@ func (e *Engine) runPull(ctx context.Context, sess sessionSnapshot) error {
 			}
 			allThumbs = append(allThumbs, snapThumbs...)
 			allPrefetch = append(allPrefetch, snapPrefetch...)
+			allSyncedFileItem = append(allSyncedFileItem, snapFileItems...)
 			afterSeq = finalSeq
 			break
 		}
@@ -702,6 +704,7 @@ func (e *Engine) runPull(ctx context.Context, sess sessionSnapshot) error {
 			}
 			allThumbs = append(allThumbs, batchRes.Thumbs...)
 			allPrefetch = append(allPrefetch, batchRes.Prefetches...)
+			allSyncedFileItem = append(allSyncedFileItem, batchRes.SyncedFileItemIDs...)
 			bestRelay = pickNewerRelay(bestRelay, batchRes.LatestRelay)
 		}
 
@@ -735,6 +738,9 @@ func (e *Engine) runPull(ctx context.Context, sess sessionSnapshot) error {
 		return thumbErr
 	}
 
+	if len(allSyncedFileItem) > 0 {
+		e.blobTransfer.StageReadySyncedFiles(ctx, allSyncedFileItem)
+	}
 	if len(allPrefetch) > 0 {
 		e.blobTransfer.EnqueuePrefetches(sess, allPrefetch)
 	}
@@ -749,7 +755,7 @@ func (e *Engine) runSnapshotReconciliation(
 	ctx context.Context,
 	sess sessionSnapshot,
 	prevLastSyncAt int64,
-) (changed bool, thumbs []store.PendingThumbDownload, prefetches []store.PendingBlobPrefetch, finalSeq int64, err error) {
+) (changed bool, thumbs []store.PendingThumbDownload, prefetches []store.PendingBlobPrefetch, fileItemIDs []string, finalSeq int64, err error) {
 	aliveClipIDs := make(map[string]struct{})
 	aliveColIDs := make(map[string]struct{})
 	aliveLinkIDs := make(map[string]struct{})
@@ -757,11 +763,11 @@ func (e *Engine) runSnapshotReconciliation(
 	afterSeq := int64(0)
 	for {
 		if ctx.Err() != nil || e.currentGen() != sess.gen {
-			return false, nil, nil, 0, context.Canceled
+			return false, nil, nil, nil, 0, context.Canceled
 		}
 		pageResp, pullErr := e.client.PullChanges(ctx, sess.gen, sess.vaultEpoch, afterSeq, syncproto.DefaultPullLimit, "")
 		if pullErr != nil {
-			return false, nil, nil, 0, pullErr
+			return false, nil, nil, nil, 0, pullErr
 		}
 		e.updateQuotaMetrics(sess.gen, pageResp.UsedBytes, pageResp.QuotaBytes)
 
@@ -782,7 +788,7 @@ func (e *Engine) runSnapshotReconciliation(
 		if len(pageResp.Items) > 0 {
 			decoded, decErr := decodeSyncEntities(sess, pageResp.Items)
 			if decErr != nil {
-				return false, nil, nil, 0, decErr
+				return false, nil, nil, nil, 0, decErr
 			}
 			batchRes, applyErr := e.store.ApplyRemoteBatch(ctx, store.RemoteBatchInput{
 				LocalDeviceID: sess.deviceID,
@@ -791,13 +797,14 @@ func (e *Engine) runSnapshotReconciliation(
 				Entities:      decoded,
 			})
 			if applyErr != nil {
-				return false, nil, nil, 0, applyErr
+				return false, nil, nil, nil, 0, applyErr
 			}
 			if batchRes.Changed {
 				changed = true
 			}
 			thumbs = append(thumbs, batchRes.Thumbs...)
 			prefetches = append(prefetches, batchRes.Prefetches...)
+			fileItemIDs = append(fileItemIDs, batchRes.SyncedFileItemIDs...)
 		}
 
 		afterSeq = pageResp.NextSeq
@@ -809,14 +816,14 @@ func (e *Engine) runSnapshotReconciliation(
 	nowMs := time.Now().UnixMilli()
 	recChanged, recErr := e.store.FinalizeSnapshotReconciliation(ctx, prevLastSyncAt, aliveClipIDs, aliveColIDs, aliveLinkIDs, nowMs)
 	if recErr != nil {
-		return false, nil, nil, 0, recErr
+		return false, nil, nil, nil, 0, recErr
 	}
 	if recChanged {
 		changed = true
 	}
 
 	if err := e.store.SetSyncCursor(ctx, afterSeq, nowMs, true); err != nil {
-		return false, nil, nil, 0, err
+		return false, nil, nil, nil, 0, err
 	}
 	e.mu.Lock()
 	if e.gen == sess.gen {
@@ -825,7 +832,7 @@ func (e *Engine) runSnapshotReconciliation(
 	}
 	e.mu.Unlock()
 
-	return changed, thumbs, prefetches, afterSeq, nil
+	return changed, thumbs, prefetches, fileItemIDs, afterSeq, nil
 }
 
 // maybeRelayClipboard 严格校验设计规范 6.5 节五重触发条件，满足时以 markSelfWrite=true 写入本机系统剪贴板。
@@ -866,12 +873,32 @@ func (e *Engine) maybeRelayClipboard(
 
 	// 核实记录仍存活未删除并读取完整格式字节
 	detail, formats, err := e.store.GetItemByID(ctx, relay.ItemID)
-	if err != nil || detail == nil || detail.PrimaryType == model.TypeFile {
+	if err != nil || detail == nil {
 		return
 	}
 
 	relayCtx, cancel := context.WithTimeout(ctx, autoRelayBlobTimeout)
 	defer cancel()
+
+	if detail.PrimaryType == model.TypeFile {
+		syncedFiles, totalBytes, hasSynced := model.ParseSyncedFilesMeta(detail.PreviewMeta)
+		if !hasSynced || cfg.AutoPrefetchFileMaxMB <= 0 {
+			return
+		}
+		maxAutoBytes := int64(cfg.AutoPrefetchFileMaxMB) * 1024 * 1024
+		if totalBytes > maxAutoBytes {
+			return
+		}
+		stagedPaths, stErr := e.blobTransfer.StageItemFiles(relayCtx, detail.ID, syncedFiles, formats)
+		if stErr != nil || len(stagedPaths) == 0 {
+			return
+		}
+		if latestLocal, lErr := e.store.MaxLocalDeviceCopiedAt(ctx, sess.deviceID); lErr == nil && relay.RemoteCopiedAt <= latestLocal {
+			return
+		}
+		_ = e.clipboard.WriteFormats(nil, stagedPaths, true)
+		return
+	}
 
 	outFormats := make([]platform.FormatData, 0, len(formats))
 	for _, f := range formats {
@@ -1054,14 +1081,19 @@ func (e *Engine) runPush(ctx context.Context, sess sessionSnapshot) (deferredThu
 					})
 				}
 
-				hasImagePayload := false
+				hasValidPayload := false
 				for _, vf := range validFormats {
-					if vf.PlainBlobSHA != "" || len(vf.InlineData) > 0 {
-						hasImagePayload = true
+					if vf.PlainBlobSHA != "" || len(vf.InlineData) > 0 || (payload.PrimaryType == model.TypeFile && vf.ByteSize == 0) {
+						hasValidPayload = true
 						break
 					}
 				}
-				if (payload.PrimaryType == model.TypeImage && !hasImagePayload) || (len(validFormats) == 0 && payload.PlainText == "") {
+				if payload.PrimaryType == model.TypeFile {
+					if syncedFiles, _, ok := model.ParseSyncedFilesMeta(payload.PreviewMeta); !ok || len(validFormats) < len(syncedFiles) {
+						hasValidPayload = false
+					}
+				}
+				if ((payload.PrimaryType == model.TypeImage || payload.PrimaryType == model.TypeFile) && !hasValidPayload) || (len(validFormats) == 0 && payload.PlainText == "") {
 					// 原图或全部格式已在本地与云端双端永久缺失，直接确认移除该陈旧出箱项（且不上传其孤儿缩略图），绝不毒化整批推送或空转刷接口。
 					if err := e.store.AckOutboxItem(ctx, cand.Seq, cand.EntityType, cand.EntityID); err != nil {
 						return false, err
@@ -1183,6 +1215,9 @@ func (e *Engine) runPush(ctx context.Context, sess sessionSnapshot) (deferredThu
 				if err := e.blobTransfer.DownloadThumbnails(ctx, sess, cfRes.Thumbs); err != nil {
 					return false, err
 				}
+			}
+			if len(cfRes.SyncedFileItemIDs) > 0 {
+				e.blobTransfer.StageReadySyncedFiles(ctx, cfRes.SyncedFileItemIDs)
 			}
 			if len(cfRes.Prefetches) > 0 {
 				e.blobTransfer.EnqueuePrefetches(sess, cfRes.Prefetches)

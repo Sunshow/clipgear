@@ -183,9 +183,10 @@ func (s *SQLiteStore) DeleteCollection(ctx context.Context, id string, nowMs int
 			addedAt     int64
 			primaryType string
 			sourceAppID string
+			previewMeta string
 		}
 		ciRows, qErr := tx.QueryContext(ctx, `
-			SELECT ci.item_id, ci.added_at, i.primary_type, i.source_app_id
+			SELECT ci.item_id, ci.added_at, i.primary_type, i.source_app_id, i.preview_meta
 			FROM collection_items ci
 			JOIN clip_items i ON i.id = ci.item_id
 			WHERE ci.collection_id = ?`,
@@ -197,7 +198,7 @@ func (s *SQLiteStore) DeleteCollection(ctx context.Context, id string, nowMs int
 		var linkedItems []colItemRow
 		for ciRows.Next() {
 			var r colItemRow
-			if scanErr := ciRows.Scan(&r.itemID, &r.addedAt, &r.primaryType, &r.sourceAppID); scanErr != nil {
+			if scanErr := ciRows.Scan(&r.itemID, &r.addedAt, &r.primaryType, &r.sourceAppID, &r.previewMeta); scanErr != nil {
 				_ = ciRows.Close()
 				return scanErr
 			}
@@ -212,7 +213,7 @@ func (s *SQLiteStore) DeleteCollection(ctx context.Context, id string, nowMs int
 		handledItems := make(map[string]struct{}, len(linkedItems))
 		for _, r := range linkedItems {
 			handledItems[r.itemID] = struct{}{}
-			if !isSyncableItem(r.primaryType, r.sourceAppID) {
+			if !isSyncableItem(r.primaryType, r.sourceAppID, r.previewMeta) {
 				continue
 			}
 			delTs := nextTs

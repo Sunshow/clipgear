@@ -200,20 +200,34 @@ func extractRTFColors(rtfBytes []byte) map[string]any {
 // ClassifySnapshot 执行纯内存分类，绝不触发任何磁盘 I/O
 func ClassifySnapshot(snap platform.RawSnapshot, maxBlobBytes int64, maxTextBytes int64) (payload IngestPayload, ok bool, droppedOversize bool) {
 	// 1. 最高优先级：Finder 文件引用（isDir 由下游 history.Service 带超时探测填充）
-	normFiles := model.NormalizeFilePaths(snap.FileURLs)
-	if len(normFiles) > 0 {
-		first := normFiles[0]
-		return IngestPayload{
-			PrimaryType: model.TypeFile,
-			PlainText:   strings.Join(normFiles, "\n"),
-			FileURLs:    normFiles,
-			PreviewMeta: map[string]any{
-				"count":     len(normFiles),
-				"firstName": filepath.Base(first),
-				"firstPath": first,
-				"isDir":     false,
-			},
-		}, true, false
+	if len(snap.FileURLs) > 0 {
+		filtered := make([]string, 0, len(snap.FileURLs))
+		sawVirtualPlaceholder := false
+		for _, rawPath := range snap.FileURLs {
+			if model.IsVirtualPlaceholderFilePath(rawPath) {
+				sawVirtualPlaceholder = true
+				continue
+			}
+			filtered = append(filtered, rawPath)
+		}
+		normFiles := model.NormalizeFilePaths(filtered)
+		if len(normFiles) > 0 {
+			first := normFiles[0]
+			return IngestPayload{
+				PrimaryType: model.TypeFile,
+				PlainText:   strings.Join(normFiles, "\n"),
+				FileURLs:    normFiles,
+				PreviewMeta: map[string]any{
+					"count":     len(normFiles),
+					"firstName": filepath.Base(first),
+					"firstPath": first,
+					"isDir":     false,
+				},
+			}, true, false
+		}
+		if sawVirtualPlaceholder {
+			return IngestPayload{}, false, false
+		}
 	}
 
 	var plainText string

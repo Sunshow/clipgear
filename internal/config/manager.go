@@ -39,15 +39,18 @@ type AppConfig struct {
 	MaxTextSizeMB       int      `json:"maxTextSizeMB"`
 	IgnoreConcealed     bool     `json:"ignoreConcealed"`
 	IgnoredAppBundleIDs []string `json:"ignoredAppBundleIDs"`
-	DeviceID            string   `json:"deviceId"`
-	SyncEnabled         bool     `json:"syncEnabled"`
-	SyncServerURL       string   `json:"syncServerUrl"`
-	SyncUserID          string   `json:"syncUserId"`
-	SyncUsername        string   `json:"syncUsername"`
-	DeviceName          string   `json:"deviceName"`
-	AutoRelayClipboard  bool     `json:"autoRelayClipboard"`
-	AutoPrefetchMaxMB   int      `json:"autoPrefetchMaxMB"`
-	AutoCheckUpdates    bool     `json:"autoCheckUpdates"`
+	DeviceID              string   `json:"deviceId"`
+	SyncEnabled           bool     `json:"syncEnabled"`
+	SyncServerURL         string   `json:"syncServerUrl"`
+	SyncUserID            string   `json:"syncUserId"`
+	SyncUsername          string   `json:"syncUsername"`
+	DeviceName            string   `json:"deviceName"`
+	AutoRelayClipboard    bool     `json:"autoRelayClipboard"`
+	AutoPrefetchMaxMB     int      `json:"autoPrefetchMaxMB"`
+	SyncFilesEnabled      bool     `json:"syncFilesEnabled"`
+	MaxFileSyncSizeMB     int      `json:"maxFileSyncSizeMB"`
+	AutoPrefetchFileMaxMB int      `json:"autoPrefetchFileMaxMB"`
+	AutoCheckUpdates      bool     `json:"autoCheckUpdates"`
 }
 
 func defaultDeviceName() string {
@@ -102,12 +105,15 @@ func DefaultConfigForOS(goos string) AppConfig {
 			"keepassxc.exe",
 			"keepass.exe",
 		},
-		DeviceID:           model.NewDeviceID(),
-		SyncEnabled:        false,
-		DeviceName:         defaultDeviceName(),
-		AutoRelayClipboard: false,
-		AutoPrefetchMaxMB:  2,
-		AutoCheckUpdates:   true,
+		DeviceID:              model.NewDeviceID(),
+		SyncEnabled:           false,
+		DeviceName:            defaultDeviceName(),
+		AutoRelayClipboard:    false,
+		AutoPrefetchMaxMB:     2,
+		SyncFilesEnabled:      true,
+		MaxFileSyncSizeMB:     20,
+		AutoPrefetchFileMaxMB: 10,
+		AutoCheckUpdates:      true,
 	}
 }
 
@@ -207,6 +213,16 @@ func normalizeConfig(c *AppConfig) {
 		c.AutoPrefetchMaxMB = 2
 	} else if c.AutoPrefetchMaxMB > 50 {
 		c.AutoPrefetchMaxMB = 50
+	}
+	if c.MaxFileSyncSizeMB <= 0 {
+		c.MaxFileSyncSizeMB = 20
+	} else if c.MaxFileSyncSizeMB > 512 {
+		c.MaxFileSyncSizeMB = 512
+	}
+	if c.AutoPrefetchFileMaxMB < 0 {
+		c.AutoPrefetchFileMaxMB = 10
+	} else if c.AutoPrefetchFileMaxMB > 512 {
+		c.AutoPrefetchFileMaxMB = 512
 	}
 }
 

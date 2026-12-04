@@ -20,7 +20,10 @@ import (
 	"clipgear/pkg/model"
 )
 
-const pasteEnsureBlobTimeout = 12 * time.Second
+const (
+	pasteEnsureBlobTimeout = 45 * time.Second
+	saveEnsureBlobTimeout  = 60 * time.Second
+)
 
 var (
 	errSyncControllerUnavailable   = errors.New("sync controller is not initialized")
@@ -35,6 +38,8 @@ type WindowController interface {
 	OpenSettingsTab(tab string)
 	ConsumePendingSettingsTab() string
 	SetContextMenuOpen(open bool)
+	PromptSaveFile(defaultFilename string) (string, error)
+	PromptSelectDirectory(message string) (string, error)
 	RebindGlobalShortcut(oldShortcut, newShortcut string) error
 	RebindScreenshotShortcut(oldShortcut, newShortcut string) error
 	RebindKeepAwakeShortcut(oldShortcut, newShortcut string) error
@@ -163,6 +168,51 @@ func (b *ClipGearBinding) PasteItem(id string, mode model.PasteMode) error {
 		b.emitter.Emit("app:toast", map[string]any{"level": "error", "message": "粘贴失败: " + err.Error()})
 	}
 	return err
+}
+
+func (b *ClipGearBinding) SaveItemAs(id string) (string, error) {
+	plan, err := b.svc.PrepareSaveAs(context.Background(), id)
+	if err != nil {
+		if b.emitter != nil {
+			b.emitter.Emit("app:toast", map[string]any{"level": "error", "message": "另存为失败: " + err.Error()})
+		}
+		return "", err
+	}
+	if b.winCtrl == nil {
+		return "", errors.New("window controller is unavailable")
+	}
+	b.winCtrl.HidePopup()
+
+	var (
+		destPath  string
+		promptErr error
+	)
+	if plan.Mode == model.SaveAsDirectory {
+		title := "选择目标保存文件夹"
+		if plan.FileCount > 1 {
+			title = fmt.Sprintf("选择保存 %d 个文件的目标文件夹", plan.FileCount)
+		}
+		destPath, promptErr = b.winCtrl.PromptSelectDirectory(title)
+	} else {
+		destPath, promptErr = b.winCtrl.PromptSaveFile(plan.DefaultFileName)
+	}
+	if promptErr != nil {
+		return "", promptErr
+	}
+	if strings.TrimSpace(destPath) == "" {
+		return "", nil
+	}
+
+	saveCtx, cancel := context.WithTimeout(context.Background(), saveEnsureBlobTimeout)
+	savedPath, saveErr := b.svc.SaveItemToPath(saveCtx, id, destPath)
+	cancel()
+	if saveErr != nil {
+		if b.emitter != nil {
+			b.emitter.Emit("app:toast", map[string]any{"level": "error", "message": "另存为失败: " + saveErr.Error()})
+		}
+		return "", saveErr
+	}
+	return savedPath, nil
 }
 
 func (b *ClipGearBinding) SetPinned(id string, pinned bool) error {
@@ -424,10 +474,12 @@ func (b *ClipGearBinding) UpdateConfig(next config.AppConfig) (config.AppConfig,
 			b.emitter.Emit("app:toast", map[string]any{"level": "warn", "message": "开机自启设置未生效: " + err.Error()})
 		}
 	}
-	var syncEnabledChanged bool
+	var syncPolicyChanged bool
 	var autoUpdateChanged bool
 	updated, err := b.cfgMgr.Update(func(c *config.AppConfig) error {
-		syncEnabledChanged = next.SyncEnabled != c.SyncEnabled
+		syncPolicyChanged = next.SyncEnabled != c.SyncEnabled ||
+			next.AutoPrefetchMaxMB != c.AutoPrefetchMaxMB ||
+			next.AutoPrefetchFileMaxMB != c.AutoPrefetchFileMaxMB
 		autoUpdateChanged = next.AutoCheckUpdates != c.AutoCheckUpdates
 		next.DeviceID = c.DeviceID
 		next.SyncServerURL = c.SyncServerURL
@@ -439,7 +491,7 @@ func (b *ClipGearBinding) UpdateConfig(next config.AppConfig) (config.AppConfig,
 	if err != nil {
 		return updated, err
 	}
-	if syncEnabledChanged {
+	if syncPolicyChanged {
 		if ctrl := b.getSyncController(); ctrl != nil {
 			ctrl.OnConfigChanged()
 		}

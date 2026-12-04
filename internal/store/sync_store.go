@@ -376,7 +376,7 @@ func (s *SQLiteStore) loadClipOutboxCandidate(
 	if err != nil {
 		return OutboxCandidate{}, false, false, err
 	}
-	if model.PrimaryType(primaryType) == model.TypeFile || sourceAppID == model.BenchmarkAppBundleID {
+	if !isSyncableItem(primaryType, sourceAppID, previewMeta) {
 		return OutboxCandidate{}, false, true, nil
 	}
 
@@ -408,6 +408,27 @@ func (s *SQLiteStore) loadClipOutboxCandidate(
 		}
 	}
 
+	outPreviewMeta := previewMeta
+	outPlainText := plainText
+	outCharCount := charCount
+	if model.PrimaryType(primaryType) == model.TypeFile {
+		if syncedFiles, _, ok := model.ParseSyncedFilesMeta(previewMeta); ok {
+			names := make([]string, len(syncedFiles))
+			for i, sf := range syncedFiles {
+				names[i] = sf.Name
+			}
+			outPlainText = strings.Join(names, "\n")
+			outCharCount = utf8.RuneCountInString(outPlainText)
+		}
+		var metaMap map[string]any
+		if previewMeta != "" && json.Unmarshal([]byte(previewMeta), &metaMap) == nil && metaMap != nil {
+			delete(metaMap, "firstPath")
+			if mb, mErr := json.Marshal(metaMap); mErr == nil {
+				outPreviewMeta = string(mb)
+			}
+		}
+	}
+
 	fRows, err := s.readDB.QueryContext(ctx, `
 		SELECT uti_type, byte_size, inline_data, COALESCE(blob_hash, '')
 		FROM clip_formats
@@ -429,6 +450,9 @@ func (s *SQLiteStore) loadClipOutboxCandidate(
 		if scanErr := fRows.Scan(&uti, &bSize, &inline, &blobSHA); scanErr != nil {
 			return OutboxCandidate{}, false, false, scanErr
 		}
+		if model.PrimaryType(primaryType) == model.TypeFile && uti == model.FileURLFormatUTI {
+			continue
+		}
 		formats = append(formats, syncproto.FormatPayload{
 			UTIType:      uti,
 			ByteSize:     bSize,
@@ -449,10 +473,10 @@ func (s *SQLiteStore) loadClipOutboxCandidate(
 			ID:            id,
 			ContentHash:   contentHash,
 			PrimaryType:   model.PrimaryType(primaryType),
-			PlainText:     plainText,
-			CharCount:     charCount,
+			PlainText:     outPlainText,
+			CharCount:     outCharCount,
 			ByteSize:      byteSize,
-			PreviewMeta:   previewMeta,
+			PreviewMeta:   outPreviewMeta,
 			SourceAppID:   sourceAppID,
 			SourceAppName: sourceAppName,
 			IsPinned:      pinnedInt == 1,
@@ -1006,6 +1030,7 @@ func (s *SQLiteStore) ApplyRemoteBatch(ctx context.Context, input RemoteBatchInp
 	var knownRemoteBlobIDs []string
 	seenThumbItems := make(map[string]struct{})
 	seenPrefetches := make(map[string]struct{})
+	seenSyncedFileItems := make(map[string]struct{})
 	touchedCollections := false
 
 	addThumbDownload := func(t PendingThumbDownload) {
@@ -1019,9 +1044,21 @@ func (s *SQLiteStore) ApplyRemoteBatch(ctx context.Context, input RemoteBatchInp
 		res.Thumbs = append(res.Thumbs, t)
 	}
 
-	addBlobPrefetches := func(clip *syncproto.ClipItemPayload) {
+	addBlobPrefetches := func(survivingID string, clip *syncproto.ClipItemPayload) {
 		if clip == nil {
 			return
+		}
+		totalItemBytes := clip.ByteSize
+		if clip.PrimaryType == model.TypeFile {
+			if _, totalMeta, ok := model.ParseSyncedFilesMeta(clip.PreviewMeta); ok && totalMeta > totalItemBytes {
+				totalItemBytes = totalMeta
+			}
+			if survivingID != "" {
+				if _, dup := seenSyncedFileItems[survivingID]; !dup {
+					seenSyncedFileItems[survivingID] = struct{}{}
+					res.SyncedFileItemIDs = append(res.SyncedFileItemIDs, survivingID)
+				}
+			}
 		}
 		for _, f := range clip.Formats {
 			if f.PlainBlobSHA == "" || f.RemoteBlobID == "" {
@@ -1035,9 +1072,12 @@ func (s *SQLiteStore) ApplyRemoteBatch(ctx context.Context, input RemoteBatchInp
 			}
 			seenPrefetches[f.PlainBlobSHA] = struct{}{}
 			res.Prefetches = append(res.Prefetches, PendingBlobPrefetch{
-				PlainBlobSHA: f.PlainBlobSHA,
-				RemoteBlobID: f.RemoteBlobID,
-				ByteSize:     f.ByteSize,
+				ItemID:         survivingID,
+				PrimaryType:    clip.PrimaryType,
+				TotalItemBytes: totalItemBytes,
+				PlainBlobSHA:   f.PlainBlobSHA,
+				RemoteBlobID:   f.RemoteBlobID,
+				ByteSize:       f.ByteSize,
 			})
 		}
 	}
@@ -1117,7 +1157,7 @@ func (s *SQLiteStore) ApplyRemoteBatch(ctx context.Context, input RemoteBatchInp
 				continue
 			}
 
-			if ent.Clip == nil || !isSyncableItem(string(ent.Clip.PrimaryType), ent.Clip.SourceAppID) {
+			if ent.Clip == nil || !isSyncableItem(string(ent.Clip.PrimaryType), ent.Clip.SourceAppID, ent.Clip.PreviewMeta) {
 				continue
 			}
 
@@ -1287,7 +1327,7 @@ func (s *SQLiteStore) ApplyRemoteBatch(ctx context.Context, input RemoteBatchInp
 							})
 						}
 					}
-					addBlobPrefetches(&remoteClip)
+					addBlobPrefetches(winnerID, &remoteClip)
 					recordRelayCandidate(winnerID, ent.OriginDeviceID, otherLastCopied, ent.Clip.LastCopiedAt)
 					res.Changed = true
 					continue
@@ -1421,11 +1461,29 @@ func (s *SQLiteStore) ApplyRemoteBatch(ctx context.Context, input RemoteBatchInp
 				}
 			}
 
+			var preservedLocalFileURL *FormatRecord
+			if rowExists && remoteClip.PrimaryType == model.TypeFile {
+				var uf FormatRecord
+				if qErr := tx.QueryRowContext(ctx,
+					`SELECT uti_type, byte_size, inline_data, COALESCE(blob_hash, '')
+					 FROM clip_formats WHERE item_id = ? AND uti_type = ? LIMIT 1`,
+					remoteClip.ID, model.FileURLFormatUTI,
+				).Scan(&uf.UTIType, &uf.ByteSize, &uf.InlineData, &uf.BlobHash); qErr == nil {
+					preservedLocalFileURL = &uf
+				}
+			}
+
 			if _, err := tx.ExecContext(ctx, `DELETE FROM clip_formats WHERE item_id = ?`, remoteClip.ID); err != nil {
 				return nil, err
 			}
-			fmtRecords := make([]FormatRecord, 0, len(remoteClip.Formats))
+			fmtRecords := make([]FormatRecord, 0, len(remoteClip.Formats)+1)
+			if preservedLocalFileURL != nil {
+				fmtRecords = append(fmtRecords, *preservedLocalFileURL)
+			}
 			for _, f := range remoteClip.Formats {
+				if remoteClip.PrimaryType == model.TypeFile && f.UTIType == model.FileURLFormatUTI {
+					continue
+				}
 				fmtRecords = append(fmtRecords, FormatRecord{
 					UTIType:    f.UTIType,
 					ByteSize:   f.ByteSize,
@@ -1450,7 +1508,7 @@ func (s *SQLiteStore) ApplyRemoteBatch(ctx context.Context, input RemoteBatchInp
 				}
 			}
 
-			addBlobPrefetches(&remoteClip)
+			addBlobPrefetches(remoteClip.ID, &remoteClip)
 			recordRelayCandidate(remoteClip.ID, ent.OriginDeviceID, prevLocalCopiedAt, ent.Clip.LastCopiedAt)
 			res.Changed = true
 
@@ -1918,9 +1976,10 @@ func (s *SQLiteStore) FinalizeSnapshotReconciliation(
 		createdAt   int64
 		primaryType string
 		sourceAppID string
+		previewMeta string
 	}
 	cRows, err := tx.QueryContext(ctx, `
-		SELECT id, updated_at, created_at, primary_type, source_app_id
+		SELECT id, updated_at, created_at, primary_type, source_app_id, preview_meta
 		FROM clip_items
 		WHERE deleted_at IS NULL`,
 	)
@@ -1930,7 +1989,7 @@ func (s *SQLiteStore) FinalizeSnapshotReconciliation(
 	var localClips []localClip
 	for cRows.Next() {
 		var lc localClip
-		if scanErr := cRows.Scan(&lc.id, &lc.updatedAt, &lc.createdAt, &lc.primaryType, &lc.sourceAppID); scanErr != nil {
+		if scanErr := cRows.Scan(&lc.id, &lc.updatedAt, &lc.createdAt, &lc.primaryType, &lc.sourceAppID, &lc.previewMeta); scanErr != nil {
 			_ = cRows.Close()
 			return false, scanErr
 		}
@@ -1944,7 +2003,7 @@ func (s *SQLiteStore) FinalizeSnapshotReconciliation(
 
 	unsyncableItemIDs := make(map[string]struct{})
 	for _, lc := range localClips {
-		if !isSyncableItem(lc.primaryType, lc.sourceAppID) {
+		if !isSyncableItem(lc.primaryType, lc.sourceAppID, lc.previewMeta) {
 			unsyncableItemIDs[lc.id] = struct{}{}
 			continue
 		}
@@ -2088,8 +2147,8 @@ func (s *SQLiteStore) FinalizeSnapshotReconciliation(
 		SELECT ci.collection_id, ci.item_id, ci.added_at
 		FROM collection_items ci
 		JOIN clip_items i ON i.id = ci.item_id
-		WHERE i.primary_type != ? AND i.source_app_id != ?`,
-		string(model.TypeFile), model.BenchmarkAppBundleID,
+		WHERE i.source_app_id != ?`,
+		model.BenchmarkAppBundleID,
 	)
 	if err != nil {
 		return false, err
@@ -2110,6 +2169,9 @@ func (s *SQLiteStore) FinalizeSnapshotReconciliation(
 	_ = mRows.Close()
 
 	for _, ml := range matLinks {
+		if _, unsyncable := unsyncableItemIDs[ml.itemID]; unsyncable {
+			continue
+		}
 		entityID := syncproto.MakeCollectionItemEntityID(ml.colID, ml.itemID)
 		if _, ok := aliveLinkIDs[entityID]; ok {
 			continue

@@ -73,32 +73,32 @@ func getSyncBoundDeviceTx(ctx context.Context, tx *sql.Tx) (bound bool, deviceID
 	return true, deviceID, nil
 }
 
-func isSyncableItem(primaryType string, sourceAppID string) bool {
+func isSyncableItem(primaryType string, sourceAppID string, previewMeta string) bool {
 	if primaryType == "" {
-		return false
-	}
-	if model.PrimaryType(primaryType) == model.TypeFile {
 		return false
 	}
 	if sourceAppID == model.BenchmarkAppBundleID {
 		return false
 	}
+	if model.PrimaryType(primaryType) == model.TypeFile {
+		return model.HasSyncedFilesMeta(previewMeta)
+	}
 	return true
 }
 
 func isSyncableItemByIDTx(ctx context.Context, tx *sql.Tx, itemID string) (exists bool, syncable bool, err error) {
-	var pType, appID string
+	var pType, appID, rawMeta string
 	err = tx.QueryRowContext(ctx,
-		`SELECT primary_type, source_app_id FROM clip_items WHERE id = ? AND deleted_at IS NULL`,
+		`SELECT primary_type, source_app_id, preview_meta FROM clip_items WHERE id = ? AND deleted_at IS NULL`,
 		itemID,
-	).Scan(&pType, &appID)
+	).Scan(&pType, &appID, &rawMeta)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, false, nil
 	}
 	if err != nil {
 		return false, false, err
 	}
-	return true, isSyncableItem(pType, appID), nil
+	return true, isSyncableItem(pType, appID, rawMeta), nil
 }
 
 func enqueueOutboxTx(ctx context.Context, tx *sql.Tx, entityType, entityID string, queuedAt int64) error {
@@ -386,22 +386,47 @@ func (s *SQLiteStore) BindSyncAccount(
 				return err
 			}
 		}
-		if _, err := tx.ExecContext(ctx, `
-			DELETE FROM sync_collection_links
-			WHERE deleted_at IS NULL
-			  AND NOT EXISTS (
-			      SELECT 1
-			      FROM collection_items ci
-			      JOIN collections c ON c.id = ci.collection_id AND c.deleted_at IS NULL
-			      JOIN clip_items i ON i.id = ci.item_id AND i.deleted_at IS NULL
-			      WHERE ci.collection_id = sync_collection_links.collection_id
-			        AND ci.item_id = sync_collection_links.item_id
-			        AND i.primary_type != ?
-			        AND i.source_app_id != ?
-			  )`,
-			string(model.TypeFile), model.BenchmarkAppBundleID,
-		); err != nil {
-			return err
+		type staleLinkCheck struct {
+			colID  string
+			itemID string
+		}
+		slRows, slErr := tx.QueryContext(ctx, `
+			SELECT scl.collection_id, scl.item_id,
+			       COALESCE(i.primary_type, ''), COALESCE(i.source_app_id, ''), COALESCE(i.preview_meta, ''),
+			       CASE WHEN ci.item_id IS NOT NULL AND c.id IS NOT NULL AND i.id IS NOT NULL THEN 1 ELSE 0 END
+			FROM sync_collection_links scl
+			LEFT JOIN collection_items ci ON ci.collection_id = scl.collection_id AND ci.item_id = scl.item_id
+			LEFT JOIN collections c ON c.id = scl.collection_id AND c.deleted_at IS NULL
+			LEFT JOIN clip_items i ON i.id = scl.item_id AND i.deleted_at IS NULL
+			WHERE scl.deleted_at IS NULL`,
+		)
+		if slErr != nil {
+			return slErr
+		}
+		var staleLinks []staleLinkCheck
+		for slRows.Next() {
+			var colID, itemID, pType, appID, rawMeta string
+			var validJoin int
+			if scanErr := slRows.Scan(&colID, &itemID, &pType, &appID, &rawMeta, &validJoin); scanErr != nil {
+				_ = slRows.Close()
+				return scanErr
+			}
+			if validJoin == 0 || !isSyncableItem(pType, appID, rawMeta) {
+				staleLinks = append(staleLinks, staleLinkCheck{colID: colID, itemID: itemID})
+			}
+		}
+		if rowsErr := slRows.Err(); rowsErr != nil {
+			_ = slRows.Close()
+			return rowsErr
+		}
+		_ = slRows.Close()
+		for _, sl := range staleLinks {
+			if _, err := tx.ExecContext(ctx,
+				`DELETE FROM sync_collection_links WHERE collection_id = ? AND item_id = ?`,
+				sl.colID, sl.itemID,
+			); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -415,22 +440,24 @@ func (s *SQLiteStore) BindSyncAccount(
 func enqueueAllSyncableLocalEntitiesTx(ctx context.Context, tx *sql.Tx, deviceID string, nowMs int64) error {
 	// 1. 扫描所有存活且可同步的 clip_items
 	itemRows, err := tx.QueryContext(ctx, `
-		SELECT id FROM clip_items
+		SELECT id, primary_type, source_app_id, preview_meta FROM clip_items
 		WHERE deleted_at IS NULL
-		  AND primary_type != ?
 		  AND source_app_id != ?
 		ORDER BY seq ASC`,
-		string(model.TypeFile), model.BenchmarkAppBundleID,
+		model.BenchmarkAppBundleID,
 	)
 	if err != nil {
 		return err
 	}
 	var itemIDs []string
 	for itemRows.Next() {
-		var id string
-		if err := itemRows.Scan(&id); err != nil {
+		var id, pType, appID, rawMeta string
+		if err := itemRows.Scan(&id, &pType, &appID, &rawMeta); err != nil {
 			_ = itemRows.Close()
 			return err
+		}
+		if !isSyncableItem(pType, appID, rawMeta) {
+			continue
 		}
 		itemIDs = append(itemIDs, id)
 	}
@@ -483,13 +510,12 @@ func enqueueAllSyncableLocalEntitiesTx(ctx context.Context, tx *sql.Tx, deviceID
 		addedAt int64
 	}
 	linkRows, err := tx.QueryContext(ctx, `
-		SELECT ci.collection_id, ci.item_id, ci.added_at
+		SELECT ci.collection_id, ci.item_id, ci.added_at, i.primary_type, i.source_app_id, i.preview_meta
 		FROM collection_items ci
 		JOIN collections c ON c.id = ci.collection_id AND c.deleted_at IS NULL
 		JOIN clip_items i ON i.id = ci.item_id AND i.deleted_at IS NULL
-		WHERE i.primary_type != ?
-		  AND i.source_app_id != ?`,
-		string(model.TypeFile), model.BenchmarkAppBundleID,
+		WHERE i.source_app_id != ?`,
+		model.BenchmarkAppBundleID,
 	)
 	if err != nil {
 		return err
@@ -497,9 +523,13 @@ func enqueueAllSyncableLocalEntitiesTx(ctx context.Context, tx *sql.Tx, deviceID
 	var links []activeLink
 	for linkRows.Next() {
 		var l activeLink
-		if err := linkRows.Scan(&l.colID, &l.itemID, &l.addedAt); err != nil {
+		var pType, appID, rawMeta string
+		if err := linkRows.Scan(&l.colID, &l.itemID, &l.addedAt, &pType, &appID, &rawMeta); err != nil {
 			_ = linkRows.Close()
 			return err
+		}
+		if !isSyncableItem(pType, appID, rawMeta) {
+			continue
 		}
 		links = append(links, l)
 	}

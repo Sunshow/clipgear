@@ -145,6 +145,8 @@ const hasCustomShortcutChanges = computed(() => {
 })
 
 function normalizeConfig(raw: AppConfig): AppConfig {
+  const maxFileSync = Number(raw.maxFileSyncSizeMB)
+  const prefetchFile = Number(raw.autoPrefetchFileMaxMB)
   return {
     ...withDefaultShortcuts(raw, isWin),
     screenshotEnabled: Boolean(raw.screenshotEnabled),
@@ -152,6 +154,11 @@ function normalizeConfig(raw: AppConfig): AppConfig {
     keepAwakeMode: raw.keepAwakeMode === 'system' ? 'system' : 'display',
     forcePopupInputSource: Boolean(raw.forcePopupInputSource),
     popupInputSourceId: raw.popupInputSourceId ?? '',
+    syncFilesEnabled: raw.syncFilesEnabled !== false,
+    maxFileSyncSizeMB:
+      Number.isFinite(maxFileSync) && maxFileSync > 0 ? Math.trunc(maxFileSync) : 20,
+    autoPrefetchFileMaxMB:
+      Number.isFinite(prefetchFile) && prefetchFile >= 0 ? Math.trunc(prefetchFile) : 10,
     autoCheckUpdates: raw.autoCheckUpdates !== false,
     ignoredAppBundleIDs: Array.isArray(raw.ignoredAppBundleIDs)
       ? [...raw.ignoredAppBundleIDs]

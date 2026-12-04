@@ -12,6 +12,7 @@ const emit = defineEmits<{
   (e: 'startEdit'): void
   (e: 'cancelEdit'): void
   (e: 'saveEdit', newText: string): void
+  (e: 'saveAs'): void
 }>()
 
 const contentEl = ref<HTMLDivElement | null>(null)
@@ -70,6 +71,31 @@ const meta = computed<Record<string, any>>(() => {
 const canEdit = computed(() =>
   ['text', 'richtext', 'link', 'color'].includes(props.detail.primaryType),
 )
+
+const canSaveAs = computed(() => {
+  if (props.detail.primaryType === 'image') {
+    return true
+  }
+  if (props.detail.primaryType === 'file') {
+    if (meta.value.fileSync) return true
+    return Boolean(props.detail.files?.some((f) => f.exists || f.synced))
+  }
+  return false
+})
+
+function formatBytes(bytes: number | undefined): string {
+  if (!bytes || bytes <= 0) return '0 B'
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+}
+
+const totalFileBytes = computed(() => {
+  if (typeof meta.value.totalBytes === 'number' && meta.value.totalBytes > 0) {
+    return meta.value.totalBytes
+  }
+  return props.detail.byteSize
+})
 </script>
 
 <template>
@@ -79,6 +105,15 @@ const canEdit = computed(() =>
         {{ detail.sourceAppName || '剪贴板详情' }}
       </div>
       <div class="flex items-center gap-1.5">
+        <button
+          v-if="canSaveAs && !editing"
+          type="button"
+          data-testid="preview-save-as-btn"
+          class="px-2 py-0.5 text-xs rounded bg-blue-500/15 text-blue-600 dark:text-blue-400 hover:bg-blue-500/25"
+          @click="emit('saveAs')"
+        >
+          另存为...
+        </button>
         <button
           v-if="canEdit && !editing"
           type="button"
@@ -137,19 +172,45 @@ const canEdit = computed(() =>
 
       <ul v-else-if="detail.primaryType === 'file' && detail.files?.length" class="space-y-1.5 text-xs">
         <li
-          v-for="f in detail.files"
-          :key="f.path"
+          v-for="(f, idx) in detail.files"
+          :key="`${f.path || f.name}-${idx}`"
           class="p-2 rounded-lg border border-black/8 dark:border-white/10 flex items-center justify-between gap-2"
         >
-          <span class="truncate font-mono" :class="!f.exists ? 'line-through opacity-50' : ''">
-            {{ f.path }}
-          </span>
           <span
-            v-if="!f.exists"
-            class="shrink-0 px-1.5 py-0.5 text-[10px] rounded bg-red-500/15 text-red-600 dark:text-red-400"
+            class="truncate font-mono"
+            :class="!f.exists && !f.synced ? 'line-through opacity-50' : ''"
           >
-            文件已移除
+            {{ f.path || f.name }}
           </span>
+          <div class="shrink-0 flex items-center gap-1.5">
+            <span v-if="f.byteSize && f.byteSize > 0 && !f.isDir" class="text-[10px] opacity-55">
+              {{ formatBytes(f.byteSize) }}
+            </span>
+            <span
+              v-if="!f.exists && !f.synced"
+              class="px-1.5 py-0.5 text-[10px] rounded bg-red-500/15 text-red-600 dark:text-red-400"
+            >
+              文件已移除
+            </span>
+            <span
+              v-else-if="f.synced && !f.cached && !f.exists"
+              class="px-1.5 py-0.5 text-[10px] rounded bg-blue-500/15 text-blue-600 dark:text-blue-400"
+            >
+              云端按需下载
+            </span>
+            <span
+              v-else-if="f.synced && f.cached && (!f.exists || f.path === f.name)"
+              class="px-1.5 py-0.5 text-[10px] rounded bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+            >
+              已缓存可粘贴
+            </span>
+            <span
+              v-else-if="f.exists && f.synced"
+              class="px-1.5 py-0.5 text-[10px] rounded bg-blue-500/12 text-blue-600 dark:text-blue-400"
+            >
+              已同步
+            </span>
+          </div>
         </li>
       </ul>
 
@@ -162,10 +223,14 @@ const canEdit = computed(() =>
     <div class="pt-2 border-t border-black/10 dark:border-white/10 flex justify-between text-[11px] text-neutral-400">
       <span>
         <template v-if="detail.primaryType === 'image'">
-          {{ meta.width }} × {{ meta.height }} px
+          {{ meta.width }} × {{ meta.height }} px · {{ formatBytes(detail.byteSize) }}
         </template>
-        <template v-else>{{ detail.charCount }} 字符</template>
-        · {{ (detail.byteSize / 1024).toFixed(1) }} KB
+        <template v-else-if="detail.primaryType === 'file'">
+          {{ detail.files?.length || meta.count || 1 }} 个项目 · {{ formatBytes(totalFileBytes) }}
+        </template>
+        <template v-else>
+          {{ detail.charCount }} 字符 · {{ (detail.byteSize / 1024).toFixed(1) }} KB
+        </template>
       </span>
       <span>复制 {{ detail.copyCount }} 次</span>
     </div>

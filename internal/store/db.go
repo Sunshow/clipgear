@@ -88,9 +88,12 @@ type PendingThumbDownload struct {
 }
 
 type PendingBlobPrefetch struct {
-	PlainBlobSHA string
-	RemoteBlobID string
-	ByteSize     int64
+	ItemID         string
+	PrimaryType    model.PrimaryType
+	TotalItemBytes int64
+	PlainBlobSHA   string
+	RemoteBlobID   string
+	ByteSize       int64
 }
 
 type RelayCandidate struct {
@@ -101,10 +104,11 @@ type RelayCandidate struct {
 }
 
 type ApplyRemoteResult struct {
-	Changed     bool
-	Thumbs      []PendingThumbDownload
-	Prefetches  []PendingBlobPrefetch
-	LatestRelay *RelayCandidate
+	Changed           bool
+	Thumbs            []PendingThumbDownload
+	Prefetches        []PendingBlobPrefetch
+	SyncedFileItemIDs []string
+	LatestRelay       *RelayCandidate
 }
 
 type Store interface {
@@ -143,6 +147,7 @@ type Store interface {
 
 	ListRecentSourceApps(ctx context.Context, limit int) ([]model.SourceAppSummary, error)
 	GetStorageStats(ctx context.Context) (*model.StorageStats, error)
+	ListActiveFileItemIDs(ctx context.Context) (map[string]struct{}, error)
 	RunRetentionAndPurge(ctx context.Context, retentionDays int, maxItems int, tombstoneTTLms int64, nowMs int64) (referencedBlobs map[string]struct{}, err error)
 	BulkInsertBenchmarkItems(ctx context.Context, items []UpsertRecord) error
 	DeleteBenchmarkItems(ctx context.Context) (deletedCount int64, err error)

@@ -151,8 +151,15 @@ const quotaPercent = computed(() => {
 })
 
 function normalizeConfig(raw: AppConfig): AppConfig {
+  const maxFileSync = Number(raw.maxFileSyncSizeMB)
+  const prefetchFile = Number(raw.autoPrefetchFileMaxMB)
   return {
     ...raw,
+    syncFilesEnabled: raw.syncFilesEnabled !== false,
+    maxFileSyncSizeMB:
+      Number.isFinite(maxFileSync) && maxFileSync > 0 ? Math.trunc(maxFileSync) : 20,
+    autoPrefetchFileMaxMB:
+      Number.isFinite(prefetchFile) && prefetchFile >= 0 ? Math.trunc(prefetchFile) : 10,
     ignoredAppBundleIDs: Array.isArray(raw.ignoredAppBundleIDs)
       ? [...raw.ignoredAppBundleIDs]
       : [],
@@ -589,9 +596,16 @@ async function onUpdateSyncConfig() {
   if (!cfg.value) return
   errorMsg.value = ''
   const seq = ++cfgSeq
+  const maxFileSync = Number(cfg.value.maxFileSyncSizeMB)
+  const prefetchFile = Number(cfg.value.autoPrefetchFileMaxMB)
   const payload: AppConfig = {
     ...cfg.value,
     autoPrefetchMaxMB: Math.trunc(Number(cfg.value.autoPrefetchMaxMB) || 0),
+    syncFilesEnabled: cfg.value.syncFilesEnabled !== false,
+    maxFileSyncSizeMB:
+      Number.isFinite(maxFileSync) && maxFileSync > 0 ? Math.trunc(maxFileSync) : 20,
+    autoPrefetchFileMaxMB:
+      Number.isFinite(prefetchFile) && prefetchFile >= 0 ? Math.trunc(prefetchFile) : 10,
     ignoredAppBundleIDs: [...cfg.value.ignoredAppBundleIDs],
   }
   try {
@@ -1274,6 +1288,78 @@ onUnmounted(() => {
               :value="cfg.autoPrefetchMaxMB"
             >
               {{ cfg.autoPrefetchMaxMB }} MB
+            </option>
+          </select>
+        </div>
+
+        <label class="flex items-center justify-between gap-2 border-t border-black/6 dark:border-white/8 pt-2.5">
+          <div>
+            <div class="font-medium">同步复制的文件</div>
+            <div class="text-[11px] text-neutral-500">
+              开启后在复制普通文件且不超过大小上限时端到端加密上传（自动跳过文件夹）
+            </div>
+          </div>
+          <input
+            v-model="cfg.syncFilesEnabled"
+            data-testid="sync-toggle-files"
+            type="checkbox"
+            @change="onUpdateSyncConfig"
+          />
+        </label>
+
+        <div class="flex items-center justify-between gap-3 border-t border-black/6 dark:border-white/8 pt-2.5">
+          <div>
+            <div class="font-medium">单次同步文件最大总大小</div>
+            <div class="text-[11px] text-neutral-500">
+              超过此上限的文件仅保留在本机剪贴板历史中，不上传云端
+            </div>
+          </div>
+          <select
+            v-model.number="cfg.maxFileSyncSizeMB"
+            data-testid="sync-select-file-max"
+            :disabled="!cfg.syncFilesEnabled"
+            class="px-2.5 py-1.5 rounded-lg border border-black/15 dark:border-white/15 bg-white dark:bg-neutral-800 disabled:opacity-50"
+            @change="onUpdateSyncConfig"
+          >
+            <option :value="5">5 MB</option>
+            <option :value="10">10 MB</option>
+            <option :value="20">20 MB（默认推荐）</option>
+            <option :value="50">50 MB</option>
+            <option :value="64">64 MB</option>
+            <option
+              v-if="cfg.maxFileSyncSizeMB !== undefined && ![5, 10, 20, 50, 64].includes(cfg.maxFileSyncSizeMB)"
+              :value="cfg.maxFileSyncSizeMB"
+            >
+              {{ cfg.maxFileSyncSizeMB }} MB
+            </option>
+          </select>
+        </div>
+
+        <div class="flex items-center justify-between gap-3 border-t border-black/6 dark:border-white/8 pt-2.5">
+          <div>
+            <div class="font-medium">自动预下载远端文件上限</div>
+            <div class="text-[11px] text-neutral-500">
+              上限内的远端同步文件将自动预下载至本机缓存，支持直接粘贴；超出上限则在粘贴或另存为时按需下载
+            </div>
+          </div>
+          <select
+            v-model.number="cfg.autoPrefetchFileMaxMB"
+            data-testid="sync-select-file-prefetch"
+            class="px-2.5 py-1.5 rounded-lg border border-black/15 dark:border-white/15 bg-white dark:bg-neutral-800"
+            @change="onUpdateSyncConfig"
+          >
+            <option :value="0">0 MB（仅按需下载）</option>
+            <option :value="2">2 MB</option>
+            <option :value="5">5 MB</option>
+            <option :value="10">10 MB（默认推荐）</option>
+            <option :value="20">20 MB</option>
+            <option :value="50">50 MB</option>
+            <option :value="64">64 MB</option>
+            <option
+              v-if="cfg.autoPrefetchFileMaxMB !== undefined && ![0, 2, 5, 10, 20, 50, 64].includes(cfg.autoPrefetchFileMaxMB)"
+              :value="cfg.autoPrefetchFileMaxMB"
+            >
+              {{ cfg.autoPrefetchFileMaxMB }} MB
             </option>
           </select>
         </div>

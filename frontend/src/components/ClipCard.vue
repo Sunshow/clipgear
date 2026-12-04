@@ -29,6 +29,20 @@ const customCardStyle = computed(() => {
   return undefined
 })
 
+function formatSize(bytes: number | undefined): string {
+  if (!bytes || bytes <= 0) return ''
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+}
+
+const fileSizeLabel = computed(() => {
+  if (props.item.primaryType !== 'file') return ''
+  const total = typeof meta.value.totalBytes === 'number' ? meta.value.totalBytes : props.item.byteSize
+  if (meta.value.isDir) return ''
+  return formatSize(total)
+})
+
 const formattedTime = computed(() => {
   const d = new Date(props.item.lastCopiedAt)
   const now = new Date()
@@ -79,10 +93,18 @@ const formattedTime = computed(() => {
         <span class="truncate">{{ item.snippet }}</span>
       </div>
 
-      <div v-else-if="item.primaryType === 'file'" class="text-xs truncate">
-        <span class="mr-1">📄</span>
-        <span class="font-medium">{{ meta.firstName || item.snippet }}</span>
-        <span v-if="meta.count > 1" class="ml-1 opacity-65">等 {{ meta.count }} 个文件</span>
+      <div v-else-if="item.primaryType === 'file'" class="text-xs flex items-center gap-1 min-w-0">
+        <span class="shrink-0">{{ meta.isDir ? '📁' : '📄' }}</span>
+        <span class="font-medium truncate">{{ meta.firstName || item.snippet }}</span>
+        <span v-if="meta.count > 1" class="shrink-0 opacity-65">等 {{ meta.count }} 个文件</span>
+        <span v-if="fileSizeLabel" class="shrink-0 text-[10px] opacity-55">· {{ fileSizeLabel }}</span>
+        <span
+          v-if="meta.fileSync"
+          class="shrink-0 px-1 py-0.2 rounded bg-blue-500/12 text-blue-600 dark:text-blue-400 text-[10px]"
+          title="文件内容已纳入端到端加密云同步"
+        >
+          云端
+        </span>
       </div>
 
       <p v-else class="text-xs leading-relaxed line-clamp-2 break-all whitespace-pre-wrap">

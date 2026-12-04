@@ -791,3 +791,192 @@ func TestHistoryService_ThumbHash_AndEnsureItemBlobsRemoteFallback(t *testing.T)
 		t.Fatalf("expected direct PasteItem to fetch missing blob once (total 2), got %d", got)
 	}
 }
+
+func TestHistoryService_FileSyncIngest_StagePaste_AndSaveAs(t *testing.T) {
+	tmp := t.TempDir()
+	cfgMgr, _ := config.NewFileManager(filepath.Join(tmp, "config.json"))
+	blobMgr, _ := blob.NewFSManager(filepath.Join(tmp, "blobs"), filepath.Join(tmp, "thumbs"), filepath.Join(tmp, "icons"))
+	st, err := store.OpenSQLiteStore(filepath.Join(tmp, "clipgear.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLiteStore() error = %v", err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	mockPlat := platform.NewMockPlatform()
+	emitter := &recordingEmitter{}
+	svc := history.NewService(cfgMgr, st, blobMgr, mockPlat, mockPlat, mockPlat, emitter)
+	defer svc.Wait()
+
+	srcDir := filepath.Join(tmp, "src")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll(srcDir) error = %v", err)
+	}
+
+	// 1. 普通文件（含 <=16KB 内联、0B 空文件、>16KB 外部 Blob）在开启文件同步且未超限时写入 syncedFiles
+	smallFile := filepath.Join(srcDir, "note.txt")
+	emptyFile := filepath.Join(srcDir, "empty.txt")
+	largePayload := bytes.Repeat([]byte("clipgear-file-sync-"), 1200) // ~22.8 KB > 16 KB
+	largeFile := filepath.Join(srcDir, "archive.bin")
+	_ = os.WriteFile(smallFile, []byte("hello file sync"), 0o644)
+	_ = os.WriteFile(emptyFile, nil, 0o644)
+	_ = os.WriteFile(largeFile, largePayload, 0o644)
+
+	if err := svc.Ingest(ctx, capture.IngestPayload{
+		PrimaryType: model.TypeFile,
+		FileURLs:    []string{smallFile, emptyFile, largeFile},
+		PreviewMeta: map[string]any{},
+		SourceApp:   platform.AppInfo{BundleID: "com.apple.finder", Name: "Finder"},
+	}); err != nil {
+		t.Fatalf("Ingest synced files error = %v", err)
+	}
+
+	list, err := svc.ListItems(ctx, model.ListQuery{Filter: model.FilterFile, Limit: 10})
+	if err != nil || len(list.Items) != 1 {
+		t.Fatalf("expected 1 synced file item, got len=%d err=%v", len(list.Items), err)
+	}
+	syncedItemID := list.Items[0].ID
+	if !model.HasSyncedFilesMeta(list.Items[0].PreviewMeta) {
+		t.Fatalf("expected PreviewMeta to carry syncedFiles, got %s", list.Items[0].PreviewMeta)
+	}
+
+	// 删除原始源文件后，由于已同步内容在本地内联/Blob 中，GetItemDetail 标记 Synced=true, Exists=false
+	_ = os.Remove(smallFile)
+	_ = os.Remove(emptyFile)
+	_ = os.Remove(largeFile)
+
+	detailBeforeStage, err := svc.GetItemDetail(ctx, syncedItemID)
+	if err != nil || len(detailBeforeStage.Files) != 3 {
+		t.Fatalf("GetItemDetail() error = %v, files=%+v", err, detailBeforeStage.Files)
+	}
+	for _, f := range detailBeforeStage.Files {
+		if f.Exists || !f.Synced {
+			t.Fatalf("expected Exists=false Synced=true after removing source files, got %+v", f)
+		}
+	}
+
+	// PasteItem(PasteOriginal) 自动释放暂存文件并写入系统剪贴板 FileURLs
+	if err := svc.PasteItem(ctx, syncedItemID, model.PasteOriginal); err != nil {
+		t.Fatalf("PasteItem(synced files after source deleted) error = %v", err)
+	}
+	if len(mockPlat.LastWrite.FileURLs) != 3 {
+		t.Fatalf("expected 3 staged FileURLs written on PasteItem, got %+v", mockPlat.LastWrite.FileURLs)
+	}
+	for _, stagedPath := range mockPlat.LastWrite.FileURLs {
+		if _, err := os.Stat(stagedPath); err != nil {
+			t.Fatalf("expected staged file %q to exist: %v", stagedPath, err)
+		}
+	}
+
+	// 多文件另存为到目录（且已有同名文件时自动消歧，不静默覆盖）
+	planMulti, err := svc.PrepareSaveAs(ctx, syncedItemID)
+	if err != nil || planMulti.Mode != model.SaveAsDirectory {
+		t.Fatalf("expected SaveAsDirectory plan for 3 files, got %+v, err=%v", planMulti, err)
+	}
+	exportDir := filepath.Join(tmp, "export-multi")
+	_ = os.MkdirAll(exportDir, 0o755)
+	_ = os.WriteFile(filepath.Join(exportDir, "note.txt"), []byte("existing-do-not-overwrite"), 0o644)
+
+	if _, err := svc.SaveItemToPath(ctx, syncedItemID, exportDir); err != nil {
+		t.Fatalf("SaveItemToPath(multi) error = %v", err)
+	}
+	if gotExisting, _ := os.ReadFile(filepath.Join(exportDir, "note.txt")); string(gotExisting) != "existing-do-not-overwrite" {
+		t.Fatalf("expected existing note.txt preserved, got %q", string(gotExisting))
+	}
+	if gotDisambig, _ := os.ReadFile(filepath.Join(exportDir, "note (2).txt")); string(gotDisambig) != "hello file sync" {
+		t.Fatalf("expected disambiguated note (2).txt content, got %q", string(gotDisambig))
+	}
+	if gotLarge, _ := os.ReadFile(filepath.Join(exportDir, "archive.bin")); !bytes.Equal(gotLarge, largePayload) {
+		t.Fatalf("expected exported archive.bin bytes to match")
+	}
+
+	// 2. 文件夹与关闭开关的文件仅保留本地路径引用（不写入 syncedFiles）
+	subFolder := filepath.Join(srcDir, "my-folder")
+	_ = os.MkdirAll(filepath.Join(subFolder, "nested"), 0o755)
+	_ = os.WriteFile(filepath.Join(subFolder, "nested", "inner.txt"), []byte("folder-data"), 0o644)
+	if err := svc.Ingest(ctx, capture.IngestPayload{
+		PrimaryType: model.TypeFile,
+		FileURLs:    []string{subFolder},
+		PreviewMeta: map[string]any{},
+		SourceApp:   platform.AppInfo{BundleID: "com.apple.finder", Name: "Finder"},
+	}); err != nil {
+		t.Fatalf("Ingest folder error = %v", err)
+	}
+
+	_, _ = cfgMgr.Update(func(c *config.AppConfig) error {
+		c.SyncFilesEnabled = false
+		return nil
+	})
+	singleLocal := filepath.Join(srcDir, "local-only.txt")
+	_ = os.WriteFile(singleLocal, []byte("local-only-bytes"), 0o644)
+	if err := svc.Ingest(ctx, capture.IngestPayload{
+		PrimaryType: model.TypeFile,
+		FileURLs:    []string{singleLocal},
+		PreviewMeta: map[string]any{},
+		SourceApp:   platform.AppInfo{BundleID: "com.apple.finder", Name: "Finder"},
+	}); err != nil {
+		t.Fatalf("Ingest local-only file error = %v", err)
+	}
+
+	allFiles, _ := svc.ListItems(ctx, model.ListQuery{Filter: model.FilterFile, Limit: 10})
+	if len(allFiles.Items) != 3 {
+		t.Fatalf("expected 3 file items, got %d", len(allFiles.Items))
+	}
+	localFileID := allFiles.Items[0].ID
+	folderItemID := allFiles.Items[1].ID
+	if model.HasSyncedFilesMeta(allFiles.Items[0].PreviewMeta) || model.HasSyncedFilesMeta(allFiles.Items[1].PreviewMeta) {
+		t.Fatalf("expected disabled-sync file and folder NOT to have syncedFiles meta")
+	}
+
+	// 单文件另存为（SaveAsSingleFile）+ 文件夹禁止导出至自身子目录防护
+	planSingle, err := svc.PrepareSaveAs(ctx, localFileID)
+	if err != nil || planSingle.Mode != model.SaveAsSingleFile || planSingle.DefaultFileName != "local-only.txt" {
+		t.Fatalf("unexpected single file SaveAsPlan: %+v, err=%v", planSingle, err)
+	}
+	singleTarget := filepath.Join(tmp, "exported-single.txt")
+	if _, err := svc.SaveItemToPath(ctx, localFileID, singleTarget); err != nil {
+		t.Fatalf("SaveItemToPath(single) error = %v", err)
+	}
+	if b, _ := os.ReadFile(singleTarget); string(b) != "local-only-bytes" {
+		t.Fatalf("unexpected exported single file content: %q", string(b))
+	}
+	if _, err := svc.SaveItemToPath(ctx, folderItemID, filepath.Join(subFolder, "nested")); err == nil {
+		t.Fatal("expected error when exporting directory into its own subdirectory")
+	}
+
+	// 3. 图片另存为 PNG + 删除条目后维护任务自动回收暂存目录
+	img := image.NewNRGBA(image.Rect(0, 0, 16, 16))
+	img.SetNRGBA(1, 1, color.NRGBA{G: 200, A: 255})
+	var pngBuf bytes.Buffer
+	_ = png.Encode(&pngBuf, img)
+	if err := svc.Ingest(ctx, capture.IngestPayload{
+		PrimaryType:   model.TypeImage,
+		RawImageBytes: pngBuf.Bytes(),
+		PreviewMeta:   map[string]any{},
+		SourceApp:     platform.AppInfo{BundleID: "com.apple.Preview", Name: "Preview"},
+	}); err != nil {
+		t.Fatalf("Ingest image error = %v", err)
+	}
+	imgList, _ := svc.ListItems(ctx, model.ListQuery{Filter: model.FilterImage, Limit: 5})
+	imgPlan, err := svc.PrepareSaveAs(ctx, imgList.Items[0].ID)
+	if err != nil || imgPlan.Mode != model.SaveAsSingleFile || !strings.HasSuffix(imgPlan.DefaultFileName, ".png") {
+		t.Fatalf("unexpected image SaveAsPlan: %+v, err=%v", imgPlan, err)
+	}
+	imgOut := filepath.Join(tmp, "saved-clip.png")
+	if _, err := svc.SaveItemToPath(ctx, imgList.Items[0].ID, imgOut); err != nil {
+		t.Fatalf("SaveItemToPath(image) error = %v", err)
+	}
+	if stOut, err := os.Stat(imgOut); err != nil || stOut.Size() == 0 {
+		t.Fatalf("expected exported PNG non-empty, err=%v", err)
+	}
+
+	if err := svc.DeleteItem(ctx, syncedItemID); err != nil {
+		t.Fatalf("DeleteItem(syncedItemID) error = %v", err)
+	}
+	if err := svc.RunMaintenanceNow(ctx); err != nil {
+		t.Fatalf("RunMaintenanceNow() error = %v", err)
+	}
+	if _, err := os.Stat(filepath.Dir(blobMgr.StagedFilePath(syncedItemID, "note.txt"))); !os.IsNotExist(err) {
+		t.Fatalf("expected staged directory for deleted item pruned, stat err=%v", err)
+	}
+}

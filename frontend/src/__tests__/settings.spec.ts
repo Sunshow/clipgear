@@ -1382,6 +1382,62 @@ describe('SettingsView four tabs & interactions', () => {
 
     wrapper.unmount()
   })
+
+  it('configures file sync toggle, max upload size, and auto-prefetch file limit in SyncSettingsPanel', async () => {
+    const { api, setSyncStatus } = createSettingsMockAPI()
+    setSyncStatus({
+      state: 'idle',
+      enabled: true,
+      serverUrl: 'https://sync.example.com',
+      userId: 'u-file-1',
+      username: 'alice',
+      vaultInitialized: true,
+      vaultEpoch: 1,
+      usedBytes: 1024,
+      quotaBytes: 64 * 1024 * 1024,
+      lastSyncAt: Date.now(),
+      pendingOutboxCount: 0,
+    })
+
+    const wrapper = mount(SettingsView, { props: { api } })
+    await flushPromises()
+
+    // 切换到「云同步」标签页
+    await wrapper.findAll('aside nav button')[2].trigger('click')
+    await flushPromises()
+
+    const fileToggle = wrapper.find('[data-testid="sync-toggle-files"]')
+    const maxSelect = wrapper.find('[data-testid="sync-select-file-max"]')
+    const prefetchSelect = wrapper.find('[data-testid="sync-select-file-prefetch"]')
+
+    expect((fileToggle.element as HTMLInputElement).checked).toBe(true)
+    expect((maxSelect.element as HTMLSelectElement).value).toBe('20')
+    expect((prefetchSelect.element as HTMLSelectElement).value).toBe('10')
+
+    // 将自动预下载远端文件上限改为 0 MB（仅按需下载），验证 0 不会被默认值覆盖
+    await prefetchSelect.setValue('0')
+    await flushPromises()
+    expect(api.updateConfig).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        syncFilesEnabled: true,
+        maxFileSyncSizeMB: 20,
+        autoPrefetchFileMaxMB: 0,
+      }),
+    )
+    expect((prefetchSelect.element as HTMLSelectElement).value).toBe('0')
+
+    // 关闭「同步复制的文件」后，上传上限下拉框置灰禁用
+    await fileToggle.setValue(false)
+    await flushPromises()
+    expect(api.updateConfig).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        syncFilesEnabled: false,
+      }),
+    )
+    expect((maxSelect.element as HTMLSelectElement).disabled).toBe(true)
+
+    wrapper.unmount()
+  })
 })
 
 describe('App.vue query routing and main.ts entrypoint', () => {

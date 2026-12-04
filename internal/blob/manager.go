@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -15,6 +16,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"clipgear/pkg/model"
 )
 
 var (
@@ -76,8 +79,13 @@ type Manager interface {
 	GetBytes(sha256Hex string) ([]byte, error)
 	GetBytesContext(ctx context.Context, sha256Hex string) ([]byte, error)
 	EnsureBlob(ctx context.Context, sha256Hex string) error
+	HasLocalBlob(sha256Hex string) bool
 	SetRemoteProvider(p RemoteBlobProvider)
 	BlobPath(sha256Hex string) string
+	StagedFilePath(itemID, fileName string) string
+	StageFileBytes(itemID, fileName string, data []byte, modTimeMs int64) (stagedPath string, err error)
+	StageFileFromBlob(ctx context.Context, itemID, fileName, sha256Hex string, modTimeMs int64) (stagedPath string, err error)
+	PruneStagedFiles(referencedItemIDs map[string]struct{}) (deletedCount int, err error)
 	SaveNormalizedImage(rawBytes []byte) (*ImageMeta, error)
 	GenerateThumbnail(blobHash string, maxHeightPx int) (thumbPath string, err error)
 	PutThumbBytes(imageBlobHash string, pngBytes []byte) error
@@ -93,6 +101,7 @@ type FSManager struct {
 	blobsDir  string
 	thumbsDir string
 	iconsDir  string
+	stagedDir string
 
 	writeMu  sync.Mutex
 	remoteMu sync.RWMutex
@@ -102,7 +111,8 @@ type FSManager struct {
 var _ Manager = (*FSManager)(nil)
 
 func NewFSManager(blobsDir, thumbsDir, iconsDir string) (*FSManager, error) {
-	for _, d := range []string{blobsDir, thumbsDir, iconsDir} {
+	stagedDir := filepath.Join(filepath.Dir(blobsDir), "staged_files")
+	for _, d := range []string{blobsDir, thumbsDir, iconsDir, stagedDir} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			return nil, fmt.Errorf("mkdir %s: %w", d, err)
 		}
@@ -111,6 +121,7 @@ func NewFSManager(blobsDir, thumbsDir, iconsDir string) (*FSManager, error) {
 		blobsDir:  blobsDir,
 		thumbsDir: thumbsDir,
 		iconsDir:  iconsDir,
+		stagedDir: stagedDir,
 	}, nil
 }
 
@@ -133,6 +144,151 @@ func (m *FSManager) IconPath(bundleID string) string {
 		return ""
 	}
 	return filepath.Join(m.iconsDir, bundleID+".png")
+}
+
+func (m *FSManager) HasLocalBlob(sha256Hex string) bool {
+	p := m.BlobPath(sha256Hex)
+	if p == "" {
+		return false
+	}
+	st, err := os.Stat(p)
+	return err == nil && !st.IsDir()
+}
+
+func (m *FSManager) StagedFilePath(itemID, fileName string) string {
+	if !IsValidBundleID(itemID) {
+		return ""
+	}
+	safeName := model.SanitizeFileName(fileName)
+	target := filepath.Join(m.stagedDir, itemID, safeName)
+	rel, err := filepath.Rel(m.stagedDir, target)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return ""
+	}
+	return target
+}
+
+func (m *FSManager) StageFileBytes(itemID, fileName string, data []byte, modTimeMs int64) (string, error) {
+	target := m.StagedFilePath(itemID, fileName)
+	if target == "" {
+		return "", ErrInvalidBundleID
+	}
+	if st, err := os.Stat(target); err == nil && !st.IsDir() && st.Size() == int64(len(data)) {
+		return target, nil
+	}
+	if err := m.writeFileAtomic(target, data, 0o644, true); err != nil {
+		return "", err
+	}
+	if modTimeMs > 0 {
+		mt := time.UnixMilli(modTimeMs)
+		_ = os.Chtimes(target, mt, mt)
+	}
+	return target, nil
+}
+
+func (m *FSManager) StageFileFromBlob(ctx context.Context, itemID, fileName, sha256Hex string, modTimeMs int64) (string, error) {
+	target := m.StagedFilePath(itemID, fileName)
+	if target == "" {
+		return "", ErrInvalidBundleID
+	}
+	if err := m.EnsureBlob(ctx, sha256Hex); err != nil {
+		return "", err
+	}
+	srcPath := m.BlobPath(sha256Hex)
+	srcInfo, err := os.Stat(srcPath)
+	if err != nil {
+		return "", err
+	}
+	if st, statErr := os.Stat(target); statErr == nil && !st.IsDir() && st.Size() == srcInfo.Size() {
+		return target, nil
+	}
+
+	dir := filepath.Dir(target)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	srcFile, err := os.Open(srcPath)
+	if err != nil {
+		return "", err
+	}
+	tmpFile, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		_ = srcFile.Close()
+		return "", err
+	}
+	tmpName := tmpFile.Name()
+	_, copyErr := io.Copy(tmpFile, srcFile)
+	_ = srcFile.Close()
+	closeErr := tmpFile.Close()
+	if copyErr != nil {
+		_ = os.Remove(tmpName)
+		return "", copyErr
+	}
+	if closeErr != nil {
+		_ = os.Remove(tmpName)
+		return "", closeErr
+	}
+	if err := os.Chmod(tmpName, 0o644); err != nil {
+		_ = os.Remove(tmpName)
+		return "", err
+	}
+	if modTimeMs > 0 {
+		mt := time.UnixMilli(modTimeMs)
+		_ = os.Chtimes(tmpName, mt, mt)
+	}
+
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
+
+	if st, statErr := os.Stat(target); statErr == nil && !st.IsDir() && st.Size() == srcInfo.Size() {
+		_ = os.Remove(tmpName)
+		return target, nil
+	}
+
+	var lastErr error
+	attempts := 1
+	if runtime.GOOS == "windows" {
+		attempts = 8
+	}
+	for i := 0; i < attempts; i++ {
+		if rnErr := os.Rename(tmpName, target); rnErr == nil {
+			return target, nil
+		} else {
+			lastErr = rnErr
+		}
+		if st, statErr := os.Stat(target); statErr == nil && !st.IsDir() && st.Size() == srcInfo.Size() {
+			_ = os.Remove(tmpName)
+			return target, nil
+		}
+		if i+1 < attempts && isTransientWindowsFileLockErr(lastErr) {
+			time.Sleep(time.Duration(i+1) * 10 * time.Millisecond)
+		} else {
+			break
+		}
+	}
+	_ = os.Remove(tmpName)
+	return "", lastErr
+}
+
+func (m *FSManager) PruneStagedFiles(referencedItemIDs map[string]struct{}) (int, error) {
+	entries, err := os.ReadDir(m.stagedDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	deleted := 0
+	for _, entry := range entries {
+		name := entry.Name()
+		if _, ok := referencedItemIDs[name]; ok && entry.IsDir() {
+			continue
+		}
+		if rmErr := os.RemoveAll(filepath.Join(m.stagedDir, name)); rmErr == nil {
+			deleted++
+		}
+	}
+	return deleted, nil
 }
 
 func (m *FSManager) PutBytes(data []byte) (string, int64, error) {
@@ -362,14 +518,21 @@ func (m *FSManager) DirSizes() (int64, int64, error) {
 	if err != nil {
 		return 0, 0, err
 	}
+	stagedBytes, err := sumDirBytes(m.stagedDir)
+	if err != nil {
+		return 0, 0, err
+	}
 	thumbsBytes, err := sumDirBytes(m.thumbsDir)
 	if err != nil {
 		return 0, 0, err
 	}
-	return blobsBytes, thumbsBytes, nil
+	return blobsBytes + stagedBytes, thumbsBytes, nil
 }
 
 func (m *FSManager) DeleteUnreferenced(referenced map[string]struct{}) (int, error) {
+	if len(referenced) == 0 {
+		_, _ = m.PruneStagedFiles(map[string]struct{}{})
+	}
 	deleted := 0
 	err := filepath.WalkDir(m.blobsDir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {

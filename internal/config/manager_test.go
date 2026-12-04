@@ -31,7 +31,7 @@ func TestResolveDataPaths_EnvOverride(t *testing.T) {
 	if paths.ConfigPath != filepath.Join(tmp, "config.json") {
 		t.Fatalf("expected ConfigPath=%q, got %q", filepath.Join(tmp, "config.json"), paths.ConfigPath)
 	}
-	for _, dir := range []string{paths.BlobsDir, paths.ThumbsDir, paths.IconsDir, paths.LogsDir} {
+	for _, dir := range []string{paths.BlobsDir, paths.ThumbsDir, paths.IconsDir, paths.StagedFilesDir, paths.LogsDir} {
 		if st, err := os.Stat(dir); err != nil || !st.IsDir() {
 			t.Fatalf("expected subdir %q to exist, err=%v", dir, err)
 		}
@@ -318,5 +318,34 @@ func TestFileManager_SyncConfigDefaultsAndNormalization(t *testing.T) {
 	}
 	if !updated.SyncEnabled || !updated.AutoRelayClipboard || updated.SyncServerURL != "https://sync.example.com" || updated.SyncUserID != "u-123" || updated.SyncUsername != "alice" || updated.DeviceName != "Work MacBook" {
 		t.Fatalf("unexpected updated sync fields: %+v", updated)
+	}
+
+	// 4. 文件同步默认配置与显式关闭 / 0 MB 按需预下载 / 越界钳制
+	if !updated.SyncFilesEnabled || updated.MaxFileSyncSizeMB != 20 || updated.AutoPrefetchFileMaxMB != 10 {
+		t.Fatalf("expected default SyncFilesEnabled=true MaxFileSyncSizeMB=20 AutoPrefetchFileMaxMB=10, got %+v", updated)
+	}
+	fileCustomPath := filepath.Join(t.TempDir(), "file_sync.json")
+	if err := os.WriteFile(fileCustomPath, []byte(`{"syncFilesEnabled":false,"maxFileSyncSizeMB":0,"autoPrefetchFileMaxMB":0}`), 0o600); err != nil {
+		t.Fatalf("WriteFile(file_sync) error = %v", err)
+	}
+	fileMgr, err := config.NewFileManager(fileCustomPath)
+	if err != nil {
+		t.Fatalf("NewFileManager(file_sync) error = %v", err)
+	}
+	fileCfg := fileMgr.Get()
+	if fileCfg.SyncFilesEnabled || fileCfg.MaxFileSyncSizeMB != 20 || fileCfg.AutoPrefetchFileMaxMB != 0 {
+		t.Fatalf("expected SyncFilesEnabled=false, MaxFileSyncSizeMB->20, AutoPrefetchFileMaxMB=0 preserved, got %+v", fileCfg)
+	}
+	clampedFileCfg, err := fileMgr.Update(func(c *config.AppConfig) error {
+		c.SyncFilesEnabled = true
+		c.MaxFileSyncSizeMB = 9999
+		c.AutoPrefetchFileMaxMB = -5
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Update(clampedFileCfg) error = %v", err)
+	}
+	if !clampedFileCfg.SyncFilesEnabled || clampedFileCfg.MaxFileSyncSizeMB != 512 || clampedFileCfg.AutoPrefetchFileMaxMB != 10 {
+		t.Fatalf("expected MaxFileSyncSizeMB=512 and AutoPrefetchFileMaxMB=10, got %+v", clampedFileCfg)
 	}
 }

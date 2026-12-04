@@ -7,8 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -33,6 +36,8 @@ type Service interface {
 	UpdateItemText(ctx context.Context, id string, newText string) (*model.ClipItemDetail, error)
 	EnsureItemBlobs(ctx context.Context, id string, mode model.PasteMode) error
 	PasteItem(ctx context.Context, id string, mode model.PasteMode) error
+	PrepareSaveAs(ctx context.Context, id string) (*model.SaveAsPlan, error)
+	SaveItemToPath(ctx context.Context, id string, destPath string) (string, error)
 	SetPinned(ctx context.Context, id string, pinned bool) error
 	DeleteItem(ctx context.Context, id string) error
 	ClearUnprotectedHistory(ctx context.Context) (int64, error)
@@ -104,10 +109,14 @@ func (s *DefaultService) emitChanged(reason, itemID string) {
 
 func (s *DefaultService) makeFormatRecord(uti string, data []byte) (store.FormatRecord, error) {
 	if len(data) <= model.InlineFormatMaxBytes {
+		inline := data
+		if inline == nil {
+			inline = []byte{}
+		}
 		return store.FormatRecord{
 			UTIType:    uti,
 			ByteSize:   int64(len(data)),
-			InlineData: data,
+			InlineData: inline,
 		}, nil
 	}
 	hash, sz, err := s.blobs.PutBytes(data)
@@ -159,24 +168,70 @@ func (s *DefaultService) Ingest(ctx context.Context, p capture.IngestPayload) er
 
 	var normFiles []string
 	var rawFileJSON []byte
+	var fileDataList [][]byte
+	var fileStatInfos []fileStatInfo
+	var statTotalBytes int64
+	var readSyncedFilesOK bool
+
 	if p.PrimaryType == model.TypeFile {
-		normFiles = model.NormalizeFilePaths(p.FileURLs)
-		if len(normFiles) > 0 {
-			if plainText == "" {
-				plainText = strings.Join(normFiles, "\n")
+		filtered := make([]string, 0, len(p.FileURLs))
+		for _, rawPath := range p.FileURLs {
+			if model.IsVirtualPlaceholderFilePath(rawPath) {
+				continue
 			}
-			if _, ok := metaMap["count"]; !ok {
-				metaMap["count"] = len(normFiles)
-			}
-			if _, ok := metaMap["firstName"]; !ok {
-				metaMap["firstName"] = filepath.Base(normFiles[0])
-			}
-			if _, ok := metaMap["firstPath"]; !ok {
-				metaMap["firstPath"] = normFiles[0]
-			}
-			_, isDir := statWithTimeout(normFiles[0], 150*time.Millisecond)
-			metaMap["isDir"] = isDir
+			filtered = append(filtered, rawPath)
 		}
+		normFiles = model.NormalizeFilePaths(filtered)
+		if len(normFiles) == 0 {
+			return nil
+		}
+
+		fileStatInfos = make([]fileStatInfo, len(normFiles))
+		var statWg sync.WaitGroup
+		for idx, fp := range normFiles {
+			statWg.Add(1)
+			go func(i int, target string) {
+				defer statWg.Done()
+				fileStatInfos[i] = lstatFileWithTimeout(target, 200*time.Millisecond)
+			}(idx, fp)
+		}
+		statWg.Wait()
+
+		if plainText == "" {
+			plainText = strings.Join(normFiles, "\n")
+		}
+		metaMap["count"] = len(normFiles)
+		if _, ok := metaMap["firstName"]; !ok {
+			metaMap["firstName"] = filepath.Base(normFiles[0])
+		}
+		if _, ok := metaMap["firstPath"]; !ok {
+			metaMap["firstPath"] = normFiles[0]
+		}
+		metaMap["isDir"] = fileStatInfos[0].isDir
+
+		allRegular := true
+		for _, info := range fileStatInfos {
+			if !info.exists || info.isDir || !info.isRegular {
+				allRegular = false
+			} else if info.size > 0 {
+				statTotalBytes += info.size
+			}
+		}
+		if statTotalBytes > 0 {
+			metaMap["totalBytes"] = statTotalBytes
+		}
+
+		if cfg.SyncFilesEnabled && allRegular && cfg.MaxFileSyncSizeMB > 0 {
+			maxSyncBytes := int64(cfg.MaxFileSyncSizeMB) * 1024 * 1024
+			if statTotalBytes <= maxSyncBytes {
+				var actualTotal int64
+				fileDataList, actualTotal, readSyncedFilesOK = readRegularFilesWithinLimit(normFiles, maxSyncBytes)
+				if readSyncedFilesOK {
+					statTotalBytes = actualTotal
+				}
+			}
+		}
+
 		rawFileJSON, err = json.Marshal(normFiles)
 		if err != nil {
 			return err
@@ -222,13 +277,52 @@ func (s *DefaultService) Ingest(ctx context.Context, p capture.IngestPayload) er
 			}}
 
 		case model.TypeFile:
-			contentHash = model.HashFiles(normFiles)
-			rec, fmtErr := s.makeFormatRecord("public.file-url", rawFileJSON)
+			urlRec, fmtErr := s.makeFormatRecord(model.FileURLFormatUTI, rawFileJSON)
 			if fmtErr != nil {
 				return fmtErr
 			}
-			byteSize = rec.ByteSize
-			formats = []store.FormatRecord{rec}
+			if readSyncedFilesOK && len(fileDataList) == len(normFiles) {
+				rawNames := make([]string, len(normFiles))
+				for i, fp := range normFiles {
+					rawNames[i] = filepath.Base(fp)
+				}
+				safeNames := model.UniqueSafeFileNames(rawNames)
+				syncedMetas := make([]model.SyncedFileMeta, 0, len(normFiles))
+				formats = make([]store.FormatRecord, 0, len(normFiles)+1)
+				formats = append(formats, urlRec)
+
+				var actualTotal int64
+				for i, data := range fileDataList {
+					sum := sha256.Sum256(data)
+					shaHex := hex.EncodeToString(sum[:])
+					uti := model.FormatSyncedFileUTI(i)
+					fRec, recErr := s.makeFormatRecord(uti, data)
+					if recErr != nil {
+						return recErr
+					}
+					formats = append(formats, fRec)
+					actualTotal += int64(len(data))
+					syncedMetas = append(syncedMetas, model.SyncedFileMeta{
+						Name:      safeNames[i],
+						ByteSize:  int64(len(data)),
+						SHA256:    shaHex,
+						UTI:       uti,
+						ModTimeMs: fileStatInfos[i].modTimeMs,
+					})
+				}
+				metaMap["fileSync"] = true
+				metaMap["totalBytes"] = actualTotal
+				metaMap["syncedFiles"] = syncedMetas
+				contentHash = model.HashSyncedFiles(syncedMetas)
+				byteSize = actualTotal
+			} else {
+				contentHash = model.HashFiles(normFiles)
+				byteSize = statTotalBytes
+				if byteSize <= 0 {
+					byteSize = urlRec.ByteSize
+				}
+				formats = []store.FormatRecord{urlRec}
+			}
 
 		default:
 			contentHash = model.HashText(plainText)
@@ -328,10 +422,45 @@ func (s *DefaultService) ListItems(ctx context.Context, q model.ListQuery) (*mod
 	return s.store.ListItems(ctx, q, startOfLocalDayMs(time.Now()))
 }
 
-func statWithTimeout(path string, timeout time.Duration) (exists bool, isDir bool) {
+type fileStatInfo struct {
+	exists    bool
+	isDir     bool
+	isRegular bool
+	size      int64
+	modTimeMs int64
+}
+
+func lstatFileWithTimeout(path string, timeout time.Duration) fileStatInfo {
+	ch := make(chan fileStatInfo, 1)
+	go func() {
+		st, err := os.Lstat(path)
+		if err != nil {
+			ch <- fileStatInfo{exists: false}
+			return
+		}
+		ch <- fileStatInfo{
+			exists:    true,
+			isDir:     st.IsDir(),
+			isRegular: st.Mode().IsRegular(),
+			size:      st.Size(),
+			modTimeMs: st.ModTime().UnixMilli(),
+		}
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case r := <-ch:
+		return r
+	case <-timer.C:
+		return fileStatInfo{exists: false}
+	}
+}
+
+func statWithTimeout(path string, timeout time.Duration) (exists bool, isDir bool, size int64) {
 	type res struct {
 		exists bool
 		isDir  bool
+		size   int64
 	}
 	ch := make(chan res, 1)
 	go func() {
@@ -340,16 +469,132 @@ func statWithTimeout(path string, timeout time.Duration) (exists bool, isDir boo
 			ch <- res{exists: false}
 			return
 		}
-		ch <- res{exists: true, isDir: st.IsDir()}
+		ch <- res{exists: true, isDir: st.IsDir(), size: st.Size()}
 	}()
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {
 	case r := <-ch:
-		return r.exists, r.isDir
+		return r.exists, r.isDir, r.size
 	case <-timer.C:
-		return false, false
+		return false, false, 0
 	}
+}
+
+func readRegularFilesWithinLimit(paths []string, maxTotalBytes int64) ([][]byte, int64, bool) {
+	if maxTotalBytes <= 0 || len(paths) == 0 {
+		return nil, 0, false
+	}
+	out := make([][]byte, 0, len(paths))
+	remaining := maxTotalBytes
+	var total int64
+	for _, p := range paths {
+		f, err := os.Open(p)
+		if err != nil {
+			return nil, 0, false
+		}
+		st, statErr := f.Stat()
+		if statErr != nil || !st.Mode().IsRegular() || st.Size() > remaining {
+			_ = f.Close()
+			return nil, 0, false
+		}
+		data, readErr := io.ReadAll(io.LimitReader(f, remaining+1))
+		_ = f.Close()
+		if readErr != nil || int64(len(data)) > remaining {
+			return nil, 0, false
+		}
+		out = append(out, data)
+		total += int64(len(data))
+		remaining -= int64(len(data))
+	}
+	return out, total, true
+}
+
+func (s *DefaultService) isSyncedFileFormatCached(sf model.SyncedFileMeta, formatByUTI map[string]store.FormatRecord) bool {
+	f, ok := formatByUTI[sf.UTI]
+	if !ok {
+		return false
+	}
+	if f.BlobHash == "" {
+		return int64(len(f.InlineData)) == sf.ByteSize
+	}
+	return s.blobs.HasLocalBlob(f.BlobHash)
+}
+
+func (s *DefaultService) readLocalFilePaths(ctx context.Context, formats []store.FormatRecord) ([]string, bool) {
+	var paths []string
+	foundFormat := false
+	for _, f := range formats {
+		if f.UTIType == model.FileURLFormatUTI {
+			foundFormat = true
+			if raw, err := s.readFormatBytes(ctx, f); err == nil {
+				_ = json.Unmarshal(raw, &paths)
+			}
+		}
+	}
+	if !foundFormat {
+		return nil, false
+	}
+	clean := make([]string, 0, len(paths))
+	for _, p := range paths {
+		if p != "" {
+			clean = append(clean, p)
+		}
+	}
+	if len(clean) == 0 {
+		return nil, false
+	}
+	allExist := true
+	for _, p := range clean {
+		ex, _, _ := statWithTimeout(p, 150*time.Millisecond)
+		if !ex {
+			allExist = false
+			break
+		}
+	}
+	return clean, allExist
+}
+
+func (s *DefaultService) materializeSyncedFiles(
+	ctx context.Context,
+	itemID string,
+	syncedFiles []model.SyncedFileMeta,
+	formats []store.FormatRecord,
+) ([]string, error) {
+	if len(syncedFiles) == 0 {
+		return nil, errors.New("no synced files available")
+	}
+	formatByUTI := make(map[string]store.FormatRecord, len(formats))
+	for _, f := range formats {
+		formatByUTI[f.UTIType] = f
+	}
+	rawNames := make([]string, len(syncedFiles))
+	for i, sf := range syncedFiles {
+		rawNames[i] = sf.Name
+	}
+	safeNames := model.UniqueSafeFileNames(rawNames)
+
+	stagedPaths := make([]string, 0, len(syncedFiles))
+	for i, sf := range syncedFiles {
+		f, ok := formatByUTI[sf.UTI]
+		if !ok {
+			return nil, fmt.Errorf("missing synced file payload for %s", safeNames[i])
+		}
+		var (
+			staged string
+			err    error
+		)
+		if f.BlobHash != "" {
+			staged, err = s.blobs.StageFileFromBlob(ctx, itemID, safeNames[i], f.BlobHash, sf.ModTimeMs)
+		} else {
+			staged, err = s.blobs.StageFileBytes(itemID, safeNames[i], f.InlineData, sf.ModTimeMs)
+		}
+		if err != nil {
+			return nil, err
+		}
+		stagedPaths = append(stagedPaths, staged)
+	}
+	return stagedPaths, nil
 }
 
 func (s *DefaultService) GetItemDetail(ctx context.Context, id string) (*model.ClipItemDetail, error) {
@@ -358,36 +603,68 @@ func (s *DefaultService) GetItemDetail(ctx context.Context, id string) (*model.C
 		return nil, err
 	}
 	if detail.PrimaryType == model.TypeFile {
-		var paths []string
+		formatByUTI := make(map[string]store.FormatRecord, len(formats))
 		for _, f := range formats {
-			if f.UTIType == "public.file-url" {
-				if raw, err := s.readFormatBytes(ctx, f); err == nil {
-					_ = json.Unmarshal(raw, &paths)
+			formatByUTI[f.UTIType] = f
+		}
+		syncedFiles, _, hasSynced := model.ParseSyncedFilesMeta(detail.PreviewMeta)
+		localPaths, _ := s.readLocalFilePaths(ctx, formats)
+
+		if len(localPaths) == 0 && hasSynced {
+			entries := make([]model.FileEntryStatus, len(syncedFiles))
+			for i, sf := range syncedFiles {
+				cached := s.isSyncedFileFormatCached(sf, formatByUTI)
+				stagedPath := s.blobs.StagedFilePath(detail.ID, sf.Name)
+				stagedExists := false
+				if stagedPath != "" {
+					if st, stErr := os.Stat(stagedPath); stErr == nil && !st.IsDir() {
+						stagedExists = true
+					}
+				}
+				entries[i] = model.FileEntryStatus{
+					Path:     sf.Name,
+					Name:     sf.Name,
+					ByteSize: sf.ByteSize,
+					IsDir:    false,
+					Exists:   stagedExists,
+					Synced:   true,
+					Cached:   cached,
+				}
+			}
+			detail.Files = entries
+			return detail, nil
+		}
+
+		paths := localPaths
+		if len(paths) == 0 && detail.PlainText != "" {
+			for _, p := range strings.Split(detail.PlainText, "\n") {
+				if p != "" {
+					paths = append(paths, p)
 				}
 			}
 		}
-		if len(paths) == 0 && detail.PlainText != "" {
-			paths = strings.Split(detail.PlainText, "\n")
-		}
-		cleanPaths := make([]string, 0, len(paths))
-		for _, p := range paths {
-			if p != "" {
-				cleanPaths = append(cleanPaths, p)
-			}
-		}
-		entries := make([]model.FileEntryStatus, len(cleanPaths))
+		entries := make([]model.FileEntryStatus, len(paths))
 		var wg sync.WaitGroup
-		for idx, p := range cleanPaths {
+		for idx, p := range paths {
 			wg.Add(1)
 			go func(i int, targetPath string) {
 				defer wg.Done()
-				ex, dir := statWithTimeout(targetPath, 200*time.Millisecond)
-				entries[i] = model.FileEntryStatus{
-					Path:   targetPath,
-					Name:   filepath.Base(targetPath),
-					IsDir:  dir,
-					Exists: ex,
+				ex, dir, sz := statWithTimeout(targetPath, 200*time.Millisecond)
+				entry := model.FileEntryStatus{
+					Path:     targetPath,
+					Name:     filepath.Base(targetPath),
+					ByteSize: sz,
+					IsDir:    dir,
+					Exists:   ex,
 				}
+				if hasSynced && i < len(syncedFiles) {
+					entry.Synced = true
+					entry.Cached = s.isSyncedFileFormatCached(syncedFiles[i], formatByUTI)
+					if !ex && syncedFiles[i].ByteSize > 0 {
+						entry.ByteSize = syncedFiles[i].ByteSize
+					}
+				}
+				entries[i] = entry
 			}(idx, p)
 		}
 		wg.Wait()
@@ -426,11 +703,21 @@ func (s *DefaultService) EnsureItemBlobs(ctx context.Context, id string, mode mo
 	if mode == model.PastePlainText {
 		return nil
 	}
+	if detail.PrimaryType == model.TypeFile {
+		if _, allLocalOK := s.readLocalFilePaths(ctx, formats); allLocalOK {
+			return nil
+		}
+		if syncedFiles, _, hasSynced := model.ParseSyncedFilesMeta(detail.PreviewMeta); hasSynced {
+			_, err := s.materializeSyncedFiles(ctx, detail.ID, syncedFiles, formats)
+			return err
+		}
+		if f, ok := findFormatByUTI(formats, model.FileURLFormatUTI); ok && f.BlobHash != "" {
+			return s.blobs.EnsureBlob(ctx, f.BlobHash)
+		}
+		return nil
+	}
 	seen := make(map[string]struct{}, len(formats))
 	for _, f := range formats {
-		if detail.PrimaryType == model.TypeFile && f.UTIType != "public.file-url" {
-			continue
-		}
 		if f.BlobHash == "" {
 			continue
 		}
@@ -445,6 +732,15 @@ func (s *DefaultService) EnsureItemBlobs(ctx context.Context, id string, mode mo
 	return nil
 }
 
+func findFormatByUTI(formats []store.FormatRecord, uti string) (store.FormatRecord, bool) {
+	for _, f := range formats {
+		if f.UTIType == uti {
+			return f, true
+		}
+	}
+	return store.FormatRecord{}, false
+}
+
 func (s *DefaultService) PasteItem(ctx context.Context, id string, mode model.PasteMode) error {
 	detail, formats, err := s.store.GetItemByID(ctx, id)
 	if err != nil {
@@ -452,23 +748,45 @@ func (s *DefaultService) PasteItem(ctx context.Context, id string, mode model.Pa
 	}
 
 	if mode == model.PastePlainText {
-		err = s.clipboard.WriteFormats([]platform.FormatData{
-			{UTI: "public.utf8-plain-text", Bytes: []byte(detail.PlainText)},
-		}, nil, true)
-	} else if detail.PrimaryType == model.TypeFile {
-		var fileURLs []string
-		for _, f := range formats {
-			if f.UTIType == "public.file-url" {
-				raw, readErr := s.readFormatBytes(ctx, f)
-				if readErr != nil {
-					return readErr
+		plainOut := detail.PlainText
+		if detail.PrimaryType == model.TypeFile {
+			if localPaths, allLocalOK := s.readLocalFilePaths(ctx, formats); allLocalOK {
+				plainOut = strings.Join(localPaths, "\n")
+			} else if syncedFiles, _, hasSynced := model.ParseSyncedFilesMeta(detail.PreviewMeta); hasSynced {
+				formatByUTI := make(map[string]store.FormatRecord, len(formats))
+				for _, f := range formats {
+					formatByUTI[f.UTIType] = f
 				}
-				if unmarshalErr := json.Unmarshal(raw, &fileURLs); unmarshalErr != nil {
-					return unmarshalErr
+				allCached := true
+				for _, sf := range syncedFiles {
+					if !s.isSyncedFileFormatCached(sf, formatByUTI) {
+						allCached = false
+						break
+					}
+				}
+				if allCached {
+					if staged, stErr := s.materializeSyncedFiles(ctx, detail.ID, syncedFiles, formats); stErr == nil && len(staged) > 0 {
+						plainOut = strings.Join(staged, "\n")
+					}
 				}
 			}
 		}
-		err = s.clipboard.WriteFormats(nil, fileURLs, true)
+		err = s.clipboard.WriteFormats([]platform.FormatData{
+			{UTI: "public.utf8-plain-text", Bytes: []byte(plainOut)},
+		}, nil, true)
+	} else if detail.PrimaryType == model.TypeFile {
+		localPaths, allLocalOK := s.readLocalFilePaths(ctx, formats)
+		var targetPaths []string
+		if allLocalOK {
+			targetPaths = localPaths
+		} else if syncedFiles, _, hasSynced := model.ParseSyncedFilesMeta(detail.PreviewMeta); hasSynced {
+			targetPaths, err = s.materializeSyncedFiles(ctx, detail.ID, syncedFiles, formats)
+		} else {
+			targetPaths = localPaths
+		}
+		if err == nil {
+			err = s.clipboard.WriteFormats(nil, targetPaths, true)
+		}
 	} else {
 		outFormats := make([]platform.FormatData, 0, len(formats))
 		for _, f := range formats {
@@ -500,6 +818,354 @@ func (s *DefaultService) PasteItem(ctx context.Context, id string, mode model.Pa
 		return pasteErr
 	}
 	return nil
+}
+
+func (s *DefaultService) PrepareSaveAs(ctx context.Context, id string) (*model.SaveAsPlan, error) {
+	detail, formats, err := s.store.GetItemByID(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	switch detail.PrimaryType {
+	case model.TypeImage:
+		ts := detail.LastCopiedAt
+		if ts <= 0 {
+			ts = time.Now().UnixMilli()
+		}
+		defaultName := fmt.Sprintf("ClipGear_%s.png", time.UnixMilli(ts).Format("20060102_150405"))
+		return &model.SaveAsPlan{
+			ItemID:          detail.ID,
+			PrimaryType:     model.TypeImage,
+			Mode:            model.SaveAsSingleFile,
+			DefaultFileName: defaultName,
+			FileCount:       1,
+		}, nil
+
+	case model.TypeFile:
+		localPaths, allLocalOK := s.readLocalFilePaths(ctx, formats)
+		syncedFiles, _, hasSynced := model.ParseSyncedFilesMeta(detail.PreviewMeta)
+		if !allLocalOK && !hasSynced {
+			return nil, errors.New("原本地文件已被移动或删除，且该记录未同步文件内容")
+		}
+		if hasSynced && !allLocalOK {
+			if len(syncedFiles) == 1 {
+				return &model.SaveAsPlan{
+					ItemID:          detail.ID,
+					PrimaryType:     model.TypeFile,
+					Mode:            model.SaveAsSingleFile,
+					DefaultFileName: model.SanitizeFileName(syncedFiles[0].Name),
+					FileCount:       1,
+				}, nil
+			}
+			return &model.SaveAsPlan{
+				ItemID:      detail.ID,
+				PrimaryType: model.TypeFile,
+				Mode:        model.SaveAsDirectory,
+				FileCount:   len(syncedFiles),
+			}, nil
+		}
+		if len(localPaths) == 1 {
+			_, isDir, _ := statWithTimeout(localPaths[0], 200*time.Millisecond)
+			if !isDir {
+				return &model.SaveAsPlan{
+					ItemID:          detail.ID,
+					PrimaryType:     model.TypeFile,
+					Mode:            model.SaveAsSingleFile,
+					DefaultFileName: model.SanitizeFileName(filepath.Base(localPaths[0])),
+					FileCount:       1,
+				}, nil
+			}
+			return &model.SaveAsPlan{
+				ItemID:      detail.ID,
+				PrimaryType: model.TypeFile,
+				Mode:        model.SaveAsDirectory,
+				FileCount:   1,
+			}, nil
+		}
+		return &model.SaveAsPlan{
+			ItemID:      detail.ID,
+			PrimaryType: model.TypeFile,
+			Mode:        model.SaveAsDirectory,
+			FileCount:   len(localPaths),
+		}, nil
+
+	default:
+		return nil, errors.New("当前记录类型不支持另存为")
+	}
+}
+
+func (s *DefaultService) SaveItemToPath(ctx context.Context, id string, destPath string) (string, error) {
+	cleanedDest := strings.TrimSpace(destPath)
+	if cleanedDest == "" {
+		return "", errors.New("目标保存路径不能为空")
+	}
+	cleanedDest = filepath.Clean(cleanedDest)
+
+	detail, formats, err := s.store.GetItemByID(ctx, id)
+	if err != nil {
+		return "", err
+	}
+
+	switch detail.PrimaryType {
+	case model.TypeImage:
+		if filepath.Ext(cleanedDest) == "" {
+			cleanedDest += ".png"
+		}
+		for _, f := range formats {
+			if f.UTIType == "public.png" || f.UTIType == "public.tiff" {
+				if f.BlobHash != "" {
+					if err := s.blobs.EnsureBlob(ctx, f.BlobHash); err != nil {
+						return "", err
+					}
+					if err := copyFileAtomic(s.blobs.BlobPath(f.BlobHash), cleanedDest, 0); err != nil {
+						return "", err
+					}
+					return cleanedDest, nil
+				}
+				if err := writeBytesToFileAtomic(cleanedDest, f.InlineData, 0); err != nil {
+					return "", err
+				}
+				return cleanedDest, nil
+			}
+		}
+		var metaMap map[string]any
+		if detail.PreviewMeta != "" && json.Unmarshal([]byte(detail.PreviewMeta), &metaMap) == nil {
+			if bh, _ := metaMap["blobHash"].(string); bh != "" {
+				if err := s.blobs.EnsureBlob(ctx, bh); err != nil {
+					return "", err
+				}
+				if err := copyFileAtomic(s.blobs.BlobPath(bh), cleanedDest, 0); err != nil {
+					return "", err
+				}
+				return cleanedDest, nil
+			}
+		}
+		return "", errors.New("未找到可导出的图片数据")
+
+	case model.TypeFile:
+		plan, planErr := s.PrepareSaveAs(ctx, id)
+		if planErr != nil {
+			return "", planErr
+		}
+		localPaths, allLocalOK := s.readLocalFilePaths(ctx, formats)
+		syncedFiles, _, hasSynced := model.ParseSyncedFilesMeta(detail.PreviewMeta)
+		formatByUTI := make(map[string]store.FormatRecord, len(formats))
+		for _, f := range formats {
+			formatByUTI[f.UTIType] = f
+		}
+
+		if plan.Mode == model.SaveAsSingleFile {
+			if allLocalOK && len(localPaths) == 1 {
+				if sameFilePath(localPaths[0], cleanedDest) {
+					return cleanedDest, nil
+				}
+				if err := copyFileAtomic(localPaths[0], cleanedDest, 0); err != nil {
+					return "", err
+				}
+				return cleanedDest, nil
+			}
+			if !hasSynced || len(syncedFiles) == 0 {
+				return "", errors.New("未找到可导出的文件内容")
+			}
+			sf := syncedFiles[0]
+			f, ok := formatByUTI[sf.UTI]
+			if !ok {
+				return "", errors.New("文件同步载荷缺失")
+			}
+			if err := s.exportFormatToFile(ctx, f, cleanedDest, sf.ModTimeMs); err != nil {
+				return "", err
+			}
+			return cleanedDest, nil
+		}
+
+		// SaveAsDirectory: 导出多文件或本地文件夹到目标目录（自动避让已有同名文件防覆盖）
+		if err := os.MkdirAll(cleanedDest, 0o755); err != nil {
+			return "", err
+		}
+		if allLocalOK {
+			for _, src := range localPaths {
+				st, statErr := os.Stat(src)
+				if statErr != nil {
+					return "", statErr
+				}
+				target := uniquePathInDirectory(cleanedDest, filepath.Base(src))
+				if st.IsDir() {
+					if err := copyDirectorySafe(src, target); err != nil {
+						return "", err
+					}
+				} else {
+					if err := copyFileAtomic(src, target, st.ModTime().UnixMilli()); err != nil {
+						return "", err
+					}
+				}
+			}
+			return cleanedDest, nil
+		}
+		if !hasSynced || len(syncedFiles) == 0 {
+			return "", errors.New("未找到可导出的同步文件内容")
+		}
+		for _, sf := range syncedFiles {
+			f, ok := formatByUTI[sf.UTI]
+			if !ok {
+				return "", fmt.Errorf("文件 %s 同步载荷缺失", sf.Name)
+			}
+			target := uniquePathInDirectory(cleanedDest, model.SanitizeFileName(sf.Name))
+			if err := s.exportFormatToFile(ctx, f, target, sf.ModTimeMs); err != nil {
+				return "", err
+			}
+		}
+		return cleanedDest, nil
+
+	default:
+		return "", errors.New("当前记录类型不支持另存为")
+	}
+}
+
+func (s *DefaultService) exportFormatToFile(ctx context.Context, f store.FormatRecord, destPath string, modTimeMs int64) error {
+	if f.BlobHash != "" {
+		if err := s.blobs.EnsureBlob(ctx, f.BlobHash); err != nil {
+			return err
+		}
+		return copyFileAtomic(s.blobs.BlobPath(f.BlobHash), destPath, modTimeMs)
+	}
+	return writeBytesToFileAtomic(destPath, f.InlineData, modTimeMs)
+}
+
+func sameFilePath(a, b string) bool {
+	ca := filepath.Clean(a)
+	cb := filepath.Clean(b)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(ca, cb)
+	}
+	if ia, err1 := os.Stat(ca); err1 == nil {
+		if ib, err2 := os.Stat(cb); err2 == nil {
+			return os.SameFile(ia, ib)
+		}
+	}
+	return ca == cb
+}
+
+func uniquePathInDirectory(dir, rawBaseName string) string {
+	safe := model.SanitizeFileName(rawBaseName)
+	cand := filepath.Join(dir, safe)
+	if _, err := os.Lstat(cand); errors.Is(err, os.ErrNotExist) {
+		return cand
+	}
+	ext := filepath.Ext(safe)
+	stem := strings.TrimSuffix(safe, ext)
+	if strings.HasPrefix(safe, ".") && strings.Count(safe, ".") == 1 {
+		stem = safe
+		ext = ""
+	}
+	for seq := 2; ; seq++ {
+		next := filepath.Join(dir, fmt.Sprintf("%s (%d)%s", stem, seq, ext))
+		if _, err := os.Lstat(next); errors.Is(err, os.ErrNotExist) {
+			return next
+		}
+	}
+}
+
+func writeBytesToFileAtomic(destPath string, data []byte, modTimeMs int64) error {
+	dir := filepath.Dir(destPath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".save-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	_ = os.Chmod(tmpName, 0o644)
+	if modTimeMs > 0 {
+		mt := time.UnixMilli(modTimeMs)
+		_ = os.Chtimes(tmpName, mt, mt)
+	}
+	if err := os.Rename(tmpName, destPath); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
+}
+
+func copyFileAtomic(srcPath, destPath string, modTimeMs int64) error {
+	src, err := os.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+
+	dir := filepath.Dir(destPath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".save-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if _, err := io.Copy(tmp, src); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	_ = os.Chmod(tmpName, 0o644)
+	if modTimeMs > 0 {
+		mt := time.UnixMilli(modTimeMs)
+		_ = os.Chtimes(tmpName, mt, mt)
+	}
+	if err := os.Rename(tmpName, destPath); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
+}
+
+func copyDirectorySafe(srcDir, dstDir string) error {
+	absSrc, err := filepath.Abs(srcDir)
+	if err != nil {
+		return err
+	}
+	absDst, err := filepath.Abs(dstDir)
+	if err != nil {
+		return err
+	}
+	if rel, relErr := filepath.Rel(absSrc, absDst); relErr == nil && (rel == "." || (!strings.HasPrefix(rel, ".."+string(filepath.Separator)) && rel != "..")) {
+		return errors.New("目标目录不能位于源文件夹内部")
+	}
+	return filepath.WalkDir(absSrc, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(absSrc, p)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(absDst, rel)
+		if d.IsDir() {
+			return os.MkdirAll(target, 0o755)
+		}
+		if d.Type()&os.ModeSymlink != 0 || !d.Type().IsRegular() {
+			return nil
+		}
+		info, infoErr := d.Info()
+		var modMs int64
+		if infoErr == nil {
+			modMs = info.ModTime().UnixMilli()
+		}
+		return copyFileAtomic(p, target, modMs)
+	})
 }
 
 func (s *DefaultService) SetPinned(ctx context.Context, id string, pinned bool) error {

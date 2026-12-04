@@ -17,6 +17,7 @@ import (
 	"clipgear/internal/history"
 	"clipgear/internal/store"
 	"clipgear/pkg/crypto"
+	"clipgear/pkg/model"
 	"clipgear/pkg/syncproto"
 )
 
@@ -40,10 +41,13 @@ type cachedPresignURL struct {
 }
 
 type prefetchTask struct {
-	sess     sessionSnapshot
-	plainSHA string
-	blobID   string
-	byteSize int64
+	sess           sessionSnapshot
+	itemID         string
+	primaryType    model.PrimaryType
+	totalItemBytes int64
+	plainSHA       string
+	blobID         string
+	byteSize       int64
 }
 
 type pendingThumbEntry struct {
@@ -700,21 +704,153 @@ func (m *BlobTransferManager) uploadSingleWithFlight(
 	}
 }
 
-// EnqueuePrefetches 将满足 <= AutoPrefetchMaxMB 阈值的外部对象加入单协程低优后台预取队列。
+func isWithinPrefetchLimit(cfg config.AppConfig, primaryType model.PrimaryType, byteSize int64, totalItemBytes int64) bool {
+	if primaryType == model.TypeFile {
+		if cfg.AutoPrefetchFileMaxMB <= 0 {
+			return false
+		}
+		effectiveTotal := totalItemBytes
+		if effectiveTotal < byteSize {
+			effectiveTotal = byteSize
+		}
+		return effectiveTotal <= int64(cfg.AutoPrefetchFileMaxMB)*1024*1024
+	}
+	if cfg.AutoPrefetchMaxMB <= 0 {
+		return false
+	}
+	return byteSize <= int64(cfg.AutoPrefetchMaxMB)*1024*1024
+}
+
+// StageItemFiles 将同步文件条目的全部载荷物化至本地 <DataDir>/staged_files/<itemID>/<原文件名>，缺失外部对象时自动按需下载。
+func (m *BlobTransferManager) StageItemFiles(
+	ctx context.Context,
+	itemID string,
+	syncedFiles []model.SyncedFileMeta,
+	formats []store.FormatRecord,
+) ([]string, error) {
+	if len(syncedFiles) == 0 {
+		return nil, errors.New("no synced files to stage")
+	}
+	formatByUTI := make(map[string]store.FormatRecord, len(formats))
+	for _, f := range formats {
+		formatByUTI[f.UTIType] = f
+	}
+	rawNames := make([]string, len(syncedFiles))
+	for i, sf := range syncedFiles {
+		rawNames[i] = sf.Name
+	}
+	safeNames := model.UniqueSafeFileNames(rawNames)
+
+	stagedPaths := make([]string, 0, len(syncedFiles))
+	for i, sf := range syncedFiles {
+		f, ok := formatByUTI[sf.UTI]
+		if !ok {
+			return nil, fmt.Errorf("missing format %s for synced file %s", sf.UTI, safeNames[i])
+		}
+		var (
+			p   string
+			err error
+		)
+		if f.BlobHash != "" {
+			p, err = m.blobs.StageFileFromBlob(ctx, itemID, safeNames[i], f.BlobHash, sf.ModTimeMs)
+		} else {
+			p, err = m.blobs.StageFileBytes(itemID, safeNames[i], f.InlineData, sf.ModTimeMs)
+		}
+		if err != nil {
+			return nil, err
+		}
+		stagedPaths = append(stagedPaths, p)
+	}
+	return stagedPaths, nil
+}
+
+// StageReadySyncedFiles 对满足自动预下载限额且全部文件字节已在本机就绪（如 <=16KB 内联或命中本地缓存）的同步文件立即物化落盘。
+func (m *BlobTransferManager) StageReadySyncedFiles(ctx context.Context, itemIDs []string) {
+	if len(itemIDs) == 0 {
+		return
+	}
+	cfg := m.cfgMgr.Get()
+	if !cfg.SyncEnabled || cfg.AutoPrefetchFileMaxMB <= 0 {
+		return
+	}
+	maxAutoBytes := int64(cfg.AutoPrefetchFileMaxMB) * 1024 * 1024
+	for _, itemID := range itemIDs {
+		if itemID == "" || ctx.Err() != nil {
+			continue
+		}
+		detail, formats, err := m.store.GetItemByID(ctx, itemID)
+		if err != nil || detail == nil || detail.PrimaryType != model.TypeFile {
+			continue
+		}
+		syncedFiles, totalBytes, ok := model.ParseSyncedFilesMeta(detail.PreviewMeta)
+		if !ok || totalBytes > maxAutoBytes {
+			continue
+		}
+		formatByUTI := make(map[string]store.FormatRecord, len(formats))
+		for _, f := range formats {
+			formatByUTI[f.UTIType] = f
+		}
+		allLocal := true
+		for _, sf := range syncedFiles {
+			f, exists := formatByUTI[sf.UTI]
+			if !exists || (f.BlobHash != "" && !m.blobs.HasLocalBlob(f.BlobHash)) {
+				allLocal = false
+				break
+			}
+		}
+		if allLocal {
+			_, _ = m.StageItemFiles(ctx, itemID, syncedFiles, formats)
+		}
+	}
+}
+
+func (m *BlobTransferManager) stagePrefetchedFileItemIfComplete(ctx context.Context, itemID string) {
+	if itemID == "" {
+		return
+	}
+	detail, formats, err := m.store.GetItemByID(ctx, itemID)
+	if err != nil || detail == nil || detail.PrimaryType != model.TypeFile {
+		return
+	}
+	syncedFiles, _, ok := model.ParseSyncedFilesMeta(detail.PreviewMeta)
+	if !ok {
+		return
+	}
+	formatByUTI := make(map[string]store.FormatRecord, len(formats))
+	for _, f := range formats {
+		formatByUTI[f.UTIType] = f
+	}
+	for _, sf := range syncedFiles {
+		f, exists := formatByUTI[sf.UTI]
+		if !exists || (f.BlobHash != "" && !m.blobs.HasLocalBlob(f.BlobHash)) {
+			return
+		}
+	}
+	if _, err := m.StageItemFiles(ctx, itemID, syncedFiles, formats); err == nil && m.events != nil {
+		m.events.Emit("clip:changed", map[string]any{
+			"reason": "remote_blob_ready",
+			"itemId": itemID,
+		})
+	}
+}
+
+// EnqueuePrefetches 将满足预下载上限阈值的外部对象加入低优后台预取队列。
 func (m *BlobTransferManager) EnqueuePrefetches(sess sessionSnapshot, items []store.PendingBlobPrefetch) {
 	if len(items) == 0 || sess.keyRing == nil {
 		return
 	}
 	cfg := m.cfgMgr.Get()
-	if !cfg.SyncEnabled || cfg.AutoPrefetchMaxMB <= 0 {
+	if !cfg.SyncEnabled || (cfg.AutoPrefetchMaxMB <= 0 && cfg.AutoPrefetchFileMaxMB <= 0) {
 		return
 	}
-	maxBytes := int64(cfg.AutoPrefetchMaxMB) * 1024 * 1024
 
 	added := false
 	m.prefetchMu.Lock()
 	for _, p := range items {
-		if p.PlainBlobSHA == "" || p.ByteSize <= 0 || p.ByteSize > maxBytes {
+		if p.PlainBlobSHA == "" || p.ByteSize <= 0 {
+			continue
+		}
+		if !isWithinPrefetchLimit(cfg, p.PrimaryType, p.ByteSize, p.TotalItemBytes) {
 			continue
 		}
 		if fileExistsNonEmpty(m.blobs.BlobPath(p.PlainBlobSHA)) {
@@ -730,10 +866,13 @@ func (m *BlobTransferManager) EnqueuePrefetches(sess sessionSnapshot, items []st
 		}
 		m.prefetchQueued[qKey] = struct{}{}
 		m.prefetchQueue = append(m.prefetchQueue, prefetchTask{
-			sess:     sess,
-			plainSHA: p.PlainBlobSHA,
-			blobID:   bid,
-			byteSize: p.ByteSize,
+			sess:           sess,
+			itemID:         p.ItemID,
+			primaryType:    p.PrimaryType,
+			totalItemBytes: p.TotalItemBytes,
+			plainSHA:       p.PlainBlobSHA,
+			blobID:         bid,
+			byteSize:       p.ByteSize,
 		})
 		added = true
 	}
@@ -805,10 +944,9 @@ func (m *BlobTransferManager) runPrefetchWorker(ctx context.Context) {
 
 			cfg := m.cfgMgr.Get()
 			currSess := m.getSession()
-			if !cfg.SyncEnabled || cfg.AutoPrefetchMaxMB <= 0 || currSess.keyRing == nil {
+			if !cfg.SyncEnabled || (cfg.AutoPrefetchMaxMB <= 0 && cfg.AutoPrefetchFileMaxMB <= 0) || currSess.keyRing == nil {
 				continue
 			}
-			maxBytes := int64(cfg.AutoPrefetchMaxMB) * 1024 * 1024
 
 			var actionable []prefetchTask
 			var presignIDs []string
@@ -818,10 +956,13 @@ func (m *BlobTransferManager) runPrefetchWorker(ctx context.Context) {
 				if t.sess.gen != currSess.gen || t.sess.vaultEpoch != currSess.vaultEpoch {
 					continue
 				}
-				if t.byteSize > maxBytes {
+				if !isWithinPrefetchLimit(cfg, t.primaryType, t.byteSize, t.totalItemBytes) {
 					continue
 				}
 				if fileExistsNonEmpty(m.blobs.BlobPath(t.plainSHA)) {
+					if t.primaryType == model.TypeFile && t.itemID != "" {
+						m.stagePrefetchedFileItemIfComplete(ctx, t.itemID)
+					}
 					continue
 				}
 				actionable = append(actionable, t)
@@ -867,7 +1008,11 @@ func (m *BlobTransferManager) runPrefetchWorker(ctx context.Context) {
 					go func(task prefetchTask) {
 						defer wg.Done()
 						defer func() { <-sem }()
-						_, _ = m.DownloadBlob(ctx, currSess, syncproto.BlobKindBlob, task.plainSHA, "")
+						if _, dlErr := m.DownloadBlob(ctx, currSess, syncproto.BlobKindBlob, task.plainSHA, ""); dlErr == nil {
+							if task.primaryType == model.TypeFile && task.itemID != "" {
+								m.stagePrefetchedFileItemIfComplete(ctx, task.itemID)
+							}
+						}
 					}(t)
 				}
 			}

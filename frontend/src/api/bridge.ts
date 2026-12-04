@@ -28,6 +28,7 @@ export interface BackendAPI {
   getItemDetail(id: string): Promise<ClipItemDetail>
   updateItemText(id: string, newText: string): Promise<ClipItemDetail>
   pasteItem(id: string, mode: PasteMode): Promise<void>
+  saveItemAs?(id: string): Promise<string>
   setPinned(id: string, pinned: boolean): Promise<void>
   deleteItem(id: string): Promise<void>
   clearUnprotectedHistory(): Promise<number>
@@ -94,6 +95,7 @@ export const defaultBackendAPI: BackendAPI = {
   getItemDetail: (id) => Call.ByName(BINDING_PREFIX + 'GetItemDetail', id),
   updateItemText: (id, newText) => Call.ByName(BINDING_PREFIX + 'UpdateItemText', id, newText),
   pasteItem: (id, mode) => Call.ByName(BINDING_PREFIX + 'PasteItem', id, mode),
+  saveItemAs: (id) => Call.ByName(BINDING_PREFIX + 'SaveItemAs', id),
   setPinned: (id, pinned) => Call.ByName(BINDING_PREFIX + 'SetPinned', id, pinned),
   deleteItem: (id) => Call.ByName(BINDING_PREFIX + 'DeleteItem', id),
   clearUnprotectedHistory: () => Call.ByName(BINDING_PREFIX + 'ClearUnprotectedHistory'),

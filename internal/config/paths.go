@@ -8,13 +8,14 @@ import (
 )
 
 type DataPaths struct {
-	Root       string
-	DBPath     string
-	ConfigPath string
-	BlobsDir   string
-	ThumbsDir  string
-	IconsDir   string
-	LogsDir    string
+	Root           string
+	DBPath         string
+	ConfigPath     string
+	BlobsDir       string
+	ThumbsDir      string
+	IconsDir       string
+	StagedFilesDir string
+	LogsDir        string
 }
 
 func ResolveDataPaths() (*DataPaths, error) {
@@ -28,16 +29,17 @@ func ResolveDataPaths() (*DataPaths, error) {
 	}
 
 	p := &DataPaths{
-		Root:       root,
-		DBPath:     filepath.Join(root, "clipgear.db"),
-		ConfigPath: filepath.Join(root, "config.json"),
-		BlobsDir:   filepath.Join(root, "blobs"),
-		ThumbsDir:  filepath.Join(root, "thumbs"),
-		IconsDir:   filepath.Join(root, "icons"),
-		LogsDir:    filepath.Join(root, "logs"),
+		Root:           root,
+		DBPath:         filepath.Join(root, "clipgear.db"),
+		ConfigPath:     filepath.Join(root, "config.json"),
+		BlobsDir:       filepath.Join(root, "blobs"),
+		ThumbsDir:      filepath.Join(root, "thumbs"),
+		IconsDir:       filepath.Join(root, "icons"),
+		StagedFilesDir: filepath.Join(root, "staged_files"),
+		LogsDir:        filepath.Join(root, "logs"),
 	}
 
-	for _, d := range []string{p.Root, p.BlobsDir, p.ThumbsDir, p.IconsDir, p.LogsDir} {
+	for _, d := range []string{p.Root, p.BlobsDir, p.ThumbsDir, p.IconsDir, p.StagedFilesDir, p.LogsDir} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			return nil, fmt.Errorf("mkdir %s: %w", d, err)
 		}

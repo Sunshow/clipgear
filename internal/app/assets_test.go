@@ -197,6 +197,10 @@ type mockWinCtrl struct {
 	lastNewShotSc    string
 	lastOldAwakeSc   string
 	lastNewAwakeSc   string
+	saveFilePath     string
+	selectDirPath    string
+	saveDialogErr    error
+	lastDefaultFile  string
 }
 
 func (m *mockWinCtrl) HidePopup() {
@@ -253,6 +257,25 @@ func (m *mockWinCtrl) SetContextMenuOpen(open bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.ctxMenuOpen = open
+}
+
+func (m *mockWinCtrl) PromptSaveFile(defaultFilename string) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.lastDefaultFile = defaultFilename
+	if m.saveFilePath != "" || m.saveDialogErr != nil {
+		return m.saveFilePath, m.saveDialogErr
+	}
+	return "", nil
+}
+
+func (m *mockWinCtrl) PromptSelectDirectory(_ string) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.selectDirPath != "" || m.saveDialogErr != nil {
+		return m.selectDirPath, m.saveDialogErr
+	}
+	return "", nil
 }
 
 func (m *mockWinCtrl) RebindGlobalShortcut(oldShortcut, newShortcut string) error {
@@ -1055,9 +1078,10 @@ func TestClipGearBinding_UpdateConfigSyncGuards_AndRemoteEventEchoSuppression(t 
 		t.Fatalf("expected OnConfigChanged not re-triggered when SyncEnabled unchanged, got %d", cfgChangedAfterSame)
 	}
 
-	// 2. 远端同步触发的 clip:changed（reason 为 synced 或 remote_thumb_ready）绝不反向调用 NotifyLocalChange()
+	// 2. 远端同步触发的 clip:changed（reason 为 synced、remote_thumb_ready 或 remote_blob_ready）绝不反向调用 NotifyLocalChange()
 	desktop.Emit("clip:changed", map[string]any{"reason": "synced", "itemId": ""})
 	desktop.Emit("clip:changed", map[string]any{"reason": "remote_thumb_ready", "itemId": "item-remote-1"})
+	desktop.Emit("clip:changed", map[string]any{"reason": "remote_blob_ready", "itemId": "item-remote-file-1"})
 	mockCtrl.mu.Lock()
 	if mockCtrl.notifyLocalCount != 0 {
 		mockCtrl.mu.Unlock()
@@ -1065,7 +1089,62 @@ func TestClipGearBinding_UpdateConfigSyncGuards_AndRemoteEventEchoSuppression(t 
 	}
 	mockCtrl.mu.Unlock()
 
-	// 本地真实变更（Ingest / updated / deleted / thumb_ready）正常触发 NotifyLocalChange()
+	// 修改 AutoPrefetchFileMaxMB 时同样通知 SyncController.OnConfigChanged()
+	attempt3 := binding.GetConfig()
+	attempt3.AutoPrefetchFileMaxMB = 0
+	if _, err := binding.UpdateConfig(attempt3); err != nil {
+		t.Fatalf("UpdateConfig(AutoPrefetchFileMaxMB=0) error = %v", err)
+	}
+	mockCtrl.mu.Lock()
+	cfgChangedAfterFilePrefetch := mockCtrl.onCfgChangedCount
+	mockCtrl.mu.Unlock()
+	if cfgChangedAfterFilePrefetch != 2 {
+		t.Fatalf("expected OnConfigChanged triggered on AutoPrefetchFileMaxMB change, got %d", cfgChangedAfterFilePrefetch)
+	}
+
+	// 3. SaveItemAs：单文件另存为（自动隐藏悬浮窗并返回落盘路径）与用户取消返回空串无错
+	srcFile := filepath.Join(tmp, "origin-doc.txt")
+	if err := os.WriteFile(srcFile, []byte("save-as-payload"), 0o644); err != nil {
+		t.Fatalf("WriteFile(srcFile) error = %v", err)
+	}
+	if err := svc.Ingest(context.Background(), capture.IngestPayload{
+		PrimaryType: model.TypeFile,
+		FileURLs:    []string{srcFile},
+		PreviewMeta: map[string]any{},
+		SourceApp:   platform.AppInfo{BundleID: "com.apple.finder", Name: "Finder"},
+	}); err != nil {
+		t.Fatalf("Ingest(srcFile) error = %v", err)
+	}
+	fileItems, err := binding.ListItems(model.ListQuery{Filter: model.FilterFile, Limit: 5})
+	if err != nil || len(fileItems.Items) != 1 {
+		t.Fatalf("ListItems(file) unexpected: %+v, err=%v", fileItems, err)
+	}
+	fileItemID := fileItems.Items[0].ID
+
+	// 用户取消保存对话框时返回 ("", nil)
+	winCtrl.saveFilePath = ""
+	if cancelledPath, err := binding.SaveItemAs(fileItemID); err != nil || cancelledPath != "" {
+		t.Fatalf("expected empty path and nil error on cancel, got path=%q err=%v", cancelledPath, err)
+	}
+
+	// 确认保存单文件
+	targetSavePath := filepath.Join(tmp, "saved-doc.txt")
+	winCtrl.saveFilePath = targetSavePath
+	savedPath, err := binding.SaveItemAs(fileItemID)
+	if err != nil || savedPath != targetSavePath {
+		t.Fatalf("SaveItemAs() got path=%q err=%v, want %q", savedPath, err, targetSavePath)
+	}
+	if winCtrl.lastDefaultFile != "origin-doc.txt" {
+		t.Fatalf("expected default filename origin-doc.txt, got %q", winCtrl.lastDefaultFile)
+	}
+	if gotBytes, err := os.ReadFile(targetSavePath); err != nil || string(gotBytes) != "save-as-payload" {
+		t.Fatalf("unexpected saved file content: %q, err=%v", string(gotBytes), err)
+	}
+
+	// 本地真实变更（此前 Ingest(srcFile) 已记 1 次，此处再 Ingest 文本 + thumb_ready 共 3 次）正常触发 NotifyLocalChange()
+	mockCtrl.mu.Lock()
+	mockCtrl.notifyLocalCount = 0
+	mockCtrl.mu.Unlock()
 	if err := svc.Ingest(context.Background(), capture.IngestPayload{
 		PrimaryType: model.TypeText,
 		PlainText:   "local-clip-triggers-push",
