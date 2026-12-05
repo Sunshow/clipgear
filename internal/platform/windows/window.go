@@ -458,7 +458,7 @@ func executeWindowsRestoreFocusAndPaste(pasteToSettings bool, settingsHwnd uintp
 	if simulatePaste {
 		sendSyntheticCtrlV()
 		if autoSubmit {
-			time.Sleep(65 * time.Millisecond)
+			time.Sleep(95 * time.Millisecond)
 			sendSyntheticReturn()
 		}
 	}
@@ -502,8 +502,8 @@ func (a *Adapter) RestoreFocusAndTypePhrase(text string, autoSubmit bool) error 
 		unsafe.Sizeof(seq[0]),
 	)
 	if autoSubmit {
-		// 留 30ms 让 Electron / WebView 控制型输入框刷出 WM_CHAR 文本状态后再发送回车提交
-		time.Sleep(30 * time.Millisecond)
+		// 留 45ms 让 Electron / WebView 控制型输入框刷出 WM_CHAR 文本状态后再发送回车提交
+		time.Sleep(45 * time.Millisecond)
 		sendSyntheticReturn()
 	}
 	return nil

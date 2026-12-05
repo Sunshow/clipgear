@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -119,6 +120,7 @@ func snapshotPlainTextEquals(snap *platform.RawSnapshot, target string) bool {
 	if snap == nil || len(snap.FileURLs) > 0 {
 		return false
 	}
+	normTarget := strings.ReplaceAll(target, "\r\n", "\n")
 	for _, f := range snap.Formats {
 		switch f.UTI {
 		case "public.png", "public.tiff":
@@ -126,7 +128,7 @@ func snapshotPlainTextEquals(snap *platform.RawSnapshot, target string) bool {
 				return false
 			}
 		case "public.utf8-plain-text":
-			return string(f.Bytes) == target
+			return strings.ReplaceAll(string(f.Bytes), "\r\n", "\n") == normTarget
 		}
 	}
 	return false
@@ -139,6 +141,15 @@ func buildRestoreEchoKeys(fmts []platform.FormatData, files []string) []string {
 		if len(norm) > 0 {
 			fh := model.HashFiles(norm)
 			keys = append(keys, "relay:"+fh, "transient:"+fh)
+			for _, fp := range norm {
+				if st, err := os.Stat(fp); err == nil && st.Mode().IsRegular() && st.Size() > 0 && st.Size() <= 16*1024*1024 {
+					if data, rErr := os.ReadFile(fp); rErr == nil {
+						sum := sha256.Sum256(data)
+						shaHex := hex.EncodeToString(sum[:])
+						keys = append(keys, "relay:file-sha256:"+shaHex, "transient:file-sha256:"+shaHex)
+					}
+				}
+			}
 		}
 		return keys
 	}
@@ -223,7 +234,8 @@ func (s *DefaultService) PastePhrase(ctx context.Context, groupID string, slotNu
 		canRestore     bool
 	)
 	if prevSnap, rErr := s.clipboard.ReadCurrent(); rErr == nil && prevSnap != nil {
-		if s.hasPendingOrig && s.pendingPhraseSeq >= 0 && prevSnap.ChangeCount == s.pendingPhraseSeq {
+		if s.hasPendingOrig && s.pendingPhraseSeq >= 0 &&
+			(prevSnap.ChangeCount == s.pendingPhraseSeq || (s.pendingPhraseText != "" && snapshotPlainTextEquals(prevSnap, s.pendingPhraseText))) {
 			restoreFormats = cloneFormatsForRestore(s.pendingOrigFormats)
 			restoreFiles = slices.Clone(s.pendingOrigFiles)
 			canRestore = true
@@ -236,6 +248,7 @@ func (s *DefaultService) PastePhrase(ctx context.Context, groupID string, slotNu
 			s.pendingOrigFormats = nil
 			s.pendingOrigFiles = nil
 			s.pendingPhraseSeq = -1
+			s.pendingPhraseText = ""
 		}
 	}
 	s.phraseRestoreMu.Unlock()
@@ -243,7 +256,7 @@ func (s *DefaultService) PastePhrase(ctx context.Context, groupID string, slotNu
 	// 2. 登记回环抑制指纹，并同时携带 markSelfWrite=true 与标准瞬态剪贴板标记写入短语纯文本，绝不污染剪贴板历史
 	phraseHash := model.HashText(targetText)
 	if echoSup, ok := s.store.(store.ClipboardEchoSuppressor); ok {
-		echoSup.RecordClipboardEcho([]string{"relay:" + phraseHash, "transient:" + phraseHash}, 12*time.Second)
+		echoSup.RecordClipboardEcho([]string{"relay:" + phraseHash, "transient:" + phraseHash}, 25*time.Second)
 	}
 	if err := s.clipboard.WriteFormats([]platform.FormatData{
 		{UTI: "public.utf8-plain-text", Bytes: []byte(targetText)},
@@ -267,11 +280,13 @@ func (s *DefaultService) PastePhrase(ctx context.Context, groupID string, slotNu
 		s.pendingOrigFormats = cloneFormatsForRestore(restoreFormats)
 		s.pendingOrigFiles = slices.Clone(restoreFiles)
 		s.pendingPhraseSeq = afterWriteSeq
+		s.pendingPhraseText = targetText
 	} else {
 		s.hasPendingOrig = false
 		s.pendingOrigFormats = nil
 		s.pendingOrigFiles = nil
 		s.pendingPhraseSeq = -1
+		s.pendingPhraseText = ""
 	}
 	s.phraseRestoreMu.Unlock()
 
@@ -308,12 +323,13 @@ func (s *DefaultService) PastePhrase(ctx context.Context, groupID string, slotNu
 				s.pendingOrigFormats = nil
 				s.pendingOrigFiles = nil
 				s.pendingPhraseSeq = -1
+				s.pendingPhraseText = ""
 				s.phraseRestoreMu.Unlock()
 				return
 			}
 			if echoSup, ok := s.store.(store.ClipboardEchoSuppressor); ok {
 				if restoreKeys := buildRestoreEchoKeys(fmts, files); len(restoreKeys) > 0 {
-					echoSup.RecordClipboardEcho(restoreKeys, 12*time.Second)
+					echoSup.RecordClipboardEcho(restoreKeys, 25*time.Second)
 				}
 			}
 			_ = s.clipboard.WriteFormats(fmts, files, true)
@@ -321,6 +337,7 @@ func (s *DefaultService) PastePhrase(ctx context.Context, groupID string, slotNu
 			s.pendingOrigFormats = nil
 			s.pendingOrigFiles = nil
 			s.pendingPhraseSeq = -1
+			s.pendingPhraseText = ""
 			s.phraseRestoreMu.Unlock()
 		}(myGen, afterWriteSeq, restoreFormats, restoreFiles)
 	}

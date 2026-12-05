@@ -101,6 +101,7 @@ type DefaultService struct {
 	phraseRestoreMu    sync.Mutex
 	phraseRestoreGen   uint64
 	pendingPhraseSeq   int64
+	pendingPhraseText  string
 	hasPendingOrig     bool
 	pendingOrigFormats []platform.FormatData
 	pendingOrigFiles   []string
@@ -127,7 +128,7 @@ func NewService(
 		appDetect:          appDetect,
 		win:                win,
 		events:              events,
-		phraseRestoreDelay:  220 * time.Millisecond,
+		phraseRestoreDelay:  1800 * time.Millisecond,
 		multiPasteStepDelay: 120 * time.Millisecond,
 		pendingPhraseSeq:    -1,
 		thumbCh:            make(chan thumbJob, 64),

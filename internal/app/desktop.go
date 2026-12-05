@@ -1435,32 +1435,14 @@ func (d *DesktopApp) ShowPhrasesPopup() {
 		d.suppressBlurUntil.Store(time.Now().Add(200 * time.Millisecond).UnixMilli())
 		d.contextMenuOpen.Store(false)
 		d.popupWin.Hide()
+		d.restorePopupInputSource()
 	}
 	_ = d.winInt.CapturePreviousApp(model.AppBundleID)
 	cfg := d.cfgMgr.Get()
 	d.suppressPhrasesBlurUntil.Store(time.Now().Add(180 * time.Millisecond).UnixMilli())
 
-	targetInputSource := strings.TrimSpace(cfg.PopupInputSourceID)
-	var (
-		imMgr           platform.InputSourceManager
-		prevInputSource string
-		shouldSwitchIM  bool
-	)
-	if cfg.ForcePopupInputSource && targetInputSource != "" {
-		if mgr, ok := d.winInt.(platform.InputSourceManager); ok {
-			imMgr = mgr
-			cur, err := mgr.CurrentInputSource(0)
-			if err == nil && strings.TrimSpace(cur) != "" {
-				prevInputSource = strings.TrimSpace(cur)
-				if !platform.InputSourcesMatch(prevInputSource, targetInputSource) {
-					shouldSwitchIM = true
-				}
-			} else {
-				shouldSwitchIM = true
-			}
-		}
-	}
-
+	// 快捷短语面板无唤醒搜索框（1~0 / 方向键 / 回车直接触发，编辑槽位时用户恰需保留原中文输入法），
+	// 不在此处切换输入法，避免关闭面板触发 ⌘V 的瞬间因 TISSelectInputSource 唤醒第三方输入法阻塞目标窗口事件流。
 	if x, y, err := d.winInt.ComputePopupOrigin(platform.PopupPosition(cfg.PopupPosition), PhrasesPopupWidth, PhrasesPopupHeight); err == nil {
 		if d.phrasesWin != nil {
 			d.phrasesWin.SetPosition(x, y)
@@ -1478,15 +1460,6 @@ func (d *DesktopApp) ShowPhrasesPopup() {
 			if focuser, ok := d.winInt.(floatingPanelFocuser); ok {
 				focuser.FocusFloatingPanel(nwPtr)
 			}
-		}
-	}
-	if shouldSwitchIM && imMgr != nil {
-		if err := imMgr.SelectInputSource(nwPtr, targetInputSource); err == nil && prevInputSource != "" {
-			d.mu.Lock()
-			if d.savedPopupInputSource == "" {
-				d.savedPopupInputSource = prevInputSource
-			}
-			d.mu.Unlock()
 		}
 	}
 	d.Emit("phrases:shown", map[string]any{

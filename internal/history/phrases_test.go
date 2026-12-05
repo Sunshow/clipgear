@@ -346,3 +346,69 @@ func TestPastePhrase_NeverPollutesHistory_EvenWhenRemoteBridgeStripsMarkers(t *t
 		t.Fatalf("expected normal copy ingested once phrase slot is cleared, got %+v", listBAfterClear.Items)
 	}
 }
+
+func TestPastePhrase_DefaultRestoreDelayProtectsSlowAsyncPaste_AndInheritsAcrossBridgeRewrites(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	cfgMgr, _ := config.NewFileManager(filepath.Join(tmp, "config.json"))
+	blobs, _ := blob.NewFSManager(
+		filepath.Join(tmp, "blobs"),
+		filepath.Join(tmp, "thumbs"),
+		filepath.Join(tmp, "icons"),
+	)
+	st, err := store.OpenSQLiteStore(filepath.Join(tmp, "clipgear.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLiteStore: %v", err)
+	}
+	defer st.Close()
+
+	mockPlat := platform.NewMockPlatform()
+	// 使用真实生产默认还原延迟（不调用 SetPhraseRestoreDelayForTest 缩短），验证 Electron 慢速异步读取 ⌘V 绝不会读到旧剪贴板内容
+	svc := history.NewService(cfgMgr, st, blobs, mockPlat, mockPlat, mockPlat, nil)
+
+	pngStub := []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x01, 0x02}
+	mockPlat.PushSnapshot(platform.RawSnapshot{
+		ChangeCount: 200,
+		Formats: []platform.FormatData{
+			{UTI: "public.png", Bytes: pngStub},
+		},
+	})
+
+	groups, _ := svc.ListPhraseGroups(ctx)
+	grpID := groups[0].ID
+	const slot1Text = "第一行说明\n第二行指令"
+	const slot2Text = "请继续完善边界单测"
+	_, _ = svc.UpsertPhraseSlot(ctx, grpID, 1, "多行指令", slot1Text)
+	_, _ = svc.UpsertPhraseSlot(ctx, grpID, 2, "补充单测", slot2Text)
+
+	if err := svc.PastePhrase(ctx, grpID, 1, true); err != nil {
+		t.Fatalf("PastePhrase(slot 1): %v", err)
+	}
+
+	// 模拟 Electron / Antigravity 在 CGEventPost 返回 350ms 后才完成跨进程异步读取系统剪贴板（v0.5.5 的 220ms 在此处会提前还原回旧图片！）
+	time.Sleep(350 * time.Millisecond)
+	asyncTargetRead, err := mockPlat.ReadCurrent()
+	if err != nil || len(asyncTargetRead.Formats) == 0 || string(asyncTargetRead.Formats[0].Bytes) != slot1Text {
+		t.Fatalf("expected clipboard at +350ms to still hold phrase %q (never prematurely restored old PNG), got %+v", slot1Text, asyncTargetRead)
+	}
+
+	// 模拟在还原计时器到期前，UU 远程 / 豆包输入法剥离标记并以 CRLF 重写了第 1 条短语（推进 ChangeCount），随后用户紧接着发送第 2 条短语
+	mockPlat.PushSnapshot(platform.RawSnapshot{
+		ChangeCount: 208,
+		IsSelfWrite: false,
+		IsSensitive: false,
+		Formats: []platform.FormatData{
+			{UTI: "public.utf8-plain-text", Bytes: []byte("第一行说明\r\n第二行指令")},
+		},
+	})
+	svc.SetPhraseRestoreDelayForTest(40 * time.Millisecond)
+	if err := svc.PastePhrase(ctx, grpID, 2, true); err != nil {
+		t.Fatalf("PastePhrase(slot 2 after bridge rewrite): %v", err)
+	}
+
+	svc.Wait()
+	finalSnap, _ := mockPlat.ReadCurrent()
+	if len(finalSnap.Formats) != 1 || finalSnap.Formats[0].UTI != "public.png" {
+		t.Fatalf("expected original PNG clipboard inherited and restored after consecutive phrase sends with bridge rewrite, got %+v", finalSnap)
+	}
+}

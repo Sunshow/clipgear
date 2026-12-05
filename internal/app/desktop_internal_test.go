@@ -464,6 +464,16 @@ func TestDesktopApp_ShowPopup_ForceInputSourceRememberSkipAndRestore(t *testing.
 			mockPlat.SelectInputSourceCalls, mockPlat.LastSelectedInputSourceID)
 	}
 
+	// 6. 快捷短语面板无唤醒搜索框：即便开启 ForcePopupInputSource 且当前为豆包等中文输入法，ShowPhrasesPopup / HidePhrasesPopup 也绝不切换输入法阻塞 ⌘V
+	mockPlat.SetCurrentInputSource("com.bytedance.inputmethod.doubaoime")
+	beforeCalls := mockPlat.SelectInputSourceCalls
+	d.ShowPhrasesPopup()
+	d.HidePhrasesPopup()
+	if mockPlat.SelectInputSourceCalls != beforeCalls {
+		t.Fatalf("expected ShowPhrasesPopup/HidePhrasesPopup to never churn input source, got calls=%d (before=%d)",
+			mockPlat.SelectInputSourceCalls, beforeCalls)
+	}
+
 	b := NewClipGearBinding(t.TempDir(), cfgMgr, nil, mockPlat, nil, nil)
 	sources, err := b.ListInputSources()
 	if err != nil || len(sources) != 2 || sources[0].ID != "com.apple.keylayout.ABC" {

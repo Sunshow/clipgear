@@ -1123,7 +1123,7 @@ static CGEventSourceRef create_suppressed_event_source(void) {
             permitMask,
             kCGEventSuppressionStateRemoteMouseDrag
         );
-        CGEventSourceSetLocalEventsSuppressionInterval(src, 0.22);
+        CGEventSourceSetLocalEventsSuppressionInterval(src, 0.25);
     }
     return src;
 }
@@ -1236,13 +1236,13 @@ static void execute_restore_focus_and_paste(NSRunningApplication *target, int pa
         }
         if (simulate_cmd_v) {
             CGEventSourceRef src = create_suppressed_event_source();
-            // 原应用本就处于前台时，orderOut 后留 22ms 完成 KeyWindow 焦点回落；跨进程重激活留 50ms
-            usleep((wasAlreadyActive ? 22 : 50) * 1000);
+            // 原应用本就处于前台时，orderOut 后留 30ms 完成 KeyWindow 焦点回落；跨进程重激活留 55ms
+            usleep((wasAlreadyActive ? 30 : 55) * 1000);
             clear_session_modifier_flags(src);
             post_cmd_v(src);
             if (auto_submit) {
-                // 留 75ms 让 Electron / WebView 聊天框完成异步 paste 状态提交后再发干净的 Return，避免草稿未刷出时回车被忽略
-                usleep(75 * 1000);
+                // 留 105ms 让 Electron / WebView 聊天框完成异步 paste 状态提交后再发干净的 Return，避免草稿未刷出时回车被忽略
+                usleep(105 * 1000);
                 post_return_key(src);
             }
             if (src) CFRelease(src);
