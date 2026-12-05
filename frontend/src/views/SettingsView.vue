@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { defaultBackendAPI, type BackendAPI } from '../api/bridge'
 import { useTheme } from '../composables/useTheme'
+import PhrasesSettingsPanel from '../components/PhrasesSettingsPanel.vue'
 import SyncSettingsPanel from '../components/SyncSettingsPanel.vue'
 import {
   formatShortcutDisplay,
@@ -22,11 +23,12 @@ import type {
   UpdateStatus,
 } from '../types/models'
 
-type SettingsTab = 'general' | 'shortcuts' | 'sync' | 'storage' | 'privacy' | 'about'
+type SettingsTab = 'general' | 'phrases' | 'shortcuts' | 'sync' | 'storage' | 'privacy' | 'about'
 
 function isValidSettingsTab(val: unknown): val is SettingsTab {
   return (
     val === 'general' ||
+    val === 'phrases' ||
     val === 'shortcuts' ||
     val === 'sync' ||
     val === 'storage' ||
@@ -51,6 +53,11 @@ const CUSTOMIZABLE_SHORTCUTS: Array<{
     field: 'globalShortcut',
     label: '全局唤起 / 隐藏弹窗',
     desc: '在任意应用中快速呼出或收起剪贴板悬浮窗',
+  },
+  {
+    field: 'quickPhraseShortcut',
+    label: '快捷短语面板',
+    desc: '快速呼出 1~0 预设短语列表（单按数字粘贴并回车提交，按住 Option/Alt 仅粘贴）',
   },
   {
     field: 'screenshotShortcut',
@@ -159,6 +166,7 @@ function normalizeConfig(raw: AppConfig): AppConfig {
       Number.isFinite(maxFileSync) && maxFileSync > 0 ? Math.trunc(maxFileSync) : 20,
     autoPrefetchFileMaxMB:
       Number.isFinite(prefetchFile) && prefetchFile >= 0 ? Math.trunc(prefetchFile) : 10,
+    syncSettingsEnabled: raw.syncSettingsEnabled !== false,
     autoCheckUpdates: raw.autoCheckUpdates !== false,
     ignoredAppBundleIDs: Array.isArray(raw.ignoredAppBundleIDs)
       ? [...raw.ignoredAppBundleIDs]
@@ -334,6 +342,7 @@ function resetDefaultShortcuts() {
   if (!cfg.value) return
   recordingField.value = null
   cfg.value.globalShortcut = defaultShortcuts.globalShortcut
+  cfg.value.quickPhraseShortcut = defaultShortcuts.quickPhraseShortcut
   cfg.value.screenshotShortcut = defaultShortcuts.screenshotShortcut
   cfg.value.keepAwakeShortcut = defaultShortcuts.keepAwakeShortcut
   cfg.value.plainPasteShortcut = defaultShortcuts.plainPasteShortcut
@@ -766,6 +775,7 @@ onUnmounted(() => {
         <button
           v-for="t in [
             { id: 'general', label: '通用' },
+            { id: 'phrases', label: '快捷短语' },
             { id: 'shortcuts', label: '快捷键' },
             { id: 'sync', label: '云同步' },
             { id: 'storage', label: '存储与清理' },
@@ -1032,6 +1042,14 @@ onUnmounted(() => {
           </div>
         </div>
       </section>
+
+      <!-- 1b. 快捷短语 -->
+      <PhrasesSettingsPanel
+        v-if="activeTab === 'phrases'"
+        :api="props.api"
+        @notice="showNotice"
+        @error="reportError"
+      />
 
       <!-- 2. 快捷键 -->
       <section v-if="activeTab === 'shortcuts'" data-testid="shortcuts-settings-panel" class="space-y-3">

@@ -89,7 +89,7 @@ CREATE INDEX IF NOT EXISTS idx_sync_blobs_pending_updated
 
 CREATE TABLE IF NOT EXISTS sync_entities (
     user_id           UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    entity_type       TEXT NOT NULL CHECK (entity_type IN ('clip_item', 'collection', 'collection_item')),
+    entity_type       TEXT NOT NULL CHECK (entity_type IN ('clip_item', 'collection', 'collection_item', 'phrase_group', 'phrase_slot', 'user_settings')),
     entity_id         TEXT NOT NULL,
     vault_epoch       INTEGER NOT NULL,
     ciphertext        BYTEA DEFAULT NULL,
@@ -100,6 +100,46 @@ CREATE TABLE IF NOT EXISTS sync_entities (
     server_seq        BIGINT NOT NULL,
     PRIMARY KEY (user_id, entity_type, entity_id)
 );
+
+DO $$
+DECLARE
+    con_name text;
+BEGIN
+    FOR con_name IN
+        SELECT c.conname
+        FROM pg_constraint c
+        JOIN pg_class t ON c.conrelid = t.oid
+        JOIN pg_namespace n ON t.relnamespace = n.oid
+        WHERE n.nspname = current_schema()
+          AND t.relname = 'sync_entities'
+          AND c.contype = 'c'
+          AND pg_get_constraintdef(c.oid) LIKE '%entity_type%'
+          AND (
+              pg_get_constraintdef(c.oid) NOT LIKE '%phrase_group%'
+              OR pg_get_constraintdef(c.oid) NOT LIKE '%phrase_slot%'
+              OR pg_get_constraintdef(c.oid) NOT LIKE '%user_settings%'
+          )
+    LOOP
+        EXECUTE format('ALTER TABLE sync_entities DROP CONSTRAINT %I', con_name);
+    END LOOP;
+
+    IF NOT EXISTS (
+        SELECT 1
+        FROM pg_constraint c
+        JOIN pg_class t ON c.conrelid = t.oid
+        JOIN pg_namespace n ON t.relnamespace = n.oid
+        WHERE n.nspname = current_schema()
+          AND t.relname = 'sync_entities'
+          AND c.contype = 'c'
+          AND pg_get_constraintdef(c.oid) LIKE '%phrase_group%'
+          AND pg_get_constraintdef(c.oid) LIKE '%phrase_slot%'
+          AND pg_get_constraintdef(c.oid) LIKE '%user_settings%'
+    ) THEN
+        ALTER TABLE sync_entities
+            ADD CONSTRAINT sync_entities_entity_type_check
+            CHECK (entity_type IN ('clip_item', 'collection', 'collection_item', 'phrase_group', 'phrase_slot', 'user_settings'));
+    END IF;
+END $$;
 
 CREATE INDEX IF NOT EXISTS idx_sync_entities_user_seq
     ON sync_entities(user_id, server_seq ASC);

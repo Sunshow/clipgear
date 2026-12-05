@@ -29,8 +29,10 @@ type MockPlatform struct {
 	mockDisplay   *CapturedDisplay
 	mockWindows   map[uint64]*CapturedWindow
 	LastWrite                  WrittenClipboard
+	WriteHistory               []WrittenClipboard
 	PasteCalls                 int
 	SimulatedCmdV              bool
+	AutoSubmitted              bool
 	SettingsWindowOpen         bool
 	ScreenCaptureStatusChecks  int
 	ScreenCaptureRequestCalls  int
@@ -51,6 +53,7 @@ var (
 	_ ClipboardProvider  = (*MockPlatform)(nil)
 	_ AppDetector        = (*MockPlatform)(nil)
 	_ WindowIntegration  = (*MockPlatform)(nil)
+	_ PasteSubmitter     = (*MockPlatform)(nil)
 	_ CredentialStore    = (*MockPlatform)(nil)
 	_ ScreenCapturer     = (*MockPlatform)(nil)
 	_ InputSourceManager = (*MockPlatform)(nil)
@@ -149,6 +152,18 @@ func (m *MockPlatform) WriteFormats(formats []FormatData, fileURLs []string, mar
 		FileURLs:      slices.Clone(fileURLs),
 		MarkSelfWrite: markSelfWrite,
 	}
+	m.WriteHistory = append(m.WriteHistory, WrittenClipboard{
+		Formats:       cloneSnapshot(RawSnapshot{Formats: clonedFormats}).Formats,
+		FileURLs:      slices.Clone(fileURLs),
+		MarkSelfWrite: markSelfWrite,
+	})
+	m.current = RawSnapshot{
+		ChangeCount: m.current.ChangeCount + 1,
+		Formats:     cloneSnapshot(RawSnapshot{Formats: clonedFormats}).Formats,
+		FileURLs:    slices.Clone(fileURLs),
+		IsSensitive: false,
+		IsSelfWrite: markSelfWrite,
+	}
 	return nil
 }
 
@@ -182,10 +197,15 @@ func (m *MockPlatform) IsAccessibilityTrusted(_ bool) bool {
 func (m *MockPlatform) OpenAccessibilitySettings() error { return nil }
 func (m *MockPlatform) SetLaunchAtLogin(_ bool) error    { return nil }
 func (m *MockPlatform) RestoreFocusAndPaste(simulateCmdV bool) error {
+	return m.RestoreFocusAndPasteWithOptions(simulateCmdV, false)
+}
+
+func (m *MockPlatform) RestoreFocusAndPasteWithOptions(simulateCmdV bool, autoSubmit bool) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.PasteCalls++
 	m.SimulatedCmdV = simulateCmdV
+	m.AutoSubmitted = simulateCmdV && autoSubmit
 	return nil
 }
 

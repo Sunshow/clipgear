@@ -335,11 +335,14 @@ void cg_configure_floating_panel(uintptr_t ns_window_ptr) {
                 [panel setBecomesKeyOnlyIfNeeded:NO];
             }
 
-            // Wails v3 windowNew creates initial contentRect at (width-1, height-1) = (419, 759);
-            // normalize to exact (420, 760) without animation so 1px edges are never clipped.
+            // Wails v3 windowNew creates initial contentRect at (width-1, height-1);
+            // normalize popup (420x760) and phrases HUD (420x500) without animation so 1px edges are never clipped.
             NSRect f = [win frame];
             if (fabs(f.size.width - 419.0) < 0.5 && fabs(f.size.height - 759.0) < 0.5) {
                 NSRect exact = NSMakeRect(f.origin.x, f.origin.y - 1.0, 420.0, 760.0);
+                [win setFrame:exact display:NO animate:NO];
+            } else if (fabs(f.size.width - 419.0) < 0.5 && fabs(f.size.height - 499.0) < 0.5) {
+                NSRect exact = NSMakeRect(f.origin.x, f.origin.y - 1.0, 420.0, 500.0);
                 [win setFrame:exact display:NO animate:NO];
             }
 
@@ -1057,7 +1060,24 @@ static void post_cmd_v(void) {
     if (src) CFRelease(src);
 }
 
+static void post_return_key(void) {
+    CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStatePrivate);
+    CGEventRef down = CGEventCreateKeyboardEvent(src, (CGKeyCode)36, true); // 36 = kVK_Return
+    CGEventRef up = CGEventCreateKeyboardEvent(src, (CGKeyCode)36, false);
+    CGEventSetFlags(down, 0);
+    CGEventSetFlags(up, 0);
+    CGEventPost(kCGHIDEventTap, down);
+    CGEventPost(kCGHIDEventTap, up);
+    if (down) CFRelease(down);
+    if (up) CFRelease(up);
+    if (src) CFRelease(src);
+}
+
 void cg_restore_focus_and_paste(int simulate_cmd_v) {
+    cg_restore_focus_and_paste_ex(simulate_cmd_v, 0);
+}
+
+void cg_restore_focus_and_paste_ex(int simulate_cmd_v, int auto_submit) {
     NSRunningApplication *target = nil;
     int pasteToSettings = 0;
     @synchronized ([NSWorkspace sharedWorkspace]) {
@@ -1130,6 +1150,10 @@ void cg_restore_focus_and_paste(int simulate_cmd_v) {
             if (simulate_cmd_v) {
                 usleep(60 * 1000); // 60ms 等待原窗口接收键盘焦点
                 post_cmd_v();
+                if (auto_submit) {
+                    usleep(45 * 1000); // 45ms 等待目标输入框完成粘贴上屏后再触发回车提交
+                    post_return_key();
+                }
             }
         }
     });

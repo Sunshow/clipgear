@@ -77,6 +77,8 @@ func (s *SQLiteStore) ResetLocalDataForAccountSwitch(ctx context.Context) error 
 		`DELETE FROM clip_items`,
 		`INSERT INTO clip_fts(clip_fts) VALUES('rebuild')`,
 		`DELETE FROM collections`,
+		`DELETE FROM phrase_slots`,
+		`DELETE FROM phrase_groups`,
 		`DELETE FROM sync_outbox`,
 		`DELETE FROM synced_blobs`,
 		`DELETE FROM sync_collection_links`,
@@ -131,6 +133,18 @@ func (s *SQLiteStore) ResetForNewVaultEpoch(ctx context.Context, newEpoch int, n
 		}
 		if _, err := tx.ExecContext(ctx,
 			`UPDATE collections SET origin_device_id = ? WHERE deleted_at IS NULL AND origin_device_id = ''`,
+			prev.BoundDeviceID,
+		); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE phrase_groups SET origin_device_id = ? WHERE deleted_at IS NULL AND origin_device_id = ''`,
+			prev.BoundDeviceID,
+		); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE phrase_slots SET origin_device_id = ? WHERE deleted_at IS NULL AND origin_device_id = ''`,
 			prev.BoundDeviceID,
 		); err != nil {
 			return err
@@ -314,6 +328,39 @@ func (s *SQLiteStore) ListOutboxCandidates(ctx context.Context, limit int, nowMs
 
 		case syncproto.EntityTypeCollectionItem:
 			cand, stale, loadErr := s.loadCollectionLinkOutboxCandidate(ctx, e.seq, e.entityID)
+			if loadErr != nil {
+				return nil, loadErr
+			}
+			if stale {
+				staleSeqs = append(staleSeqs, e.seq)
+				continue
+			}
+			candidates = append(candidates, cand)
+
+		case syncproto.EntityTypePhraseGroup:
+			cand, stale, loadErr := s.loadPhraseGroupOutboxCandidate(ctx, e.seq, e.entityID)
+			if loadErr != nil {
+				return nil, loadErr
+			}
+			if stale {
+				staleSeqs = append(staleSeqs, e.seq)
+				continue
+			}
+			candidates = append(candidates, cand)
+
+		case syncproto.EntityTypePhraseSlot:
+			cand, stale, loadErr := s.loadPhraseSlotOutboxCandidate(ctx, e.seq, e.entityID)
+			if loadErr != nil {
+				return nil, loadErr
+			}
+			if stale {
+				staleSeqs = append(staleSeqs, e.seq)
+				continue
+			}
+			candidates = append(candidates, cand)
+
+		case syncproto.EntityTypeUserSettings:
+			cand, stale, loadErr := s.loadUserSettingsOutboxCandidate(ctx, e.seq, e.entityID)
 			if loadErr != nil {
 				return nil, loadErr
 			}
@@ -589,6 +636,111 @@ func (s *SQLiteStore) loadCollectionLinkOutboxCandidate(
 			CollectionID: colID,
 			ItemID:       itemID,
 			AddedAt:      addedAt,
+		},
+	}, false, nil
+}
+
+func (s *SQLiteStore) loadPhraseGroupOutboxCandidate(
+	ctx context.Context,
+	seq int64,
+	groupID string,
+) (cand OutboxCandidate, stale bool, err error) {
+	var (
+		id        string
+		name      string
+		sortOrder int
+		createdAt int64
+		updatedAt int64
+		deletedAt sql.NullInt64
+	)
+	err = s.readDB.QueryRowContext(ctx, `
+		SELECT id, name, sort_order, created_at, updated_at, deleted_at
+		FROM phrase_groups
+		WHERE id = ?`,
+		groupID,
+	).Scan(&id, &name, &sortOrder, &createdAt, &updatedAt, &deletedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return OutboxCandidate{}, true, nil
+	}
+	if err != nil {
+		return OutboxCandidate{}, false, err
+	}
+	if deletedAt.Valid {
+		delTs := deletedAt.Int64
+		return OutboxCandidate{
+			Seq:        seq,
+			EntityType: syncproto.EntityTypePhraseGroup,
+			EntityID:   id,
+			UpdatedAt:  updatedAt,
+			DeletedAt:  &delTs,
+		}, false, nil
+	}
+	return OutboxCandidate{
+		Seq:        seq,
+		EntityType: syncproto.EntityTypePhraseGroup,
+		EntityID:   id,
+		UpdatedAt:  updatedAt,
+		PhraseGroupPayload: &syncproto.PhraseGroupPayload{
+			ID:        id,
+			Name:      name,
+			SortOrder: sortOrder,
+			CreatedAt: createdAt,
+		},
+	}, false, nil
+}
+
+func (s *SQLiteStore) loadPhraseSlotOutboxCandidate(
+	ctx context.Context,
+	seq int64,
+	entityID string,
+) (cand OutboxCandidate, stale bool, err error) {
+	groupID, slotNum, ok := syncproto.SplitPhraseSlotEntityID(entityID)
+	if !ok {
+		return OutboxCandidate{}, true, nil
+	}
+	var (
+		title     string
+		content   string
+		createdAt int64
+		updatedAt int64
+		deletedAt sql.NullInt64
+	)
+	err = s.readDB.QueryRowContext(ctx, `
+		SELECT title, content, created_at, updated_at, deleted_at
+		FROM phrase_slots
+		WHERE group_id = ? AND slot_num = ?`,
+		groupID, slotNum,
+	).Scan(&title, &content, &createdAt, &updatedAt, &deletedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return OutboxCandidate{}, true, nil
+	}
+	if err != nil {
+		return OutboxCandidate{}, false, err
+	}
+	if deletedAt.Valid || strings.TrimSpace(content) == "" {
+		delTs := updatedAt
+		if deletedAt.Valid && deletedAt.Int64 > 0 {
+			delTs = deletedAt.Int64
+		}
+		return OutboxCandidate{
+			Seq:        seq,
+			EntityType: syncproto.EntityTypePhraseSlot,
+			EntityID:   entityID,
+			UpdatedAt:  updatedAt,
+			DeletedAt:  &delTs,
+		}, false, nil
+	}
+	return OutboxCandidate{
+		Seq:        seq,
+		EntityType: syncproto.EntityTypePhraseSlot,
+		EntityID:   entityID,
+		UpdatedAt:  updatedAt,
+		PhraseSlotPayload: &syncproto.PhraseSlotPayload{
+			GroupID:   groupID,
+			SlotNum:   slotNum,
+			Title:     title,
+			Content:   content,
+			CreatedAt: createdAt,
 		},
 	}, false, nil
 }
@@ -1032,6 +1184,7 @@ func (s *SQLiteStore) ApplyRemoteBatch(ctx context.Context, input RemoteBatchInp
 	seenPrefetches := make(map[string]struct{})
 	seenSyncedFileItems := make(map[string]struct{})
 	touchedCollections := false
+	touchedPhraseGroups := false
 
 	addThumbDownload := func(t PendingThumbDownload) {
 		if t.ItemID == "" || t.ImageBlobHash == "" || t.ThumbPlainSHA == "" || t.ThumbBlobID == "" {
@@ -1792,6 +1945,299 @@ func (s *SQLiteStore) ApplyRemoteBatch(ctx context.Context, input RemoteBatchInp
 				return nil, err
 			}
 			res.Changed = true
+
+		case syncproto.EntityTypePhraseGroup:
+			if ent.DeletedAt != nil {
+				var localUpdated int64
+				var localDeleted sql.NullInt64
+				var localDev string
+				qErr := tx.QueryRowContext(ctx,
+					`SELECT updated_at, deleted_at, origin_device_id FROM phrase_groups WHERE id = ?`,
+					ent.EntityID,
+				).Scan(&localUpdated, &localDeleted, &localDev)
+				if errors.Is(qErr, sql.ErrNoRows) {
+					continue
+				}
+				if qErr != nil {
+					return nil, qErr
+				}
+				hasOutbox, err := hasOutboxEntryTx(ctx, tx, syncproto.EntityTypePhraseGroup, ent.EntityID)
+				if err != nil {
+					return nil, err
+				}
+				localTieDev := localDev
+				if hasOutbox {
+					localTieDev = localDeviceID
+				}
+				if !remoteWinsLWW(ent.ClientUpdatedAt, ent.OriginDeviceID, localUpdated, localTieDev, localDeviceID) {
+					continue
+				}
+				delTs := *ent.DeletedAt
+				if delTs <= 0 {
+					delTs = ent.ClientUpdatedAt
+				}
+				if _, err := tx.ExecContext(ctx,
+					`UPDATE phrase_groups SET deleted_at = ?, updated_at = ?, origin_device_id = ? WHERE id = ?`,
+					delTs, ent.ClientUpdatedAt, ent.OriginDeviceID, ent.EntityID,
+				); err != nil {
+					return nil, err
+				}
+				if _, err := tx.ExecContext(ctx,
+					`DELETE FROM sync_outbox WHERE entity_type = ? AND entity_id = ?`,
+					syncproto.EntityTypePhraseGroup, ent.EntityID,
+				); err != nil {
+					return nil, err
+				}
+				if !localDeleted.Valid {
+					res.PhrasesChanged = true
+					touchedPhraseGroups = true
+				}
+				continue
+			}
+
+			if ent.PhraseGroup == nil {
+				continue
+			}
+			grpID := ent.PhraseGroup.ID
+			if grpID == "" {
+				grpID = ent.EntityID
+			}
+			createdAt := ent.PhraseGroup.CreatedAt
+			if createdAt <= 0 {
+				createdAt = ent.ClientUpdatedAt
+			}
+
+			var localUpdated int64
+			var localDeleted sql.NullInt64
+			var localDev string
+			qErr := tx.QueryRowContext(ctx,
+				`SELECT updated_at, deleted_at, origin_device_id FROM phrase_groups WHERE id = ?`,
+				grpID,
+			).Scan(&localUpdated, &localDeleted, &localDev)
+			if errors.Is(qErr, sql.ErrNoRows) {
+				if _, err := tx.ExecContext(ctx, `
+					INSERT INTO phrase_groups(id, name, sort_order, created_at, updated_at, deleted_at, origin_device_id)
+					VALUES (?, ?, ?, ?, ?, NULL, ?)`,
+					grpID, ent.PhraseGroup.Name, ent.PhraseGroup.SortOrder, createdAt, ent.ClientUpdatedAt, ent.OriginDeviceID,
+				); err != nil {
+					return nil, err
+				}
+			} else if qErr != nil {
+				return nil, qErr
+			} else {
+				hasOutbox, err := hasOutboxEntryTx(ctx, tx, syncproto.EntityTypePhraseGroup, grpID)
+				if err != nil {
+					return nil, err
+				}
+				if hasOutbox {
+					if !remoteWinsLWW(ent.ClientUpdatedAt, ent.OriginDeviceID, localUpdated, localDeviceID, localDeviceID) {
+						continue
+					}
+				} else if !localDeleted.Valid && !remoteWinsLWW(ent.ClientUpdatedAt, ent.OriginDeviceID, localUpdated, localDev, localDeviceID) {
+					continue
+				}
+				if _, err := tx.ExecContext(ctx, `
+					UPDATE phrase_groups
+					SET name = ?, sort_order = ?, created_at = ?, updated_at = ?, deleted_at = NULL, origin_device_id = ?
+					WHERE id = ?`,
+					ent.PhraseGroup.Name, ent.PhraseGroup.SortOrder, createdAt, ent.ClientUpdatedAt, ent.OriginDeviceID, grpID,
+				); err != nil {
+					return nil, err
+				}
+			}
+			if _, err := tx.ExecContext(ctx,
+				`DELETE FROM sync_outbox WHERE entity_type = ? AND entity_id = ?`,
+				syncproto.EntityTypePhraseGroup, grpID,
+			); err != nil {
+				return nil, err
+			}
+			touchedPhraseGroups = true
+			res.PhrasesChanged = true
+
+		case syncproto.EntityTypePhraseSlot:
+			var grpID string
+			var slotNum int
+			if ent.PhraseSlot != nil && ent.PhraseSlot.GroupID != "" && ent.PhraseSlot.SlotNum >= 1 && ent.PhraseSlot.SlotNum <= model.PhraseSlotCount {
+				grpID = ent.PhraseSlot.GroupID
+				slotNum = ent.PhraseSlot.SlotNum
+			} else {
+				var ok bool
+				grpID, slotNum, ok = syncproto.SplitPhraseSlotEntityID(ent.EntityID)
+				if !ok {
+					continue
+				}
+			}
+			slotEntityID := syncproto.MakePhraseSlotEntityID(grpID, slotNum)
+
+			if ent.DeletedAt != nil || ent.PhraseSlot == nil || strings.TrimSpace(ent.PhraseSlot.Content) == "" {
+				delTs := ent.ClientUpdatedAt
+				if ent.DeletedAt != nil && *ent.DeletedAt > 0 {
+					delTs = *ent.DeletedAt
+				}
+				var prevDeleted sql.NullInt64
+				var prevUpdated int64
+				var prevDev string
+				qErr := tx.QueryRowContext(ctx, `
+					SELECT deleted_at, updated_at, origin_device_id
+					FROM phrase_slots
+					WHERE group_id = ? AND slot_num = ?`,
+					grpID, slotNum,
+				).Scan(&prevDeleted, &prevUpdated, &prevDev)
+				if errors.Is(qErr, sql.ErrNoRows) {
+					if _, err := tx.ExecContext(ctx, `
+						INSERT INTO phrase_slots(group_id, slot_num, title, content, created_at, updated_at, deleted_at, origin_device_id)
+						VALUES (?, ?, '', '', ?, ?, ?, ?)`,
+						grpID, slotNum, ent.ClientUpdatedAt, ent.ClientUpdatedAt, delTs, ent.OriginDeviceID,
+					); err != nil {
+						return nil, err
+					}
+				} else if qErr != nil {
+					return nil, qErr
+				} else {
+					hasOutbox, err := hasOutboxEntryTx(ctx, tx, syncproto.EntityTypePhraseSlot, slotEntityID)
+					if err != nil {
+						return nil, err
+					}
+					localTieDev := prevDev
+					if hasOutbox {
+						localTieDev = localDeviceID
+					}
+					if !remoteWinsLWW(ent.ClientUpdatedAt, ent.OriginDeviceID, prevUpdated, localTieDev, localDeviceID) {
+						continue
+					}
+					if _, err := tx.ExecContext(ctx, `
+						UPDATE phrase_slots
+						SET title = '', content = '', deleted_at = ?, updated_at = ?, origin_device_id = ?
+						WHERE group_id = ? AND slot_num = ?`,
+						delTs, ent.ClientUpdatedAt, ent.OriginDeviceID, grpID, slotNum,
+					); err != nil {
+						return nil, err
+					}
+					if !prevDeleted.Valid {
+						res.PhrasesChanged = true
+					}
+				}
+				if _, err := tx.ExecContext(ctx,
+					`DELETE FROM sync_outbox WHERE entity_type = ? AND entity_id = ?`,
+					syncproto.EntityTypePhraseSlot, slotEntityID,
+				); err != nil {
+					return nil, err
+				}
+				continue
+			}
+
+			createdAt := ent.PhraseSlot.CreatedAt
+			if createdAt <= 0 {
+				createdAt = ent.ClientUpdatedAt
+			}
+			var prevDeleted sql.NullInt64
+			var prevUpdated int64
+			var prevDev string
+			qErr := tx.QueryRowContext(ctx, `
+				SELECT deleted_at, updated_at, origin_device_id
+				FROM phrase_slots
+				WHERE group_id = ? AND slot_num = ?`,
+				grpID, slotNum,
+			).Scan(&prevDeleted, &prevUpdated, &prevDev)
+			if errors.Is(qErr, sql.ErrNoRows) {
+				if _, err := tx.ExecContext(ctx, `
+					INSERT INTO phrase_slots(group_id, slot_num, title, content, created_at, updated_at, deleted_at, origin_device_id)
+					VALUES (?, ?, ?, ?, ?, ?, NULL, ?)`,
+					grpID, slotNum, strings.TrimSpace(ent.PhraseSlot.Title), ent.PhraseSlot.Content, createdAt, ent.ClientUpdatedAt, ent.OriginDeviceID,
+				); err != nil {
+					return nil, err
+				}
+			} else if qErr != nil {
+				return nil, qErr
+			} else {
+				hasOutbox, err := hasOutboxEntryTx(ctx, tx, syncproto.EntityTypePhraseSlot, slotEntityID)
+				if err != nil {
+					return nil, err
+				}
+				localTieDev := prevDev
+				if hasOutbox {
+					localTieDev = localDeviceID
+				}
+				if !remoteWinsLWW(ent.ClientUpdatedAt, ent.OriginDeviceID, prevUpdated, localTieDev, localDeviceID) {
+					continue
+				}
+				if _, err := tx.ExecContext(ctx, `
+					UPDATE phrase_slots
+					SET title = ?, content = ?, created_at = ?, updated_at = ?, deleted_at = NULL, origin_device_id = ?
+					WHERE group_id = ? AND slot_num = ?`,
+					strings.TrimSpace(ent.PhraseSlot.Title), ent.PhraseSlot.Content, createdAt, ent.ClientUpdatedAt, ent.OriginDeviceID, grpID, slotNum,
+				); err != nil {
+					return nil, err
+				}
+			}
+			if _, err := tx.ExecContext(ctx,
+				`DELETE FROM sync_outbox WHERE entity_type = ? AND entity_id = ?`,
+				syncproto.EntityTypePhraseSlot, slotEntityID,
+			); err != nil {
+				return nil, err
+			}
+			res.PhrasesChanged = true
+
+		case syncproto.EntityTypeUserSettings:
+			if ent.DeletedAt != nil || ent.Settings == nil || ent.EntityID != syncproto.UserSettingsEntityID {
+				continue
+			}
+			_, localUpdated, localDev, exists, sErr := loadUserSettingsStateTx(ctx, tx)
+			if sErr != nil {
+				return nil, sErr
+			}
+			if exists && localUpdated > 0 {
+				hasOutbox, oErr := hasOutboxEntryTx(ctx, tx, syncproto.EntityTypeUserSettings, syncproto.UserSettingsEntityID)
+				if oErr != nil {
+					return nil, oErr
+				}
+				localTieDev := localDev
+				if hasOutbox {
+					localTieDev = localDeviceID
+				}
+				if !remoteWinsLWW(ent.ClientUpdatedAt, ent.OriginDeviceID, localUpdated, localTieDev, localDeviceID) {
+					continue
+				}
+			}
+			mergedSettings := *ent.Settings
+			if mergedSettings.ByOS == nil {
+				mergedSettings.ByOS = make(map[string]syncproto.OSSpecificSettings)
+			}
+			if err := saveUserSettingsStateTx(ctx, tx, mergedSettings, ent.ClientUpdatedAt, ent.OriginDeviceID); err != nil {
+				return nil, err
+			}
+			if _, err := tx.ExecContext(ctx,
+				`DELETE FROM sync_outbox WHERE entity_type = ? AND entity_id = ?`,
+				syncproto.EntityTypeUserSettings, syncproto.UserSettingsEntityID,
+			); err != nil {
+				return nil, err
+			}
+			copied := mergedSettings
+			res.AppliedSettings = &copied
+		}
+	}
+
+	if touchedPhraseGroups {
+		var nonDefaultCount int
+		if err := tx.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM phrase_groups WHERE deleted_at IS NULL AND id != ?`,
+			model.DefaultPhraseGroupID,
+		).Scan(&nonDefaultCount); err == nil && nonDefaultCount > 0 {
+			hasDefaultOutbox, _ := hasOutboxEntryTx(ctx, tx, syncproto.EntityTypePhraseGroup, model.DefaultPhraseGroupID)
+			if !hasDefaultOutbox {
+				_, _ = tx.ExecContext(ctx, `
+					UPDATE phrase_groups
+					SET deleted_at = 1
+					WHERE id = ?
+					  AND deleted_at IS NULL
+					  AND updated_at <= 1
+					  AND NOT EXISTS (
+					      SELECT 1 FROM phrase_slots s
+					      WHERE s.group_id = phrase_groups.id AND s.deleted_at IS NULL
+					  )`,
+					model.DefaultPhraseGroupID,
+				)
+			}
 		}
 	}
 

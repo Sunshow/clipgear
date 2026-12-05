@@ -5,6 +5,7 @@ import { isWindowsPlatform } from '../utils/shortcuts'
 defineProps<{
   modelValue: string
   paused: boolean
+  phrasesHint?: string
   screenshotEnabled?: boolean
   screenshotHint?: string
   keepAwakeEnabled?: boolean
@@ -17,6 +18,7 @@ const isWin = isWindowsPlatform()
 const emit = defineEmits<{
   (e: 'update:modelValue', v: string): void
   (e: 'resume'): void
+  (e: 'openPhrases'): void
   (e: 'startScreenshot'): void
   (e: 'toggleKeepAwake'): void
   (e: 'openSettings'): void
@@ -66,6 +68,27 @@ defineExpose({
       @click="emit('resume')"
     >
       已暂停
+    </button>
+
+    <button
+      type="button"
+      data-testid="popup-phrases-btn"
+      :title="phrasesHint || '快捷短语'"
+      class="p-1.5 rounded-lg text-neutral-500 hover:text-amber-600 dark:hover:text-amber-400 hover:bg-black/5 dark:hover:bg-white/10 transition-colors"
+      @mousedown.prevent
+      @click="emit('openPhrases')"
+    >
+      <svg
+        class="w-3.5 h-3.5"
+        viewBox="0 0 16 16"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="1.5"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+      >
+        <path d="M9.2 1.8 3.6 9h4.1l-.9 5.2L12.4 7H8.3l.9-5.2Z" />
+      </svg>
     </button>
 
     <button

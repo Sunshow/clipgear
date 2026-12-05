@@ -406,7 +406,23 @@ func sendSyntheticCtrlV() {
 	)
 }
 
+func sendSyntheticReturn() {
+	seq := []keyboardInputRecord{
+		makeKeyInput(vkReturn, false),
+		makeKeyInput(vkReturn, true),
+	}
+	procSendInput.Call(
+		uintptr(len(seq)),
+		uintptr(unsafe.Pointer(&seq[0])),
+		unsafe.Sizeof(seq[0]),
+	)
+}
+
 func (a *Adapter) RestoreFocusAndPaste(simulatePaste bool) error {
+	return a.RestoreFocusAndPasteWithOptions(simulatePaste, false)
+}
+
+func (a *Adapter) RestoreFocusAndPasteWithOptions(simulatePaste bool, autoSubmit bool) error {
 	a.focusMu.Lock()
 	pasteToSettings := a.pasteTargetIsSettings && a.settingsOpen && a.settingsHwnd != 0
 	settingsHwnd := a.settingsHwnd
@@ -426,6 +442,10 @@ func (a *Adapter) RestoreFocusAndPaste(simulatePaste bool) error {
 		if simulatePaste {
 			time.Sleep(55 * time.Millisecond)
 			sendSyntheticCtrlV()
+			if autoSubmit {
+				time.Sleep(45 * time.Millisecond)
+				sendSyntheticReturn()
+			}
 		}
 	}()
 	return nil

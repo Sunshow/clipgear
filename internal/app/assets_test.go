@@ -197,6 +197,11 @@ type mockWinCtrl struct {
 	lastNewShotSc    string
 	lastOldAwakeSc   string
 	lastNewAwakeSc   string
+	lastOldPhraseSc  string
+	lastNewPhraseSc  string
+	rebindPhraseErr  error
+	showPhrasesCount int
+	hidePhrasesCount int
 	saveFilePath     string
 	selectDirPath    string
 	saveDialogErr    error
@@ -207,6 +212,24 @@ func (m *mockWinCtrl) HidePopup() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.hideCount++
+}
+
+func (m *mockWinCtrl) ShowPhrasesPopup() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.showPhrasesCount++
+}
+
+func (m *mockWinCtrl) HidePhrasesPopup() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.hidePhrasesCount++
+}
+
+func (m *mockWinCtrl) TogglePhrasesPopup() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.showPhrasesCount++
 }
 
 func (m *mockWinCtrl) HideScreenshotOverlay() {
@@ -300,6 +323,14 @@ func (m *mockWinCtrl) RebindKeepAwakeShortcut(oldShortcut, newShortcut string) e
 	m.lastOldAwakeSc = oldShortcut
 	m.lastNewAwakeSc = newShortcut
 	return m.rebindKaErr
+}
+
+func (m *mockWinCtrl) RebindQuickPhraseShortcut(oldShortcut, newShortcut string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.lastOldPhraseSc = oldShortcut
+	m.lastNewPhraseSc = newShortcut
+	return m.rebindPhraseErr
 }
 
 func (m *mockWinCtrl) Quit() {

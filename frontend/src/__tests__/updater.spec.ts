@@ -234,8 +234,8 @@ describe('Version check and auto-update UI', () => {
     const wrapper = mount(SettingsView, { props: { api } })
     await flushPromises()
 
-    // Switch to About & Update tab (index 5)
-    await wrapper.findAll('aside nav button')[5].trigger('click')
+    // Switch to About & Update tab (index 6)
+    await wrapper.findAll('aside nav button')[6].trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('ClipGear v0.1.1')
 

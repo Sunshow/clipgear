@@ -18,6 +18,7 @@ import type {
   ClipItemSummary,
   KeepAwakeStatus,
   PasteMode,
+  PhraseGroup,
   SyncStatus,
   UpdateStatus,
 } from '../types/models'
@@ -31,6 +32,13 @@ const isWin = isWindowsPlatform()
 const state = useClipboardPopup(props.api)
 const searchBarRef = ref<InstanceType<typeof SearchBar> | null>(null)
 const contextMenu = ref<{ item: ClipItemSummary; x: number; y: number } | null>(null)
+const savePhraseModal = ref<{
+  item: ClipItemSummary
+  groups: PhraseGroup[]
+  groupId: string
+  slotNum: number
+  title: string
+} | null>(null)
 const syncStatus = ref<SyncStatus | null>(null)
 const updateStatus = ref<UpdateStatus | null>(null)
 const keepAwakeStatus = ref<KeepAwakeStatus>({ active: false, mode: 'display' })
@@ -48,6 +56,10 @@ const effectiveShortcuts = computed(() => withDefaultShortcuts(state.config.valu
 const plainPasteHintLabel = computed(() => {
   const formatted = formatShortcutDisplay(effectiveShortcuts.value.plainPasteShortcut, isWin)
   return formatted || (isWin ? 'Shift+Enter' : '⇧↩')
+})
+const phrasesHintLabel = computed(() => {
+  const formatted = formatShortcutDisplay(effectiveShortcuts.value.quickPhraseShortcut, isWin)
+  return formatted ? `快捷短语 (${formatted})` : '快捷短语'
 })
 const screenshotHintLabel = computed(() => {
   const formatted = formatShortcutDisplay(effectiveShortcuts.value.screenshotShortcut, isWin)
@@ -215,6 +227,53 @@ function openContextMenu(payload: { item: ClipItemSummary; x: number; y: number 
 
 function canSaveAsItem(item: { primaryType: string } | null | undefined): boolean {
   return item?.primaryType === 'file' || item?.primaryType === 'image'
+}
+
+function canSaveToPhraseItem(item: { primaryType: string } | null | undefined): boolean {
+  return Boolean(item && item.primaryType !== 'file' && item.primaryType !== 'image')
+}
+
+async function onContextSaveToPhrase(item: ClipItemSummary) {
+  closeContextMenu()
+  if (!props.api.listPhraseGroups || !props.api.saveClipItemToPhraseSlot) return
+  try {
+    const groups = await props.api.listPhraseGroups()
+    if (unmounted || !groups.length) return
+    const firstGrp = groups[0]
+    const firstEmpty = firstGrp.slots?.find((s) => !s.content?.trim())
+    savePhraseModal.value = {
+      item,
+      groups,
+      groupId: firstGrp.id,
+      slotNum: firstEmpty ? firstEmpty.slotNum : 1,
+      title: '',
+    }
+  } catch (err) {
+    reportError(err)
+  }
+}
+
+function onChangeSavePhraseGroup(nextGroupId: string) {
+  if (!savePhraseModal.value) return
+  savePhraseModal.value.groupId = nextGroupId
+  const grp = savePhraseModal.value.groups.find((g) => g.id === nextGroupId)
+  const firstEmpty = grp?.slots?.find((s) => !s.content?.trim())
+  savePhraseModal.value.slotNum = firstEmpty ? firstEmpty.slotNum : 1
+}
+
+let savingPhraseModal = false
+async function submitSavePhraseModal() {
+  const m = savePhraseModal.value
+  if (savingPhraseModal || !m || !props.api.saveClipItemToPhraseSlot) return
+  savingPhraseModal = true
+  try {
+    await props.api.saveClipItemToPhraseSlot(m.item.id, m.groupId, m.slotNum, m.title.trim())
+    savePhraseModal.value = null
+  } catch (err) {
+    reportError(err)
+  } finally {
+    savingPhraseModal = false
+  }
 }
 
 async function onContextPaste(itemId: string, mode: PasteMode) {
@@ -391,6 +450,12 @@ function onOpenSettings() {
   void props.api.openSettingsWindow().catch(reportError)
 }
 
+function onOpenPhrases() {
+  if (!props.api.showPhrasesPopup) return
+  searchBarRef.value?.blur()
+  void props.api.showPhrasesPopup().catch(reportError)
+}
+
 function onStartScreenshot() {
   if (!props.api.startScreenshot) return
   searchBarRef.value?.blur()
@@ -438,6 +503,14 @@ function pasteFromPreview(mode: PasteMode) {
 
 function onGlobalKeyDown(e: KeyboardEvent) {
   if (e.isComposing || e.keyCode === 229) {
+    return
+  }
+
+  if (savePhraseModal.value) {
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      savePhraseModal.value = null
+    }
     return
   }
 
@@ -678,6 +751,7 @@ onMounted(async () => {
     props.api.onEvent('popup:shown', (data: any) => {
       if (unmounted) return
       closeContextMenu()
+      savePhraseModal.value = null
       if (state.keyword.value === '') {
         searchBarRef.value?.blur()
       }
@@ -774,6 +848,7 @@ onUnmounted(() => {
       ref="searchBarRef"
       :model-value="state.keyword.value"
       :paused="Boolean(state.config.value?.pauseCapture)"
+      :phrases-hint="phrasesHintLabel"
       :screenshot-enabled="Boolean(state.config.value?.screenshotEnabled)"
       :screenshot-hint="screenshotHintLabel"
       :keep-awake-enabled="Boolean(state.config.value?.keepAwakeEnabled)"
@@ -781,6 +856,7 @@ onUnmounted(() => {
       :keep-awake-hint="keepAwakeHintLabel"
       @update:model-value="state.setKeywordDebounced"
       @resume="onResumeCapture"
+      @open-phrases="onOpenPhrases"
       @start-screenshot="onStartScreenshot"
       @toggle-keep-awake="onToggleKeepAwake"
       @open-settings="onOpenSettings"
@@ -962,6 +1038,15 @@ onUnmounted(() => {
       >
         {{ contextMenu.item.isPinned ? '取消置顶' : '置顶固定 📌' }}
       </button>
+      <button
+        v-if="canSaveToPhraseItem(contextMenu.item) && props.api.saveClipItemToPhraseSlot"
+        type="button"
+        data-testid="context-save-phrase"
+        class="w-full px-3 py-1.5 text-left hover:bg-blue-500 hover:text-white"
+        @click="onContextSaveToPhrase(contextMenu.item)"
+      >
+        存入快捷短语... ⚡
+      </button>
       <div v-if="state.collections.value.length" class="border-t border-black/8 dark:border-white/10 my-1 pt-1">
         <div class="px-3 py-0.5 text-[10px] text-neutral-400">收藏分组</div>
         <button
@@ -995,5 +1080,78 @@ onUnmounted(() => {
       @save-edit="onSaveEdit"
       @save-as="state.previewDetail.value && onContextSaveAs(state.previewDetail.value.id)"
     />
+
+    <!-- 存入快捷短语槽位选择弹窗 -->
+    <div
+      v-if="savePhraseModal"
+      data-testid="save-to-phrase-modal"
+      class="absolute inset-0 z-50 flex items-center justify-center bg-black/35 backdrop-blur-xs p-4"
+      @click.self="savePhraseModal = null"
+    >
+      <form
+        class="w-full max-w-[360px] p-3.5 rounded-xl shadow-xl border border-black/10 dark:border-white/15 bg-white dark:bg-neutral-850 bg-neutral-50 dark:bg-neutral-800 text-xs space-y-2.5"
+        @submit.prevent="submitSavePhraseModal"
+      >
+        <div class="font-semibold">存入快捷短语</div>
+        <div>
+          <label class="block text-[11px] text-neutral-500 mb-1">目标分组</label>
+          <select
+            :value="savePhraseModal.groupId"
+            data-testid="save-phrase-group-select"
+            class="w-full px-2.5 py-1.5 rounded-lg border border-black/15 dark:border-white/15 bg-white dark:bg-neutral-900"
+            @change="onChangeSavePhraseGroup(($event.target as HTMLSelectElement).value)"
+          >
+            <option v-for="g in savePhraseModal.groups" :key="g.id" :value="g.id">
+              {{ g.name }}
+            </option>
+          </select>
+        </div>
+        <div>
+          <label class="block text-[11px] text-neutral-500 mb-1">目标槽位 (1 ~ 0)</label>
+          <select
+            v-model.number="savePhraseModal.slotNum"
+            data-testid="save-phrase-slot-select"
+            class="w-full px-2.5 py-1.5 rounded-lg border border-black/15 dark:border-white/15 bg-white dark:bg-neutral-900"
+          >
+            <option
+              v-for="s in savePhraseModal.groups.find((g) => g.id === savePhraseModal?.groupId)?.slots ?? []"
+              :key="s.slotNum"
+              :value="s.slotNum"
+            >
+              [{{ s.slotNum === 10 ? '0' : s.slotNum }}]
+              {{ s.content.trim() ? `覆盖：${s.title || s.content.slice(0, 18)}` : '空槽位' }}
+            </option>
+          </select>
+        </div>
+        <div>
+          <label class="block text-[11px] text-neutral-500 mb-1">短标题（可选）</label>
+          <input
+            v-model="savePhraseModal.title"
+            data-testid="save-phrase-title-input"
+            type="text"
+            maxlength="32"
+            placeholder="例如：继续执行、分支审查"
+            class="w-full px-2.5 py-1.5 rounded-lg border border-black/15 dark:border-white/15 bg-white dark:bg-neutral-900 focus:outline-none focus:border-blue-500"
+          />
+        </div>
+        <div class="flex justify-end gap-2 pt-1">
+          <button
+            type="button"
+            class="px-3 py-1.5 rounded-lg bg-neutral-200 dark:bg-neutral-700"
+            @click="savePhraseModal = null"
+          >
+            取消
+          </button>
+          <button
+            type="submit"
+            data-testid="save-phrase-confirm-btn"
+            class="px-3 py-1.5 rounded-lg bg-blue-600 text-white font-medium"
+            @click.prevent="submitSavePhraseModal"
+          >
+            保存
+          </button>
+        </div>
+      </form>
+    </div>
   </div>
 </template>

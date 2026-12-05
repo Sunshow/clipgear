@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"runtime"
 	"strings"
 	stdsync "sync"
+	"sync/atomic"
 	"time"
 
 	"clipgear/internal/blob"
@@ -134,6 +136,15 @@ func WithBackoff(base, maxDur time.Duration) EngineOption {
 	}
 }
 
+// WithTargetOS 指定偏好设置同步使用的操作系统标识（默认 runtime.GOOS，供跨平台同步单测注入 darwin/windows）。
+func WithTargetOS(goos string) EngineOption {
+	return func(e *Engine) {
+		if trimmed := strings.TrimSpace(goos); trimmed != "" {
+			e.targetOS = trimmed
+		}
+	}
+}
+
 // Engine 为桌面端零知识端到端加密同步引擎核心实例。
 type Engine struct {
 	cfgMgr    config.Manager
@@ -143,12 +154,14 @@ type Engine struct {
 	clipboard platform.ClipboardProvider
 	events    history.EventEmitter
 
-	kdfParams      crypto.KDFParams
-	customHTTP     *http.Client
-	debounceWindow time.Duration
-	debounceMax    time.Duration
-	wsBaseBackoff  time.Duration
-	wsMaxBackoff   time.Duration
+	kdfParams         crypto.KDFParams
+	customHTTP        *http.Client
+	debounceWindow    time.Duration
+	debounceMax       time.Duration
+	wsBaseBackoff     time.Duration
+	wsMaxBackoff      time.Duration
+	targetOS          string
+	applyingRemoteCfg atomic.Bool
 
 	client       *APIClient
 	blobTransfer *BlobTransferManager
@@ -214,6 +227,7 @@ func NewEngine(
 		debounceMax:     defaultDebounceMax,
 		wsBaseBackoff:   defaultWSBaseBackoff,
 		wsMaxBackoff:    defaultWSMaxBackoff,
+		targetOS:        runtime.GOOS,
 		gen:             1,
 		state:           model.SyncStateDisabled,
 		rootCtx:         context.Background(),
@@ -242,7 +256,71 @@ func NewEngine(
 		e.snapshotSession,
 		e.updateQuotaMetrics,
 	)
+	if cfgMgr != nil {
+		e.unsubCfg = cfgMgr.Subscribe(func(oldCfg, newCfg config.AppConfig) {
+			e.handleConfigChanged(oldCfg, newCfg)
+		})
+	}
 	return e
+}
+
+func (e *Engine) effectiveOS() string {
+	if e.targetOS != "" {
+		return e.targetOS
+	}
+	return runtime.GOOS
+}
+
+func (e *Engine) handleConfigChanged(oldCfg, newCfg config.AppConfig) {
+	e.OnConfigChanged()
+	if e.applyingRemoteCfg.Load() || e.store == nil {
+		return
+	}
+
+	effOS := e.effectiveOS()
+	osKey := config.NormalizeSettingsOSKey(effOS)
+	nowMs := time.Now().UnixMilli()
+
+	if !config.EqualSyncedSettingsForOS(oldCfg, newCfg, effOS) {
+		common, osPart := newCfg.ExtractSyncedSettings(effOS)
+		if err := e.store.RecordLocalSettingsChange(context.Background(), osKey, common, osPart, newCfg.SyncSettingsEnabled, nowMs); err == nil && newCfg.SyncSettingsEnabled {
+			e.NotifyLocalChange()
+		}
+		return
+	}
+
+	if !oldCfg.SyncSettingsEnabled && newCfg.SyncSettingsEnabled {
+		stored, storedTs, err := e.store.GetStoredUserSettings(context.Background())
+		if err == nil && stored != nil && storedTs > 0 {
+			// 若本地已有缓存的偏好设置快照（例如禁用期间远端拉下或本地曾改过），对齐应用并确保待推项唤醒
+			e.applyRemoteUserSettings(*stored)
+			common, osPart := e.cfgMgr.Get().ExtractSyncedSettings(effOS)
+			_ = e.store.SeedInitialSettingsIfUnset(context.Background(), osKey, common, osPart, true, nowMs)
+			e.NotifyLocalChange()
+			return
+		}
+		common, osPart := newCfg.ExtractSyncedSettings(effOS)
+		if err := e.store.SeedInitialSettingsIfUnset(context.Background(), osKey, common, osPart, true, nowMs); err == nil {
+			e.NotifyLocalChange()
+		}
+	}
+}
+
+func (e *Engine) applyRemoteUserSettings(p syncproto.UserSettingsPayload) {
+	if e.cfgMgr == nil {
+		return
+	}
+	cfg := e.cfgMgr.Get()
+	if !cfg.SyncSettingsEnabled {
+		return
+	}
+	e.applyingRemoteCfg.Store(true)
+	defer e.applyingRemoteCfg.Store(false)
+	effOS := e.effectiveOS()
+	_, _ = e.cfgMgr.Update(func(c *config.AppConfig) error {
+		c.ApplySyncedSettings(p, effOS)
+		return nil
+	})
 }
 
 // Start 恢复已持久化的同步会话并启动单飞协调主循环、WebSocket 守卫与后台低优预取器。
@@ -270,9 +348,11 @@ func (e *Engine) Start(ctx context.Context) {
 	e.client.setBaseContext(rootCtx)
 	e.restorePersistedSession(rootCtx)
 
-	e.unsubCfg = e.cfgMgr.Subscribe(func(_, _ config.AppConfig) {
-		e.OnConfigChanged()
-	})
+	if e.unsubCfg == nil && e.cfgMgr != nil {
+		e.unsubCfg = e.cfgMgr.Subscribe(func(oldCfg, newCfg config.AppConfig) {
+			e.handleConfigChanged(oldCfg, newCfg)
+		})
+	}
 
 	e.blobTransfer.start(rootCtx)
 
@@ -1023,9 +1103,15 @@ func (e *Engine) InitVault(ctx context.Context, syncPassphrase string) (*model.S
 	}
 
 	e.cycleMu.Lock()
-	if err := e.store.BindSyncAccount(ctx, sess.serverURL, sess.userID, sess.username, sess.deviceID, meta.VaultEpoch, time.Now().UnixMilli()); err != nil {
+	initNowMs := time.Now().UnixMilli()
+	if err := e.store.BindSyncAccount(ctx, sess.serverURL, sess.userID, sess.username, sess.deviceID, meta.VaultEpoch, initNowMs); err != nil {
 		e.cycleMu.Unlock()
 		return nil, err
+	}
+	if curCfg := e.cfgMgr.Get(); curCfg.SyncSettingsEnabled {
+		effOS := e.effectiveOS()
+		common, osPart := curCfg.ExtractSyncedSettings(effOS)
+		_ = e.store.SeedInitialSettingsIfUnset(ctx, config.NormalizeSettingsOSKey(effOS), common, osPart, true, 1)
 	}
 	authSnap := e.client.snapshotAuth()
 	if err := e.saveVaultCredential(sess.serverURL, sess.userID, authSnap.refreshToken, base64.StdEncoding.EncodeToString(vaultKey), meta.VaultEpoch); err != nil {
@@ -1269,9 +1355,15 @@ func (e *Engine) ResetVault(ctx context.Context, newPassphrase string) (*model.S
 		return nil, err
 	}
 
-	if err := e.store.ResetForNewVaultEpoch(ctx, resetMeta.VaultEpoch, time.Now().UnixMilli()); err != nil {
+	resetNowMs := time.Now().UnixMilli()
+	if err := e.store.ResetForNewVaultEpoch(ctx, resetMeta.VaultEpoch, resetNowMs); err != nil {
 		e.cycleMu.Unlock()
 		return nil, err
+	}
+	if curCfg := e.cfgMgr.Get(); curCfg.SyncSettingsEnabled {
+		effOS := e.effectiveOS()
+		common, osPart := curCfg.ExtractSyncedSettings(effOS)
+		_ = e.store.SeedInitialSettingsIfUnset(ctx, config.NormalizeSettingsOSKey(effOS), common, osPart, true, 1)
 	}
 
 	authSnap := e.client.snapshotAuth()

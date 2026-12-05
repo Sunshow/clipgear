@@ -267,9 +267,29 @@ type InputSourceInfo struct {
 const (
 	KeepAwakeModeDisplay = "display"
 	KeepAwakeModeSystem  = "system"
+
+	DefaultPhraseGroupID = "default"
+	PhraseSlotCount      = 10
 )
 
 type KeepAwakeStatus struct {
 	Active bool   `json:"active"`
 	Mode   string `json:"mode"`
+}
+
+type PhraseSlot struct {
+	GroupID   string `json:"groupId"`
+	SlotNum   int    `json:"slotNum"`
+	Title     string `json:"title"`
+	Content   string `json:"content"`
+	UpdatedAt int64  `json:"updatedAt"`
+}
+
+type PhraseGroup struct {
+	ID        string       `json:"id"`
+	Name      string       `json:"name"`
+	SortOrder int          `json:"sortOrder"`
+	Slots     []PhraseSlot `json:"slots"`
+	CreatedAt int64        `json:"createdAt"`
+	UpdatedAt int64        `json:"updatedAt"`
 }

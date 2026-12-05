@@ -51,14 +51,17 @@ type SyncBinding struct {
 }
 
 type OutboxCandidate struct {
-	Seq         int64
-	EntityType  string
-	EntityID    string
-	UpdatedAt   int64
-	DeletedAt   *int64
-	ClipPayload *syncproto.ClipItemPayload
-	ColPayload  *syncproto.CollectionPayload
-	LinkPayload *syncproto.CollectionItemPayload
+	Seq                int64
+	EntityType         string
+	EntityID           string
+	UpdatedAt          int64
+	DeletedAt          *int64
+	ClipPayload        *syncproto.ClipItemPayload
+	ColPayload         *syncproto.CollectionPayload
+	LinkPayload        *syncproto.CollectionItemPayload
+	PhraseGroupPayload *syncproto.PhraseGroupPayload
+	PhraseSlotPayload  *syncproto.PhraseSlotPayload
+	SettingsPayload    *syncproto.UserSettingsPayload
 }
 
 type RemoteDecodedEntity struct {
@@ -71,6 +74,9 @@ type RemoteDecodedEntity struct {
 	Clip            *syncproto.ClipItemPayload
 	Col             *syncproto.CollectionPayload
 	Link            *syncproto.CollectionItemPayload
+	PhraseGroup     *syncproto.PhraseGroupPayload
+	PhraseSlot      *syncproto.PhraseSlotPayload
+	Settings        *syncproto.UserSettingsPayload
 }
 
 type RemoteBatchInput struct {
@@ -105,6 +111,8 @@ type RelayCandidate struct {
 
 type ApplyRemoteResult struct {
 	Changed           bool
+	PhrasesChanged    bool
+	AppliedSettings   *syncproto.UserSettingsPayload
 	Thumbs            []PendingThumbDownload
 	Prefetches        []PendingBlobPrefetch
 	SyncedFileItemIDs []string
@@ -129,6 +137,19 @@ type Store interface {
 	DeleteCollection(ctx context.Context, id string, nowMs int64) error
 	SetItemCollections(ctx context.Context, itemID string, collectionIDs []string, nowMs int64) error
 
+	ListPhraseGroups(ctx context.Context) ([]model.PhraseGroup, error)
+	CreatePhraseGroup(ctx context.Context, id, name string, nowMs int64) (*model.PhraseGroup, error)
+	RenamePhraseGroup(ctx context.Context, id, name string, nowMs int64) error
+	ReorderPhraseGroups(ctx context.Context, orderedIDs []string, nowMs int64) error
+	DeletePhraseGroup(ctx context.Context, id string, nowMs int64) error
+	UpsertPhraseSlot(ctx context.Context, groupID string, slotNum int, title, content string, nowMs int64) (*model.PhraseSlot, error)
+	ClearPhraseSlot(ctx context.Context, groupID string, slotNum int, nowMs int64) error
+	SwapPhraseSlots(ctx context.Context, groupID string, slotA, slotB int, nowMs int64) error
+
+	RecordLocalSettingsChange(ctx context.Context, osKey string, common syncproto.CommonSyncedSettings, osPart syncproto.OSSpecificSettings, enqueueIfBound bool, nowMs int64) error
+	SeedInitialSettingsIfUnset(ctx context.Context, osKey string, common syncproto.CommonSyncedSettings, osPart syncproto.OSSpecificSettings, enqueueIfBound bool, nowMs int64) error
+	GetStoredUserSettings(ctx context.Context) (*syncproto.UserSettingsPayload, int64, error)
+
 	BindSyncAccount(ctx context.Context, serverURL, userID, username, deviceID string, epoch int, nowMs int64) error
 	GetSyncBinding(ctx context.Context) (*SyncBinding, error)
 	ClearSyncBinding(ctx context.Context) error
@@ -144,6 +165,7 @@ type Store interface {
 	UnmarkBlobsSynced(ctx context.Context, blobIDs []string) error
 	ApplyRemoteBatch(ctx context.Context, input RemoteBatchInput) (*ApplyRemoteResult, error)
 	FinalizeSnapshotReconciliation(ctx context.Context, prevLastSyncAt int64, aliveClipIDs, aliveColIDs, aliveLinkIDs map[string]struct{}, nowMs int64) (changed bool, err error)
+	FinalizePhraseSnapshotReconciliation(ctx context.Context, prevLastSyncAt int64, aliveGroupIDs, aliveSlotIDs map[string]struct{}, nowMs int64) (changed bool, err error)
 
 	ListRecentSourceApps(ctx context.Context, limit int) ([]model.SourceAppSummary, error)
 	GetStorageStats(ctx context.Context) (*model.StorageStats, error)

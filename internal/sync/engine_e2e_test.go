@@ -413,7 +413,7 @@ func (b *clientEventBus) Emit(eventName string, payload any) {
 	ctrl := b.ctrl
 	b.mu.Unlock()
 
-	if eventName == "clip:changed" && ctrl != nil {
+	if (eventName == "clip:changed" || eventName == "phrases:changed") && ctrl != nil {
 		if m, ok := payload.(map[string]any); ok {
 			reason, _ := m["reason"].(string)
 			if reason == "synced" || reason == "remote_thumb_ready" || reason == "remote_blob_ready" {
@@ -441,7 +441,7 @@ type desktopTestClient struct {
 	cancel    context.CancelFunc
 }
 
-func newDesktopTestClient(t *testing.T, name, deviceID string) *desktopTestClient {
+func newDesktopTestClient(t *testing.T, name, deviceID string, extraOpts ...gosync.EngineOption) *desktopTestClient {
 	t.Helper()
 
 	rootDir := filepath.Join(t.TempDir(), name)
@@ -477,6 +477,13 @@ func newDesktopTestClient(t *testing.T, name, deviceID string) *desktopTestClien
 	histSvc := history.NewService(cfgMgr, st, blobMgr, clip, mockPlat, mockPlat, bus)
 
 	gate := newNetGate()
+	engineOpts := []gosync.EngineOption{
+		gosync.WithKDFParams(crypto.FastTestKDFParams),
+		gosync.WithHTTPClient(gate.newHTTPClient()),
+		gosync.WithDebounce(60*time.Millisecond, 250*time.Millisecond),
+		gosync.WithBackoff(80*time.Millisecond, 400*time.Millisecond),
+	}
+	engineOpts = append(engineOpts, extraOpts...)
 	engine := gosync.NewEngine(
 		cfgMgr,
 		st,
@@ -484,10 +491,7 @@ func newDesktopTestClient(t *testing.T, name, deviceID string) *desktopTestClien
 		mockPlat,
 		clip,
 		bus,
-		gosync.WithKDFParams(crypto.FastTestKDFParams),
-		gosync.WithHTTPClient(gate.newHTTPClient()),
-		gosync.WithDebounce(60*time.Millisecond, 250*time.Millisecond),
-		gosync.WithBackoff(80*time.Millisecond, 400*time.Millisecond),
+		engineOpts...,
 	)
 	blobMgr.SetRemoteProvider(engine)
 	bus.SetController(engine)
@@ -2360,5 +2364,145 @@ func TestSyncE2E_FileSync_PrefetchRelay_PrivacyStrip_AndOnDemandPaste(t *testing
 	pastedClip, ok := clientB.clipboard.LastWritten()
 	if !ok || len(pastedClip.FileURLs) != 1 || filepath.Base(pastedClip.FileURLs[0]) != "lazy-spec.pdf" {
 		t.Fatalf("expected staged lazy-spec.pdf written to clipboard on B, got %+v", pastedClip)
+	}
+}
+
+func TestSyncE2E_QuickPhrases_And_CrossOSSettingsSync(t *testing.T) {
+	srv := newSyncTestServer(t)
+	macPeer := newDesktopTestClient(t, "mac-peer", "dev-mac-1", gosync.WithTargetOS("darwin"))
+	winPeer := newDesktopTestClient(t, "win-peer", "dev-win-1", gosync.WithTargetOS("windows"))
+
+	// 初始化 winPeer 为 Windows 默认快捷键以模拟真实 Windows 客户端
+	if _, err := winPeer.cfgMgr.Update(func(c *config.AppConfig) error {
+		defWin := config.DefaultConfigForOS("windows")
+		c.GlobalShortcut = defWin.GlobalShortcut
+		c.QuickPhraseShortcut = defWin.QuickPhraseShortcut
+		c.PlainPasteShortcut = defWin.PlainPasteShortcut
+		c.PrevTabShortcut = defWin.PrevTabShortcut
+		c.NextTabShortcut = defWin.NextTabShortcut
+		return nil
+	}); err != nil {
+		t.Fatalf("init winPeer defaults: %v", err)
+	}
+	// 清空初始化测试固件产生的本地修改标记，模拟全新安装的 Windows 客户端登录
+	_ = winPeer.store.ResetLocalDataForAccountSwitch(context.Background())
+	_, _ = winPeer.cfgMgr.Update(func(c *config.AppConfig) error {
+		c.DeviceID = "dev-win-1"
+		c.DeviceName = "Win Workstation"
+		c.LaunchAtLogin = true // 本机独有状态，不应被远端覆盖
+		return nil
+	})
+
+	ctx := context.Background()
+
+	// 1. Mac 端修改通用主题、Mac 专属快捷键，并创建快捷短语分组与槽位
+	if _, err := macPeer.cfgMgr.Update(func(c *config.AppConfig) error {
+		c.Theme = "dark"
+		c.PopupPosition = "cursor"
+		c.QuickPhraseShortcut = "Shift+Super+J"
+		c.LaunchAtLogin = false
+		return nil
+	}); err != nil {
+		t.Fatalf("update macPeer config: %v", err)
+	}
+	grp, err := macPeer.store.CreatePhraseGroup(ctx, "grp-vibe", "Vibe Prompts", 0)
+	if err != nil {
+		t.Fatalf("CreatePhraseGroup on mac: %v", err)
+	}
+	if _, err := macPeer.store.UpsertPhraseSlot(ctx, grp.ID, 1, "继续执行", "继续，跑一下单测", 0); err != nil {
+		t.Fatalf("UpsertPhraseSlot(1) on mac: %v", err)
+	}
+	if _, err := macPeer.store.UpsertPhraseSlot(ctx, grp.ID, 10, "提交代码", "生成中文 commit message 并提交", 0); err != nil {
+		t.Fatalf("UpsertPhraseSlot(10) on mac: %v", err)
+	}
+
+	if _, err := macPeer.engine.Register(ctx, model.SyncAuthInput{
+		ServerURL:  srv.httpSrv.URL,
+		Username:   "vibeuser",
+		Password:   "vibe-pass-123456",
+		DeviceName: "MacBook Pro",
+	}); err != nil {
+		t.Fatalf("Register macPeer: %v", err)
+	}
+	if _, err := macPeer.engine.InitVault(ctx, "vibe-vault-key-999"); err != nil {
+		t.Fatalf("InitVault macPeer: %v", err)
+	}
+
+	if _, err := winPeer.engine.Login(ctx, model.SyncAuthInput{
+		ServerURL:  srv.httpSrv.URL,
+		Username:   "vibeuser",
+		Password:   "vibe-pass-123456",
+		DeviceName: "Win Workstation",
+	}); err != nil {
+		t.Fatalf("Login winPeer: %v", err)
+	}
+	if _, err := winPeer.engine.UnlockVault(ctx, "vibe-vault-key-999"); err != nil {
+		t.Fatalf("UnlockVault winPeer: %v", err)
+	}
+
+	// 2. 验证 Windows 收到快捷短语分组/槽位与通用设置，但保留 Windows 快捷键及本机 LaunchAtLogin
+	waitForCondition(t, 5*time.Second, "winPeer receives phrases and common settings without clobbering Win shortcuts", func() bool {
+		wCfg := winPeer.cfgMgr.Get()
+		if wCfg.Theme != "dark" || wCfg.PopupPosition != "cursor" {
+			return false
+		}
+		groups, gErr := winPeer.store.ListPhraseGroups(ctx)
+		if gErr != nil || len(groups) != 1 || groups[0].ID != "grp-vibe" {
+			return false
+		}
+		return groups[0].Slots[0].Title == "继续执行" && groups[0].Slots[9].Title == "提交代码"
+	})
+
+	wCfg := winPeer.cfgMgr.Get()
+	if wCfg.GlobalShortcut != "Alt+Shift+V" || wCfg.QuickPhraseShortcut != "Alt+Shift+K" {
+		t.Fatalf("expected Windows shortcuts preserved, got global=%q phrase=%q", wCfg.GlobalShortcut, wCfg.QuickPhraseShortcut)
+	}
+	if !wCfg.LaunchAtLogin {
+		t.Fatalf("expected local LaunchAtLogin=true preserved on winPeer")
+	}
+
+	// 3. 双端离线并发编辑同一分组的不同槽位（Mac 改槽位 2，Win 改槽位 3 + 自定义 Win 快捷键），恢复网络后无损合并
+	macPeer.gate.SetOffline(true)
+	winPeer.gate.SetOffline(true)
+
+	if _, err := macPeer.store.UpsertPhraseSlot(ctx, "grp-vibe", 2, "先出方案", "先给方案不要写代码", 0); err != nil {
+		t.Fatalf("mac offline slot 2: %v", err)
+	}
+	macPeer.bus.Emit("phrases:changed", map[string]any{"reason": "updated"})
+
+	if _, err := winPeer.store.UpsertPhraseSlot(ctx, "grp-vibe", 3, "查Diff", "检查当前 git diff", 0); err != nil {
+		t.Fatalf("win offline slot 3: %v", err)
+	}
+	winPeer.bus.Emit("phrases:changed", map[string]any{"reason": "updated"})
+	if _, err := winPeer.cfgMgr.Update(func(c *config.AppConfig) error {
+		c.QuickPhraseShortcut = "Alt+Shift+P"
+		return nil
+	}); err != nil {
+		t.Fatalf("win update shortcut: %v", err)
+	}
+
+	macPeer.gate.SetOffline(false)
+	winPeer.gate.SetOffline(false)
+	_, _ = macPeer.engine.TriggerSyncNow(ctx)
+	_, _ = winPeer.engine.TriggerSyncNow(ctx)
+	_, _ = macPeer.engine.TriggerSyncNow(ctx)
+
+	waitForCondition(t, 5*time.Second, "concurrent phrase slots merged on both peers and OS shortcuts remain isolated", func() bool {
+		mGroups, _ := macPeer.store.ListPhraseGroups(ctx)
+		wGroups, _ := winPeer.store.ListPhraseGroups(ctx)
+		if len(mGroups) != 1 || len(wGroups) != 1 {
+			return false
+		}
+		return mGroups[0].Slots[1].Title == "先出方案" &&
+			mGroups[0].Slots[2].Title == "查Diff" &&
+			wGroups[0].Slots[1].Title == "先出方案" &&
+			wGroups[0].Slots[2].Title == "查Diff"
+	})
+
+	if macPeer.cfgMgr.Get().QuickPhraseShortcut != "Shift+Super+J" {
+		t.Fatalf("expected Mac shortcut preserved as Shift+Super+J, got %q", macPeer.cfgMgr.Get().QuickPhraseShortcut)
+	}
+	if winPeer.cfgMgr.Get().QuickPhraseShortcut != "Alt+Shift+P" {
+		t.Fatalf("expected Win shortcut preserved as Alt+Shift+P, got %q", winPeer.cfgMgr.Get().QuickPhraseShortcut)
 	}
 }

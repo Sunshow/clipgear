@@ -252,10 +252,18 @@ func (a *Adapter) IsControlPressed() bool {
 }
 
 func (a *Adapter) RestoreFocusAndPaste(simulateCmdV bool) error {
-	flag := 0
+	return a.RestoreFocusAndPasteWithOptions(simulateCmdV, false)
+}
+
+func (a *Adapter) RestoreFocusAndPasteWithOptions(simulateCmdV bool, autoSubmit bool) error {
+	pasteFlag := 0
 	if simulateCmdV {
-		flag = 1
+		pasteFlag = 1
 	}
-	C.cg_restore_focus_and_paste(C.int(flag))
+	submitFlag := 0
+	if autoSubmit {
+		submitFlag = 1
+	}
+	C.cg_restore_focus_and_paste_ex(C.int(pasteFlag), C.int(submitFlag))
 	return nil
 }

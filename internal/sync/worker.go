@@ -612,6 +612,24 @@ func decodeSyncEntities(sess sessionSnapshot, items []syncproto.SyncEntity) ([]s
 					return nil, fmt.Errorf("unmarshal collection_item %s: %w", ent.EntityID, err)
 				}
 				dec.Link = &p
+			case syncproto.EntityTypePhraseGroup:
+				var p syncproto.PhraseGroupPayload
+				if err := json.Unmarshal(plainJSON, &p); err != nil {
+					return nil, fmt.Errorf("unmarshal phrase_group %s: %w", ent.EntityID, err)
+				}
+				dec.PhraseGroup = &p
+			case syncproto.EntityTypePhraseSlot:
+				var p syncproto.PhraseSlotPayload
+				if err := json.Unmarshal(plainJSON, &p); err != nil {
+					return nil, fmt.Errorf("unmarshal phrase_slot %s: %w", ent.EntityID, err)
+				}
+				dec.PhraseSlot = &p
+			case syncproto.EntityTypeUserSettings:
+				var p syncproto.UserSettingsPayload
+				if err := json.Unmarshal(plainJSON, &p); err != nil {
+					return nil, fmt.Errorf("unmarshal user_settings %s: %w", ent.EntityID, err)
+				}
+				dec.Settings = &p
 			}
 		}
 		out = append(out, dec)
@@ -646,6 +664,8 @@ func (e *Engine) runPull(ctx context.Context, sess sessionSnapshot) error {
 
 	var (
 		anyChanged        bool
+		anyPhrasesChanged bool
+		latestSettings    *syncproto.UserSettingsPayload
 		allThumbs         []store.PendingThumbDownload
 		allPrefetch       []store.PendingBlobPrefetch
 		allSyncedFileItem []string
@@ -671,12 +691,18 @@ func (e *Engine) runPull(ctx context.Context, sess sessionSnapshot) error {
 
 		if resp.ResetRequired {
 			isSnapshot = true
-			snapChanged, snapThumbs, snapPrefetch, snapFileItems, finalSeq, snapErr := e.runSnapshotReconciliation(ctx, sess, prevLastSyncAt)
+			snapChanged, snapPhrasesChanged, snapSettings, snapThumbs, snapPrefetch, snapFileItems, finalSeq, snapErr := e.runSnapshotReconciliation(ctx, sess, prevLastSyncAt)
 			if snapErr != nil {
 				return snapErr
 			}
 			if snapChanged {
 				anyChanged = true
+			}
+			if snapPhrasesChanged {
+				anyPhrasesChanged = true
+			}
+			if snapSettings != nil {
+				latestSettings = snapSettings
 			}
 			allThumbs = append(allThumbs, snapThumbs...)
 			allPrefetch = append(allPrefetch, snapPrefetch...)
@@ -701,6 +727,12 @@ func (e *Engine) runPull(ctx context.Context, sess sessionSnapshot) error {
 			}
 			if batchRes.Changed {
 				anyChanged = true
+			}
+			if batchRes.PhrasesChanged {
+				anyPhrasesChanged = true
+			}
+			if batchRes.AppliedSettings != nil {
+				latestSettings = batchRes.AppliedSettings
 			}
 			allThumbs = append(allThumbs, batchRes.Thumbs...)
 			allPrefetch = append(allPrefetch, batchRes.Prefetches...)
@@ -732,6 +764,14 @@ func (e *Engine) runPull(ctx context.Context, sess sessionSnapshot) error {
 			"itemId": "",
 		})
 	}
+	if anyPhrasesChanged && e.events != nil {
+		e.events.Emit("phrases:changed", map[string]any{
+			"reason": "synced",
+		})
+	}
+	if latestSettings != nil {
+		e.applyRemoteUserSettings(*latestSettings)
+	}
 
 	// 始终走 DownloadThumbnails：当无新增且无前序遗留项时 O(1) 内存返回；若有前序瞬断遗留缩略图则即便游标已推进也能自动补下自愈。
 	if thumbErr := e.blobTransfer.DownloadThumbnails(ctx, sess, allThumbs); thumbErr != nil {
@@ -755,19 +795,21 @@ func (e *Engine) runSnapshotReconciliation(
 	ctx context.Context,
 	sess sessionSnapshot,
 	prevLastSyncAt int64,
-) (changed bool, thumbs []store.PendingThumbDownload, prefetches []store.PendingBlobPrefetch, fileItemIDs []string, finalSeq int64, err error) {
+) (changed bool, phrasesChanged bool, appliedSettings *syncproto.UserSettingsPayload, thumbs []store.PendingThumbDownload, prefetches []store.PendingBlobPrefetch, fileItemIDs []string, finalSeq int64, err error) {
 	aliveClipIDs := make(map[string]struct{})
 	aliveColIDs := make(map[string]struct{})
 	aliveLinkIDs := make(map[string]struct{})
+	alivePhraseGroupIDs := make(map[string]struct{})
+	alivePhraseSlotIDs := make(map[string]struct{})
 
 	afterSeq := int64(0)
 	for {
 		if ctx.Err() != nil || e.currentGen() != sess.gen {
-			return false, nil, nil, nil, 0, context.Canceled
+			return false, false, nil, nil, nil, nil, 0, context.Canceled
 		}
 		pageResp, pullErr := e.client.PullChanges(ctx, sess.gen, sess.vaultEpoch, afterSeq, syncproto.DefaultPullLimit, "")
 		if pullErr != nil {
-			return false, nil, nil, nil, 0, pullErr
+			return false, false, nil, nil, nil, nil, 0, pullErr
 		}
 		e.updateQuotaMetrics(sess.gen, pageResp.UsedBytes, pageResp.QuotaBytes)
 
@@ -782,13 +824,17 @@ func (e *Engine) runSnapshotReconciliation(
 				aliveColIDs[ent.EntityID] = struct{}{}
 			case syncproto.EntityTypeCollectionItem:
 				aliveLinkIDs[ent.EntityID] = struct{}{}
+			case syncproto.EntityTypePhraseGroup:
+				alivePhraseGroupIDs[ent.EntityID] = struct{}{}
+			case syncproto.EntityTypePhraseSlot:
+				alivePhraseSlotIDs[ent.EntityID] = struct{}{}
 			}
 		}
 
 		if len(pageResp.Items) > 0 {
 			decoded, decErr := decodeSyncEntities(sess, pageResp.Items)
 			if decErr != nil {
-				return false, nil, nil, nil, 0, decErr
+				return false, false, nil, nil, nil, nil, 0, decErr
 			}
 			batchRes, applyErr := e.store.ApplyRemoteBatch(ctx, store.RemoteBatchInput{
 				LocalDeviceID: sess.deviceID,
@@ -797,10 +843,16 @@ func (e *Engine) runSnapshotReconciliation(
 				Entities:      decoded,
 			})
 			if applyErr != nil {
-				return false, nil, nil, nil, 0, applyErr
+				return false, false, nil, nil, nil, nil, 0, applyErr
 			}
 			if batchRes.Changed {
 				changed = true
+			}
+			if batchRes.PhrasesChanged {
+				phrasesChanged = true
+			}
+			if batchRes.AppliedSettings != nil {
+				appliedSettings = batchRes.AppliedSettings
 			}
 			thumbs = append(thumbs, batchRes.Thumbs...)
 			prefetches = append(prefetches, batchRes.Prefetches...)
@@ -816,14 +868,21 @@ func (e *Engine) runSnapshotReconciliation(
 	nowMs := time.Now().UnixMilli()
 	recChanged, recErr := e.store.FinalizeSnapshotReconciliation(ctx, prevLastSyncAt, aliveClipIDs, aliveColIDs, aliveLinkIDs, nowMs)
 	if recErr != nil {
-		return false, nil, nil, nil, 0, recErr
+		return false, false, nil, nil, nil, nil, 0, recErr
 	}
 	if recChanged {
 		changed = true
 	}
+	recPhrasesChanged, recPErr := e.store.FinalizePhraseSnapshotReconciliation(ctx, prevLastSyncAt, alivePhraseGroupIDs, alivePhraseSlotIDs, nowMs)
+	if recPErr != nil {
+		return false, false, nil, nil, nil, nil, 0, recPErr
+	}
+	if recPhrasesChanged {
+		phrasesChanged = true
+	}
 
 	if err := e.store.SetSyncCursor(ctx, afterSeq, nowMs, true); err != nil {
-		return false, nil, nil, nil, 0, err
+		return false, false, nil, nil, nil, nil, 0, err
 	}
 	e.mu.Lock()
 	if e.gen == sess.gen {
@@ -832,7 +891,7 @@ func (e *Engine) runSnapshotReconciliation(
 	}
 	e.mu.Unlock()
 
-	return changed, thumbs, prefetches, fileItemIDs, afterSeq, nil
+	return changed, phrasesChanged, appliedSettings, thumbs, prefetches, fileItemIDs, afterSeq, nil
 }
 
 // maybeRelayClipboard 严格校验设计规范 6.5 节五重触发条件，满足时以 markSelfWrite=true 写入本机系统剪贴板。
@@ -1117,6 +1176,27 @@ func (e *Engine) runPush(ctx context.Context, sess sessionSnapshot) (deferredThu
 				}
 				plainJSON, mErr = json.Marshal(cand.LinkPayload)
 
+			case syncproto.EntityTypePhraseGroup:
+				if cand.PhraseGroupPayload == nil {
+					_ = e.store.AckOutboxItem(ctx, cand.Seq, cand.EntityType, cand.EntityID)
+					continue
+				}
+				plainJSON, mErr = json.Marshal(cand.PhraseGroupPayload)
+
+			case syncproto.EntityTypePhraseSlot:
+				if cand.PhraseSlotPayload == nil {
+					_ = e.store.AckOutboxItem(ctx, cand.Seq, cand.EntityType, cand.EntityID)
+					continue
+				}
+				plainJSON, mErr = json.Marshal(cand.PhraseSlotPayload)
+
+			case syncproto.EntityTypeUserSettings:
+				if cand.SettingsPayload == nil {
+					_ = e.store.AckOutboxItem(ctx, cand.Seq, cand.EntityType, cand.EntityID)
+					continue
+				}
+				plainJSON, mErr = json.Marshal(cand.SettingsPayload)
+
 			default:
 				_ = e.store.AckOutboxItem(ctx, cand.Seq, cand.EntityType, cand.EntityID)
 				continue
@@ -1210,6 +1290,14 @@ func (e *Engine) runPush(ctx context.Context, sess sessionSnapshot) (deferredThu
 					"reason": "synced",
 					"itemId": "",
 				})
+			}
+			if cfRes.PhrasesChanged && e.events != nil {
+				e.events.Emit("phrases:changed", map[string]any{
+					"reason": "synced",
+				})
+			}
+			if cfRes.AppliedSettings != nil {
+				e.applyRemoteUserSettings(*cfRes.AppliedSettings)
 			}
 			if len(cfRes.Thumbs) > 0 {
 				if err := e.blobTransfer.DownloadThumbnails(ctx, sess, cfRes.Thumbs); err != nil {

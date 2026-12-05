@@ -29,12 +29,7 @@ func isValidBlobKind(kind string) bool {
 }
 
 func isValidEntityType(entityType string) bool {
-	switch entityType {
-	case syncproto.EntityTypeClipItem, syncproto.EntityTypeCollection, syncproto.EntityTypeCollectionItem:
-		return true
-	default:
-		return false
-	}
+	return syncproto.IsValidEntityType(entityType)
 }
 
 func dedupeHexIDs(ids []string) []string {
@@ -288,6 +283,16 @@ func (s *Server) handleSyncPush(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusBadRequest, syncproto.ErrCodeBadRequest, "invalid collection_item composite entityId")
 				return
 			}
+		}
+		if it.EntityType == syncproto.EntityTypePhraseSlot {
+			if _, _, ok := syncproto.SplitPhraseSlotEntityID(it.EntityID); !ok {
+				writeError(w, http.StatusBadRequest, syncproto.ErrCodeBadRequest, "invalid phrase_slot composite entityId")
+				return
+			}
+		}
+		if it.EntityType == syncproto.EntityTypeUserSettings && it.EntityID != syncproto.UserSettingsEntityID {
+			writeError(w, http.StatusBadRequest, syncproto.ErrCodeBadRequest, "invalid user_settings entityId")
+			return
 		}
 		if it.DeletedAt != nil {
 			if *it.DeletedAt <= 0 {

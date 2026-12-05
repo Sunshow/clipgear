@@ -10,6 +10,8 @@ import type {
   ListQuery,
   ListResult,
   PasteMode,
+  PhraseGroup,
+  PhraseSlot,
   ScreenshotSelectionInput,
   ScreenshotSessionInfo,
   ScreenshotWindowLayerInfo,
@@ -87,6 +89,28 @@ export interface BackendAPI {
   getKeepAwakeStatus?(): Promise<KeepAwakeStatus>
   setKeepAwake?(active: boolean): Promise<KeepAwakeStatus>
   toggleKeepAwake?(): Promise<KeepAwakeStatus>
+  showPhrasesPopup?(): Promise<void>
+  hidePhrasesPopup?(): Promise<void>
+  listPhraseGroups?(): Promise<PhraseGroup[]>
+  createPhraseGroup?(name: string): Promise<PhraseGroup>
+  renamePhraseGroup?(id: string, name: string): Promise<void>
+  reorderPhraseGroups?(orderedIds: string[]): Promise<void>
+  deletePhraseGroup?(id: string): Promise<void>
+  upsertPhraseSlot?(
+    groupId: string,
+    slotNum: number,
+    title: string,
+    content: string,
+  ): Promise<PhraseSlot>
+  clearPhraseSlot?(groupId: string, slotNum: number): Promise<void>
+  swapPhraseSlots?(groupId: string, slotA: number, slotB: number): Promise<void>
+  saveClipItemToPhraseSlot?(
+    itemId: string,
+    groupId: string,
+    slotNum: number,
+    title: string,
+  ): Promise<PhraseSlot>
+  pastePhrase?(groupId: string, slotNum: number, autoSubmit: boolean): Promise<void>
   onEvent(name: string, cb: (data: any) => void): () => void
 }
 
@@ -158,5 +182,23 @@ export const defaultBackendAPI: BackendAPI = {
   getKeepAwakeStatus: () => Call.ByName(BINDING_PREFIX + 'GetKeepAwakeStatus'),
   setKeepAwake: (active) => Call.ByName(BINDING_PREFIX + 'SetKeepAwake', active),
   toggleKeepAwake: () => Call.ByName(BINDING_PREFIX + 'ToggleKeepAwake'),
+  showPhrasesPopup: () => Call.ByName(BINDING_PREFIX + 'ShowPhrasesPopup'),
+  hidePhrasesPopup: () => Call.ByName(BINDING_PREFIX + 'HidePhrasesPopup'),
+  listPhraseGroups: () => Call.ByName(BINDING_PREFIX + 'ListPhraseGroups'),
+  createPhraseGroup: (name) => Call.ByName(BINDING_PREFIX + 'CreatePhraseGroup', name),
+  renamePhraseGroup: (id, name) => Call.ByName(BINDING_PREFIX + 'RenamePhraseGroup', id, name),
+  reorderPhraseGroups: (orderedIds) =>
+    Call.ByName(BINDING_PREFIX + 'ReorderPhraseGroups', orderedIds),
+  deletePhraseGroup: (id) => Call.ByName(BINDING_PREFIX + 'DeletePhraseGroup', id),
+  upsertPhraseSlot: (groupId, slotNum, title, content) =>
+    Call.ByName(BINDING_PREFIX + 'UpsertPhraseSlot', groupId, slotNum, title, content),
+  clearPhraseSlot: (groupId, slotNum) =>
+    Call.ByName(BINDING_PREFIX + 'ClearPhraseSlot', groupId, slotNum),
+  swapPhraseSlots: (groupId, slotA, slotB) =>
+    Call.ByName(BINDING_PREFIX + 'SwapPhraseSlots', groupId, slotA, slotB),
+  saveClipItemToPhraseSlot: (itemId, groupId, slotNum, title) =>
+    Call.ByName(BINDING_PREFIX + 'SaveClipItemToPhraseSlot', itemId, groupId, slotNum, title),
+  pastePhrase: (groupId, slotNum, autoSubmit) =>
+    Call.ByName(BINDING_PREFIX + 'PastePhrase', groupId, slotNum, autoSubmit),
   onEvent: (name, cb) => Events.On(name, (ev: any) => cb(ev?.data ?? ev)),
 }

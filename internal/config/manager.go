@@ -14,13 +14,15 @@ import (
 	"time"
 
 	"clipgear/pkg/model"
+	"clipgear/pkg/syncproto"
 )
 
 type AppConfig struct {
-	GlobalShortcut      string   `json:"globalShortcut"`
-	PrevTabShortcut     string   `json:"prevTabShortcut"`
-	NextTabShortcut     string   `json:"nextTabShortcut"`
-	PlainPasteShortcut  string   `json:"plainPasteShortcut"`
+	GlobalShortcut        string   `json:"globalShortcut"`
+	QuickPhraseShortcut   string   `json:"quickPhraseShortcut"`
+	PrevTabShortcut       string   `json:"prevTabShortcut"`
+	NextTabShortcut       string   `json:"nextTabShortcut"`
+	PlainPasteShortcut    string   `json:"plainPasteShortcut"`
 	ScreenshotEnabled     bool     `json:"screenshotEnabled"`
 	ScreenshotShortcut    string   `json:"screenshotShortcut"`
 	KeepAwakeEnabled      bool     `json:"keepAwakeEnabled"`
@@ -29,16 +31,16 @@ type AppConfig struct {
 	ForcePopupInputSource bool     `json:"forcePopupInputSource"`
 	PopupInputSourceID    string   `json:"popupInputSourceId"`
 	PopupPosition         string   `json:"popupPosition"`
-	LaunchAtLogin       bool     `json:"launchAtLogin"`
-	MoveToTopOnPaste    bool     `json:"moveToTopOnPaste"`
-	Theme               string   `json:"theme"`
-	PauseCapture        bool     `json:"pauseCapture"`
-	RetentionDays       int      `json:"retentionDays"`
-	MaxItems            int      `json:"maxItems"`
-	MaxBlobSizeMB       int      `json:"maxBlobSizeMB"`
-	MaxTextSizeMB       int      `json:"maxTextSizeMB"`
-	IgnoreConcealed     bool     `json:"ignoreConcealed"`
-	IgnoredAppBundleIDs []string `json:"ignoredAppBundleIDs"`
+	LaunchAtLogin         bool     `json:"launchAtLogin"`
+	MoveToTopOnPaste      bool     `json:"moveToTopOnPaste"`
+	Theme                 string   `json:"theme"`
+	PauseCapture          bool     `json:"pauseCapture"`
+	RetentionDays         int      `json:"retentionDays"`
+	MaxItems              int      `json:"maxItems"`
+	MaxBlobSizeMB         int      `json:"maxBlobSizeMB"`
+	MaxTextSizeMB         int      `json:"maxTextSizeMB"`
+	IgnoreConcealed       bool     `json:"ignoreConcealed"`
+	IgnoredAppBundleIDs   []string `json:"ignoredAppBundleIDs"`
 	DeviceID              string   `json:"deviceId"`
 	SyncEnabled           bool     `json:"syncEnabled"`
 	SyncServerURL         string   `json:"syncServerUrl"`
@@ -50,6 +52,7 @@ type AppConfig struct {
 	SyncFilesEnabled      bool     `json:"syncFilesEnabled"`
 	MaxFileSyncSizeMB     int      `json:"maxFileSyncSizeMB"`
 	AutoPrefetchFileMaxMB int      `json:"autoPrefetchFileMaxMB"`
+	SyncSettingsEnabled   bool     `json:"syncSettingsEnabled"`
 	AutoCheckUpdates      bool     `json:"autoCheckUpdates"`
 }
 
@@ -64,21 +67,24 @@ func defaultDeviceName() string {
 
 func DefaultConfigForOS(goos string) AppConfig {
 	globalSc := "Shift+Super+V"
+	quickPhraseSc := "Shift+Super+K"
 	prevTabSc := "Shift+Super+["
 	nextTabSc := "Shift+Super+]"
 	plainPasteSc := "Super+Enter"
 	if goos == "windows" {
 		globalSc = "Alt+Shift+V"
+		quickPhraseSc = "Alt+Shift+K"
 		prevTabSc = "Ctrl+Shift+["
 		nextTabSc = "Ctrl+Shift+]"
 		plainPasteSc = "Ctrl+Enter"
 	}
 
 	return AppConfig{
-		GlobalShortcut:     globalSc,
-		PrevTabShortcut:    prevTabSc,
-		NextTabShortcut:    nextTabSc,
-		PlainPasteShortcut: plainPasteSc,
+		GlobalShortcut:        globalSc,
+		QuickPhraseShortcut:   quickPhraseSc,
+		PrevTabShortcut:       prevTabSc,
+		NextTabShortcut:       nextTabSc,
+		PlainPasteShortcut:    plainPasteSc,
 		ScreenshotEnabled:     false,
 		ScreenshotShortcut:    "",
 		KeepAwakeEnabled:      false,
@@ -87,15 +93,15 @@ func DefaultConfigForOS(goos string) AppConfig {
 		ForcePopupInputSource: false,
 		PopupInputSourceID:    "",
 		PopupPosition:         "tray",
-		LaunchAtLogin:      false,
-		MoveToTopOnPaste:   true,
-		Theme:              "system",
-		PauseCapture:       false,
-		RetentionDays:      0,
-		MaxItems:           0,
-		MaxBlobSizeMB:      50,
-		MaxTextSizeMB:      5,
-		IgnoreConcealed:    true,
+		LaunchAtLogin:         false,
+		MoveToTopOnPaste:      true,
+		Theme:                 "system",
+		PauseCapture:          false,
+		RetentionDays:         0,
+		MaxItems:              0,
+		MaxBlobSizeMB:         50,
+		MaxTextSizeMB:         5,
+		IgnoreConcealed:       true,
 		IgnoredAppBundleIDs: []string{
 			"com.apple.keychainaccess",
 			"com.1password.1password",
@@ -113,6 +119,7 @@ func DefaultConfigForOS(goos string) AppConfig {
 		SyncFilesEnabled:      true,
 		MaxFileSyncSizeMB:     20,
 		AutoPrefetchFileMaxMB: 10,
+		SyncSettingsEnabled:   true,
 		AutoCheckUpdates:      true,
 	}
 }
@@ -159,6 +166,16 @@ func NewFileManager(path string) (*FileManager, error) {
 	if err := json.Unmarshal(raw, &loaded); err != nil {
 		return nil, fmt.Errorf("parse config %s: %w", path, err)
 	}
+	var rawFields map[string]json.RawMessage
+	if json.Unmarshal(raw, &rawFields) == nil {
+		if _, hasQP := rawFields["quickPhraseShortcut"]; !hasQP && loaded.QuickPhraseShortcut != "" {
+			if strings.EqualFold(loaded.QuickPhraseShortcut, loaded.GlobalShortcut) ||
+				strings.EqualFold(loaded.QuickPhraseShortcut, loaded.ScreenshotShortcut) ||
+				strings.EqualFold(loaded.QuickPhraseShortcut, loaded.KeepAwakeShortcut) {
+				loaded.QuickPhraseShortcut = ""
+			}
+		}
+	}
 	normalizeConfig(&loaded)
 	m.cfg = loaded
 	if err := m.saveLocked(); err != nil {
@@ -169,6 +186,7 @@ func NewFileManager(path string) (*FileManager, error) {
 
 func normalizeConfig(c *AppConfig) {
 	c.GlobalShortcut = strings.TrimSpace(c.GlobalShortcut)
+	c.QuickPhraseShortcut = strings.TrimSpace(c.QuickPhraseShortcut)
 	c.PrevTabShortcut = strings.TrimSpace(c.PrevTabShortcut)
 	c.NextTabShortcut = strings.TrimSpace(c.NextTabShortcut)
 	c.PlainPasteShortcut = strings.TrimSpace(c.PlainPasteShortcut)
@@ -229,6 +247,115 @@ func normalizeConfig(c *AppConfig) {
 func cloneConfig(c AppConfig) AppConfig {
 	c.IgnoredAppBundleIDs = slices.Clone(c.IgnoredAppBundleIDs)
 	return c
+}
+
+func NormalizeSettingsOSKey(goos string) string {
+	if goos == "windows" {
+		return "windows"
+	}
+	return "darwin"
+}
+
+func (c AppConfig) ExtractSyncedSettings(goos string) (syncproto.CommonSyncedSettings, syncproto.OSSpecificSettings) {
+	norm := cloneConfig(c)
+	normalizeConfig(&norm)
+	common := syncproto.CommonSyncedSettings{
+		Theme:                 norm.Theme,
+		PopupPosition:         norm.PopupPosition,
+		MoveToTopOnPaste:      norm.MoveToTopOnPaste,
+		ScreenshotEnabled:     norm.ScreenshotEnabled,
+		KeepAwakeEnabled:      norm.KeepAwakeEnabled,
+		KeepAwakeMode:         norm.KeepAwakeMode,
+		RetentionDays:         norm.RetentionDays,
+		MaxItems:              norm.MaxItems,
+		MaxBlobSizeMB:         norm.MaxBlobSizeMB,
+		MaxTextSizeMB:         norm.MaxTextSizeMB,
+		IgnoreConcealed:       norm.IgnoreConcealed,
+		IgnoredAppBundleIDs:   slices.Clone(norm.IgnoredAppBundleIDs),
+		AutoRelayClipboard:    norm.AutoRelayClipboard,
+		AutoPrefetchMaxMB:     norm.AutoPrefetchMaxMB,
+		SyncFilesEnabled:      norm.SyncFilesEnabled,
+		MaxFileSyncSizeMB:     norm.MaxFileSyncSizeMB,
+		AutoPrefetchFileMaxMB: norm.AutoPrefetchFileMaxMB,
+		AutoCheckUpdates:      norm.AutoCheckUpdates,
+	}
+	osPart := syncproto.OSSpecificSettings{
+		GlobalShortcut:        norm.GlobalShortcut,
+		QuickPhraseShortcut:   norm.QuickPhraseShortcut,
+		ScreenshotShortcut:    norm.ScreenshotShortcut,
+		KeepAwakeShortcut:     norm.KeepAwakeShortcut,
+		PlainPasteShortcut:    norm.PlainPasteShortcut,
+		PrevTabShortcut:       norm.PrevTabShortcut,
+		NextTabShortcut:       norm.NextTabShortcut,
+		ForcePopupInputSource: norm.ForcePopupInputSource,
+		PopupInputSourceID:    norm.PopupInputSourceID,
+	}
+	return common, osPart
+}
+
+func EqualSyncedSettingsForOS(a, b AppConfig, goos string) bool {
+	ca, oa := a.ExtractSyncedSettings(goos)
+	cb, ob := b.ExtractSyncedSettings(goos)
+	if oa != ob {
+		return false
+	}
+	return ca.Theme == cb.Theme &&
+		ca.PopupPosition == cb.PopupPosition &&
+		ca.MoveToTopOnPaste == cb.MoveToTopOnPaste &&
+		ca.ScreenshotEnabled == cb.ScreenshotEnabled &&
+		ca.KeepAwakeEnabled == cb.KeepAwakeEnabled &&
+		ca.KeepAwakeMode == cb.KeepAwakeMode &&
+		ca.RetentionDays == cb.RetentionDays &&
+		ca.MaxItems == cb.MaxItems &&
+		ca.MaxBlobSizeMB == cb.MaxBlobSizeMB &&
+		ca.MaxTextSizeMB == cb.MaxTextSizeMB &&
+		ca.IgnoreConcealed == cb.IgnoreConcealed &&
+		slices.Equal(ca.IgnoredAppBundleIDs, cb.IgnoredAppBundleIDs) &&
+		ca.AutoRelayClipboard == cb.AutoRelayClipboard &&
+		ca.AutoPrefetchMaxMB == cb.AutoPrefetchMaxMB &&
+		ca.SyncFilesEnabled == cb.SyncFilesEnabled &&
+		ca.MaxFileSyncSizeMB == cb.MaxFileSyncSizeMB &&
+		ca.AutoPrefetchFileMaxMB == cb.AutoPrefetchFileMaxMB &&
+		ca.AutoCheckUpdates == cb.AutoCheckUpdates
+}
+
+func (c *AppConfig) ApplySyncedSettings(p syncproto.UserSettingsPayload, goos string) {
+	c.Theme = p.Common.Theme
+	c.PopupPosition = p.Common.PopupPosition
+	c.MoveToTopOnPaste = p.Common.MoveToTopOnPaste
+	c.ScreenshotEnabled = p.Common.ScreenshotEnabled
+	c.KeepAwakeEnabled = p.Common.KeepAwakeEnabled
+	c.KeepAwakeMode = p.Common.KeepAwakeMode
+	c.RetentionDays = p.Common.RetentionDays
+	c.MaxItems = p.Common.MaxItems
+	c.MaxBlobSizeMB = p.Common.MaxBlobSizeMB
+	c.MaxTextSizeMB = p.Common.MaxTextSizeMB
+	c.IgnoreConcealed = p.Common.IgnoreConcealed
+	if p.Common.IgnoredAppBundleIDs != nil {
+		c.IgnoredAppBundleIDs = slices.Clone(p.Common.IgnoredAppBundleIDs)
+	} else {
+		c.IgnoredAppBundleIDs = []string{}
+	}
+	c.AutoRelayClipboard = p.Common.AutoRelayClipboard
+	c.AutoPrefetchMaxMB = p.Common.AutoPrefetchMaxMB
+	c.SyncFilesEnabled = p.Common.SyncFilesEnabled
+	c.MaxFileSyncSizeMB = p.Common.MaxFileSyncSizeMB
+	c.AutoPrefetchFileMaxMB = p.Common.AutoPrefetchFileMaxMB
+	c.AutoCheckUpdates = p.Common.AutoCheckUpdates
+
+	osKey := NormalizeSettingsOSKey(goos)
+	if osPart, ok := p.ByOS[osKey]; ok {
+		c.GlobalShortcut = osPart.GlobalShortcut
+		c.QuickPhraseShortcut = osPart.QuickPhraseShortcut
+		c.ScreenshotShortcut = osPart.ScreenshotShortcut
+		c.KeepAwakeShortcut = osPart.KeepAwakeShortcut
+		c.PlainPasteShortcut = osPart.PlainPasteShortcut
+		c.PrevTabShortcut = osPart.PrevTabShortcut
+		c.NextTabShortcut = osPart.NextTabShortcut
+		c.ForcePopupInputSource = osPart.ForcePopupInputSource
+		c.PopupInputSourceID = osPart.PopupInputSourceID
+	}
+	normalizeConfig(c)
 }
 
 func (m *FileManager) Get() AppConfig {

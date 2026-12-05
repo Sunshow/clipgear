@@ -32,10 +32,12 @@ import (
 )
 
 const (
-	PopupWidth     = 420
-	PopupHeight    = 760
-	SettingsWidth  = 640
-	SettingsHeight = 480
+	PopupWidth         = 420
+	PopupHeight        = 760
+	PhrasesPopupWidth  = 420
+	PhrasesPopupHeight = 500
+	SettingsWidth      = 640
+	SettingsHeight     = 480
 )
 
 type DesktopApp struct {
@@ -56,9 +58,11 @@ type DesktopApp struct {
 
 	tray           *application.SystemTray
 	popupWin       *application.WebviewWindow
+	phrasesWin     *application.WebviewWindow
 	settingsWin    *application.WebviewWindow
 	screenshotWin  *application.WebviewWindow
 	showItem       *application.MenuItem
+	phrasesItem    *application.MenuItem
 	screenshotItem *application.MenuItem
 	keepAwakeItem  *application.MenuItem
 	pauseItem      *application.MenuItem
@@ -70,11 +74,16 @@ type DesktopApp struct {
 	quitStarted                 atomic.Bool
 	screenshotStarting          atomic.Bool
 	shortcutConflict            string
+	boundGlobalShortcut         string
+	boundQuickPhraseShortcut    string
+	boundScreenshotShortcut     string
+	boundKeepAwakeShortcut      string
 	pendingSettingsTab          string
 	savedPopupInputSource       string
 	settingsCentered            bool
 	contextMenuOpen             atomic.Bool
 	suppressBlurUntil           atomic.Int64
+	suppressPhrasesBlurUntil    atomic.Int64
 	suppressScreenshotBlurUntil atomic.Int64
 	lastBlurHideAt              atomic.Int64
 }
@@ -141,7 +150,7 @@ func (d *DesktopApp) Emit(eventName string, payload any) {
 	if d.shuttingDown.Load() {
 		return
 	}
-	if eventName == "clip:changed" {
+	if eventName == "clip:changed" || eventName == "phrases:changed" {
 		d.mu.Lock()
 		ctrl := d.syncCtrl
 		d.mu.Unlock()
@@ -447,6 +456,18 @@ func formatShowMenuLabel(sc string) string {
 	return formatShowMenuLabelForOS(runtime.GOOS, sc)
 }
 
+func formatPhrasesMenuLabelForOS(goos, sc string) string {
+	formatted := formatShortcutForOS(goos, sc)
+	if formatted == "" {
+		return "快捷短语"
+	}
+	return fmt.Sprintf("快捷短语 (%s)", formatted)
+}
+
+func formatPhrasesMenuLabel(sc string) string {
+	return formatPhrasesMenuLabelForOS(runtime.GOOS, sc)
+}
+
 func formatScreenshotMenuLabelForOS(goos, sc string) string {
 	formatted := formatShortcutForOS(goos, sc)
 	if formatted == "" {
@@ -594,6 +615,45 @@ func (d *DesktopApp) setupWindows() {
 		d.hidePopupOnBlur()
 	})
 
+	d.phrasesWin = d.wailsApp.Window.NewWithOptions(application.WebviewWindowOptions{
+		Name:             "phrases",
+		Title:            "ClipGear Quick Phrases",
+		Width:            PhrasesPopupWidth,
+		Height:           PhrasesPopupHeight,
+		Frameless:        true,
+		AlwaysOnTop:      true,
+		Hidden:           true,
+		DisableResize:    true,
+		URL:              "/?view=phrases",
+		BackgroundType:   application.BackgroundTypeTransparent,
+		BackgroundColour: application.NewRGBA(0, 0, 0, 0),
+		Mac: application.MacWindow{
+			WindowClass: application.MacWindowClassPanel,
+			PanelPreferences: application.MacPanelPreferences{
+				FloatingPanel: true,
+				NonActivating: true,
+			},
+			Backdrop:     application.MacBackdropTransparent,
+			CornerRadius: 16,
+			WindowLevel:  application.MacWindowLevelPopUpMenu,
+			CollectionBehavior: application.MacWindowCollectionBehaviorCanJoinAllSpaces |
+				application.MacWindowCollectionBehaviorFullScreenAuxiliary |
+				application.MacWindowCollectionBehaviorTransient,
+		},
+		Windows: application.WindowsWindow{
+			DisableFramelessWindowDecorations: true,
+			HiddenOnTaskbar:                   true,
+			DisableMenu:                       true,
+		},
+	})
+
+	d.phrasesWin.OnWindowEvent(events.Common.WindowLostFocus, func(_ *application.WindowEvent) {
+		if d.shuttingDown.Load() || time.Now().UnixMilli() < d.suppressPhrasesBlurUntil.Load() {
+			return
+		}
+		d.hidePhrasesPopupOnBlur()
+	})
+
 	d.settingsWin = d.wailsApp.Window.NewWithOptions(application.WebviewWindowOptions{
 		Name:   "settings",
 		Title:  "ClipGear 偏好设置",
@@ -661,6 +721,10 @@ func (d *DesktopApp) setupTray(iconBytes []byte) {
 	d.showItem.OnClick(func(_ *application.Context) {
 		d.ShowPopup()
 	})
+	d.phrasesItem = menu.Add(formatPhrasesMenuLabel(cfg.QuickPhraseShortcut))
+	d.phrasesItem.OnClick(func(_ *application.Context) {
+		d.ShowPhrasesPopup()
+	})
 	d.screenshotItem = menu.Add(formatScreenshotMenuLabel(cfg.ScreenshotShortcut))
 	d.screenshotItem.SetHidden(!cfg.ScreenshotEnabled)
 	d.screenshotItem.OnClick(func(_ *application.Context) {
@@ -714,6 +778,7 @@ func (d *DesktopApp) setupTray(iconBytes []byte) {
 	tray.OnClick(func() {
 		if ctrlChecker, ok := d.winInt.(interface{ IsControlPressed() bool }); ok && ctrlChecker.IsControlPressed() {
 			d.HidePopup()
+			d.HidePhrasesPopup()
 			tray.OpenMenu()
 			return
 		}
@@ -721,6 +786,7 @@ func (d *DesktopApp) setupTray(iconBytes []byte) {
 	})
 	tray.OnRightClick(func() {
 		d.HidePopup()
+		d.HidePhrasesPopup()
 		tray.OpenMenu()
 	})
 }
@@ -732,6 +798,9 @@ func (d *DesktopApp) setupConfigSync() {
 		}
 		if d.showItem != nil {
 			d.showItem.SetLabel(formatShowMenuLabel(newCfg.GlobalShortcut))
+		}
+		if d.phrasesItem != nil {
+			d.phrasesItem.SetLabel(formatPhrasesMenuLabel(newCfg.QuickPhraseShortcut))
 		}
 		if d.screenshotItem != nil {
 			d.screenshotItem.SetLabel(formatScreenshotMenuLabel(newCfg.ScreenshotShortcut))
@@ -747,9 +816,12 @@ func (d *DesktopApp) setupConfigSync() {
 		if d.pauseItem != nil {
 			d.pauseItem.SetChecked(newCfg.PauseCapture)
 		}
-		if newCfg.ScreenshotEnabled && d.wailsApp != nil {
+		if d.wailsApp != nil {
 			application.InvokeAsync(func() {
-				d.ensureScreenshotWindow()
+				if newCfg.ScreenshotEnabled {
+					d.ensureScreenshotWindow()
+				}
+				d.syncBoundShortcutsWithConfig(newCfg)
 			})
 		}
 		d.Emit("config:changed", newCfg)
@@ -760,6 +832,11 @@ func (d *DesktopApp) setupInitialShortcut() {
 	d.wailsApp.Event.OnApplicationEvent(events.Common.ApplicationStarted, func(_ *application.ApplicationEvent) {
 		if d.popupWin != nil && d.winInt != nil {
 			if nw := d.popupWin.NativeWindow(); nw != nil {
+				_ = d.winInt.ConfigureFloatingPanel(uintptr(nw))
+			}
+		}
+		if d.phrasesWin != nil && d.winInt != nil {
+			if nw := d.phrasesWin.NativeWindow(); nw != nil {
 				_ = d.winInt.ConfigureFloatingPanel(uintptr(nw))
 			}
 		}
@@ -774,6 +851,19 @@ func (d *DesktopApp) setupInitialShortcut() {
 				d.mu.Unlock()
 				d.Emit("shortcut:conflict", map[string]any{
 					"shortcut": cfg.GlobalShortcut,
+					"message":  err.Error(),
+				})
+			}
+		}
+		if cfg.QuickPhraseShortcut != "" {
+			if err := d.RebindQuickPhraseShortcut("", cfg.QuickPhraseShortcut); err != nil {
+				d.mu.Lock()
+				if d.shortcutConflict == "" {
+					d.shortcutConflict = err.Error()
+				}
+				d.mu.Unlock()
+				d.Emit("shortcut:conflict", map[string]any{
+					"shortcut": cfg.QuickPhraseShortcut,
 					"message":  err.Error(),
 				})
 			}
@@ -827,6 +917,7 @@ func (d *DesktopApp) RebindKeepAwakeShortcut(oldSc, newSc string) error {
 		_ = d.wailsApp.GlobalShortcut.Unregister(normalizeWailsAccelerator(oldSc))
 	}
 	if strings.TrimSpace(newSc) == "" {
+		d.boundKeepAwakeShortcut = ""
 		return nil
 	}
 	acc := normalizeWailsAccelerator(newSc)
@@ -840,6 +931,7 @@ func (d *DesktopApp) RebindKeepAwakeShortcut(oldSc, newSc string) error {
 		}
 		return fmt.Errorf("阻止休眠快捷键 %s 已被占用或无效: %w", newSc, err)
 	}
+	d.boundKeepAwakeShortcut = newSc
 	return nil
 }
 
@@ -851,6 +943,7 @@ func (d *DesktopApp) RebindScreenshotShortcut(oldSc, newSc string) error {
 		_ = d.wailsApp.GlobalShortcut.Unregister(normalizeWailsAccelerator(oldSc))
 	}
 	if strings.TrimSpace(newSc) == "" {
+		d.boundScreenshotShortcut = ""
 		return nil
 	}
 	acc := normalizeWailsAccelerator(newSc)
@@ -864,7 +957,69 @@ func (d *DesktopApp) RebindScreenshotShortcut(oldSc, newSc string) error {
 		}
 		return fmt.Errorf("截图快捷键 %s 已被占用或无效: %w", newSc, err)
 	}
+	d.boundScreenshotShortcut = newSc
 	return nil
+}
+
+func (d *DesktopApp) RebindQuickPhraseShortcut(oldSc, newSc string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if oldSc != "" {
+		_ = d.wailsApp.GlobalShortcut.Unregister(normalizeWailsAccelerator(oldSc))
+	}
+	if strings.TrimSpace(newSc) == "" {
+		d.boundQuickPhraseShortcut = ""
+		return nil
+	}
+	acc := normalizeWailsAccelerator(newSc)
+	if err := d.wailsApp.GlobalShortcut.Register(acc, func() {
+		d.TogglePhrasesPopup()
+	}); err != nil {
+		if oldSc != "" {
+			_ = d.wailsApp.GlobalShortcut.Register(normalizeWailsAccelerator(oldSc), func() {
+				d.TogglePhrasesPopup()
+			})
+		}
+		return fmt.Errorf("快捷短语快捷键 %s 已被占用或无效: %w", newSc, err)
+	}
+	d.boundQuickPhraseShortcut = newSc
+	return nil
+}
+
+func (d *DesktopApp) syncBoundShortcutsWithConfig(cfg config.AppConfig) {
+	if d.shuttingDown.Load() || d.wailsApp == nil {
+		return
+	}
+	d.mu.Lock()
+	curGlobal := d.boundGlobalShortcut
+	curPhrase := d.boundQuickPhraseShortcut
+	curSc := d.boundScreenshotShortcut
+	curKa := d.boundKeepAwakeShortcut
+	d.mu.Unlock()
+
+	if cfg.GlobalShortcut != curGlobal {
+		if err := d.RebindGlobalShortcut(curGlobal, cfg.GlobalShortcut); err != nil {
+			d.Emit("app:toast", map[string]any{"level": "warn", "message": err.Error()})
+		}
+	}
+	if cfg.QuickPhraseShortcut != curPhrase {
+		if err := d.RebindQuickPhraseShortcut(curPhrase, cfg.QuickPhraseShortcut); err != nil {
+			d.Emit("app:toast", map[string]any{"level": "warn", "message": err.Error()})
+		}
+	}
+	wantSc := effectiveScreenshotShortcut(cfg)
+	if wantSc != curSc {
+		if err := d.RebindScreenshotShortcut(curSc, wantSc); err != nil {
+			d.Emit("app:toast", map[string]any{"level": "warn", "message": err.Error()})
+		}
+	}
+	wantKa := effectiveKeepAwakeShortcut(cfg)
+	if wantKa != curKa {
+		if err := d.RebindKeepAwakeShortcut(curKa, wantKa); err != nil {
+			d.Emit("app:toast", map[string]any{"level": "warn", "message": err.Error()})
+		}
+	}
 }
 
 func (d *DesktopApp) ensureScreenshotWindow() *application.WebviewWindow {
@@ -959,9 +1114,10 @@ func (d *DesktopApp) StartScreenshot(fromUI bool) {
 		return
 	}
 
-	popupWasVisible := d.isPopupVisible()
+	popupWasVisible := d.isPopupVisible() || d.isPhrasesPopupVisible()
 	if fromUI || popupWasVisible {
 		d.HidePopup()
+		d.HidePhrasesPopup()
 	}
 
 	go func() {
@@ -1044,6 +1200,7 @@ func (d *DesktopApp) RebindGlobalShortcut(oldSc, newSc string) error {
 		_ = d.wailsApp.GlobalShortcut.Unregister(normalizeWailsAccelerator(oldSc))
 	}
 	if strings.TrimSpace(newSc) == "" {
+		d.boundGlobalShortcut = ""
 		d.shortcutConflict = ""
 		return nil
 	}
@@ -1058,6 +1215,7 @@ func (d *DesktopApp) RebindGlobalShortcut(oldSc, newSc string) error {
 		}
 		return fmt.Errorf("全局快捷键 %s 已被占用或无效: %w", newSc, err)
 	}
+	d.boundGlobalShortcut = newSc
 	d.shortcutConflict = ""
 	return nil
 }
@@ -1106,9 +1264,25 @@ func (d *DesktopApp) ShowPopup() {
 	d.showPopupInternal(false)
 }
 
+func (d *DesktopApp) isPhrasesPopupVisible() bool {
+	if d.phrasesWin == nil {
+		return false
+	}
+	if visChecker, ok := d.winInt.(nativeWindowVisibilityChecker); ok {
+		if nw := d.phrasesWin.NativeWindow(); nw != nil {
+			return visChecker.IsWindowVisible(uintptr(nw))
+		}
+	}
+	return d.phrasesWin.IsVisible()
+}
+
 func (d *DesktopApp) showPopupInternal(fromTrayClick bool) {
 	d.lastBlurHideAt.Store(0)
 	d.contextMenuOpen.Store(false)
+	if d.phrasesWin != nil && d.isPhrasesPopupVisible() {
+		d.suppressPhrasesBlurUntil.Store(time.Now().Add(200 * time.Millisecond).UnixMilli())
+		d.phrasesWin.Hide()
+	}
 	_ = d.winInt.CapturePreviousApp(model.AppBundleID)
 	cfg := d.cfgMgr.Get()
 	d.suppressBlurUntil.Store(time.Now().Add(180 * time.Millisecond).UnixMilli())
@@ -1209,7 +1383,9 @@ func (d *DesktopApp) hidePopupOnBlur() {
 	if d.popupWin != nil {
 		d.popupWin.Hide()
 	}
-	d.restorePopupInputSource()
+	if !d.isPhrasesPopupVisible() {
+		d.restorePopupInputSource()
+	}
 }
 
 func (d *DesktopApp) HidePopup() {
@@ -1218,7 +1394,94 @@ func (d *DesktopApp) HidePopup() {
 	if d.popupWin != nil {
 		d.popupWin.Hide()
 	}
-	d.restorePopupInputSource()
+	if !d.isPhrasesPopupVisible() {
+		d.restorePopupInputSource()
+	}
+}
+
+func (d *DesktopApp) TogglePhrasesPopup() {
+	if d.isPhrasesPopupVisible() {
+		d.HidePhrasesPopup()
+		return
+	}
+	d.ShowPhrasesPopup()
+}
+
+func (d *DesktopApp) ShowPhrasesPopup() {
+	if d.popupWin != nil && d.isPopupVisible() {
+		d.suppressBlurUntil.Store(time.Now().Add(200 * time.Millisecond).UnixMilli())
+		d.contextMenuOpen.Store(false)
+		d.popupWin.Hide()
+	}
+	_ = d.winInt.CapturePreviousApp(model.AppBundleID)
+	cfg := d.cfgMgr.Get()
+	d.suppressPhrasesBlurUntil.Store(time.Now().Add(180 * time.Millisecond).UnixMilli())
+
+	targetInputSource := strings.TrimSpace(cfg.PopupInputSourceID)
+	var (
+		imMgr           platform.InputSourceManager
+		prevInputSource string
+		shouldSwitchIM  bool
+	)
+	if cfg.ForcePopupInputSource && targetInputSource != "" {
+		if mgr, ok := d.winInt.(platform.InputSourceManager); ok {
+			imMgr = mgr
+			cur, err := mgr.CurrentInputSource(0)
+			if err == nil && strings.TrimSpace(cur) != "" {
+				prevInputSource = strings.TrimSpace(cur)
+				if !platform.InputSourcesMatch(prevInputSource, targetInputSource) {
+					shouldSwitchIM = true
+				}
+			} else {
+				shouldSwitchIM = true
+			}
+		}
+	}
+
+	if x, y, err := d.winInt.ComputePopupOrigin(platform.PopupPosition(cfg.PopupPosition), PhrasesPopupWidth, PhrasesPopupHeight); err == nil {
+		if d.phrasesWin != nil {
+			d.phrasesWin.SetPosition(x, y)
+		}
+	}
+	var nwPtr uintptr
+	if d.phrasesWin != nil {
+		if nw := d.phrasesWin.NativeWindow(); nw != nil {
+			nwPtr = uintptr(nw)
+			_ = d.winInt.ConfigureFloatingPanel(nwPtr)
+		}
+		d.phrasesWin.Show()
+		d.phrasesWin.Focus()
+	}
+	if shouldSwitchIM && imMgr != nil {
+		if err := imMgr.SelectInputSource(nwPtr, targetInputSource); err == nil && prevInputSource != "" {
+			d.mu.Lock()
+			if d.savedPopupInputSource == "" {
+				d.savedPopupInputSource = prevInputSource
+			}
+			d.mu.Unlock()
+		}
+	}
+	d.Emit("phrases:shown", map[string]any{
+		"accessibilityTrusted": d.winInt.IsAccessibilityTrusted(false),
+	})
+}
+
+func (d *DesktopApp) hidePhrasesPopupOnBlur() {
+	if d.phrasesWin != nil {
+		d.phrasesWin.Hide()
+	}
+	if !d.isPopupVisible() {
+		d.restorePopupInputSource()
+	}
+}
+
+func (d *DesktopApp) HidePhrasesPopup() {
+	if d.phrasesWin != nil {
+		d.phrasesWin.Hide()
+	}
+	if !d.isPopupVisible() {
+		d.restorePopupInputSource()
+	}
 }
 
 func (d *DesktopApp) OpenSettings() {
@@ -1240,7 +1503,9 @@ func (d *DesktopApp) OpenSettingsTab(tab string) {
 	d.mu.Unlock()
 
 	d.suppressBlurUntil.Store(time.Now().Add(300 * time.Millisecond).UnixMilli())
+	d.suppressPhrasesBlurUntil.Store(time.Now().Add(300 * time.Millisecond).UnixMilli())
 	d.HidePopup()
+	d.HidePhrasesPopup()
 	if d.settingsWin != nil {
 		if firstShow {
 			d.settingsWin.Center()

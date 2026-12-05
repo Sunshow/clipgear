@@ -318,12 +318,7 @@ func parseLookupUserID(raw string) (string, bool) {
 }
 
 func isValidEntityType(t string) bool {
-	switch t {
-	case syncproto.EntityTypeClipItem, syncproto.EntityTypeCollection, syncproto.EntityTypeCollectionItem:
-		return true
-	default:
-		return false
-	}
+	return syncproto.IsValidEntityType(t)
 }
 
 func isValidBlobKind(k string) bool {

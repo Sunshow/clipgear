@@ -31,6 +31,7 @@ export function isPrimaryModifierOnly(
 
 export type ShortcutField =
   | 'globalShortcut'
+  | 'quickPhraseShortcut'
   | 'screenshotShortcut'
   | 'keepAwakeShortcut'
   | 'plainPasteShortcut'
@@ -39,6 +40,7 @@ export type ShortcutField =
 
 export const DEFAULT_SHORTCUTS: Record<ShortcutField, string> = {
   globalShortcut: 'Shift+Super+V',
+  quickPhraseShortcut: 'Shift+Super+K',
   screenshotShortcut: '',
   keepAwakeShortcut: '',
   plainPasteShortcut: 'Super+Enter',
@@ -48,6 +50,7 @@ export const DEFAULT_SHORTCUTS: Record<ShortcutField, string> = {
 
 export const WINDOWS_DEFAULT_SHORTCUTS: Record<ShortcutField, string> = {
   globalShortcut: 'Alt+Shift+V',
+  quickPhraseShortcut: 'Alt+Shift+K',
   screenshotShortcut: '',
   keepAwakeShortcut: '',
   plainPasteShortcut: 'Ctrl+Enter',
@@ -63,6 +66,7 @@ export function getDefaultShortcuts(
 
 export const SHORTCUT_FIELD_LABELS: Record<ShortcutField, string> = {
   globalShortcut: '全局唤起弹窗',
+  quickPhraseShortcut: '快捷短语面板',
   screenshotShortcut: '全局截图',
   keepAwakeShortcut: '切换阻止休眠',
   plainPasteShortcut: '纯文本粘贴',
@@ -387,6 +391,7 @@ export function validateShortcutCandidate(
 
   if (
     field !== 'globalShortcut' &&
+    field !== 'quickPhraseShortcut' &&
     field !== 'screenshotShortcut' &&
     field !== 'keepAwakeShortcut'
   ) {
@@ -398,6 +403,7 @@ export function validateShortcutCandidate(
 
   const allFields: ShortcutField[] = [
     'globalShortcut',
+    'quickPhraseShortcut',
     'screenshotShortcut',
     'keepAwakeShortcut',
     'plainPasteShortcut',
@@ -423,6 +429,10 @@ export function withDefaultShortcuts<T extends Partial<AppConfig>>(
     ...raw,
     globalShortcut:
       raw.globalShortcut === undefined ? defaults.globalShortcut : raw.globalShortcut,
+    quickPhraseShortcut:
+      raw.quickPhraseShortcut === undefined
+        ? defaults.quickPhraseShortcut
+        : raw.quickPhraseShortcut,
     screenshotShortcut:
       raw.screenshotShortcut === undefined ? defaults.screenshotShortcut : raw.screenshotShortcut,
     keepAwakeShortcut:
@@ -436,4 +446,59 @@ export function withDefaultShortcuts<T extends Partial<AppConfig>>(
     nextTabShortcut:
       raw.nextTabShortcut === undefined ? defaults.nextTabShortcut : raw.nextTabShortcut,
   }
+}
+
+export function extractDigitSlotNum(e: KeyboardEvent): number | null {
+  const code = e.code || ''
+  if (code.startsWith('Digit') && code.length === 6) {
+    const d = Number(code.slice(5))
+    if (Number.isInteger(d) && d >= 0 && d <= 9) {
+      return d === 0 ? 10 : d
+    }
+  }
+  if (code.startsWith('Numpad') && code.length === 7) {
+    const d = Number(code.slice(6))
+    if (Number.isInteger(d) && d >= 0 && d <= 9) {
+      return d === 0 ? 10 : d
+    }
+  }
+  if (!code && e.key && e.key.length === 1 && e.key >= '0' && e.key <= '9') {
+    const d = Number(e.key)
+    return d === 0 ? 10 : d
+  }
+  return null
+}
+
+export function isOptionOnlyModifier(e: KeyboardEvent): boolean {
+  return Boolean(e.altKey) && !e.metaKey && !e.ctrlKey && !e.shiftKey
+}
+
+export function matchesPhraseGroupSwitch(
+  e: KeyboardEvent,
+  quickPhraseShortcut: string | undefined | null,
+  isWin: boolean = isWindowsPlatform(),
+): number | null {
+  const slotNum = extractDigitSlotNum(e)
+  if (slotNum === null || slotNum < 1 || slotNum > 9) {
+    return null
+  }
+  // 单纯按住 Option/Alt + 数字 固定保留给「仅粘贴不回车」
+  if (isOptionOnlyModifier(e)) {
+    return null
+  }
+  if (isPrimaryModifierOnly(e, isWin)) {
+    return slotNum
+  }
+  const parsed = parseShortcut(quickPhraseShortcut)
+  if (parsed && (parsed.ctrl || parsed.alt || parsed.shift || parsed.superKey)) {
+    const sameMods =
+      Boolean(e.ctrlKey) === parsed.ctrl &&
+      Boolean(e.altKey) === parsed.alt &&
+      Boolean(e.shiftKey) === parsed.shift &&
+      Boolean(e.metaKey) === parsed.superKey
+    if (sameMods) {
+      return slotNum
+    }
+  }
+  return null
 }

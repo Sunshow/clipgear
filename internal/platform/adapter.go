@@ -63,6 +63,10 @@ type WindowIntegration interface {
 	RestoreFocusAndPaste(simulateCmdV bool) error
 }
 
+type PasteSubmitter interface {
+	RestoreFocusAndPasteWithOptions(simulateCmdV bool, autoSubmit bool) error
+}
+
 type CredentialStore interface {
 	SetSecret(account string, secret []byte) error
 	GetSecret(account string) ([]byte, error)

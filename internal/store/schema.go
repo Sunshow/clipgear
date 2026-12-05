@@ -136,6 +136,31 @@ CREATE TABLE IF NOT EXISTS sync_collection_links (
 
 CREATE INDEX IF NOT EXISTS idx_sync_collection_links_item
     ON sync_collection_links(item_id, collection_id);
+
+CREATE TABLE IF NOT EXISTS phrase_groups (
+    id               TEXT PRIMARY KEY,
+    name             TEXT NOT NULL,
+    sort_order       INTEGER NOT NULL DEFAULT 0,
+    created_at       INTEGER NOT NULL,
+    updated_at       INTEGER NOT NULL,
+    deleted_at       INTEGER DEFAULT NULL,
+    origin_device_id TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_phrase_groups_active
+    ON phrase_groups(sort_order ASC, created_at ASC) WHERE deleted_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS phrase_slots (
+    group_id         TEXT NOT NULL,
+    slot_num         INTEGER NOT NULL CHECK (slot_num BETWEEN 1 AND 10),
+    title            TEXT NOT NULL DEFAULT '',
+    content          TEXT NOT NULL DEFAULT '',
+    created_at       INTEGER NOT NULL,
+    updated_at       INTEGER NOT NULL,
+    deleted_at       INTEGER DEFAULT NULL,
+    origin_device_id TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (group_id, slot_num)
+);
 `
 
 func ensureSchemaMigrations(db *sql.DB) error {

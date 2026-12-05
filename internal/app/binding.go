@@ -32,6 +32,9 @@ var (
 
 type WindowController interface {
 	HidePopup()
+	ShowPhrasesPopup()
+	HidePhrasesPopup()
+	TogglePhrasesPopup()
 	HideScreenshotOverlay()
 	TriggerScreenshotFromUI() error
 	OpenSettings()
@@ -41,6 +44,7 @@ type WindowController interface {
 	PromptSaveFile(defaultFilename string) (string, error)
 	PromptSelectDirectory(message string) (string, error)
 	RebindGlobalShortcut(oldShortcut, newShortcut string) error
+	RebindQuickPhraseShortcut(oldShortcut, newShortcut string) error
 	RebindScreenshotShortcut(oldShortcut, newShortcut string) error
 	RebindKeepAwakeShortcut(oldShortcut, newShortcut string) error
 	RestartApp() error
@@ -247,6 +251,66 @@ func (b *ClipGearBinding) SetItemCollections(itemID string, collectionIDs []stri
 	return b.svc.SetItemCollections(context.Background(), itemID, collectionIDs)
 }
 
+func (b *ClipGearBinding) ShowPhrasesPopup() {
+	if b.winCtrl != nil {
+		b.winCtrl.ShowPhrasesPopup()
+	}
+}
+
+func (b *ClipGearBinding) HidePhrasesPopup() {
+	if b.winCtrl != nil {
+		b.winCtrl.HidePhrasesPopup()
+	}
+}
+
+func (b *ClipGearBinding) ListPhraseGroups() ([]model.PhraseGroup, error) {
+	return b.svc.ListPhraseGroups(context.Background())
+}
+
+func (b *ClipGearBinding) CreatePhraseGroup(name string) (*model.PhraseGroup, error) {
+	return b.svc.CreatePhraseGroup(context.Background(), name)
+}
+
+func (b *ClipGearBinding) RenamePhraseGroup(id, name string) error {
+	return b.svc.RenamePhraseGroup(context.Background(), id, name)
+}
+
+func (b *ClipGearBinding) ReorderPhraseGroups(orderedIDs []string) error {
+	return b.svc.ReorderPhraseGroups(context.Background(), orderedIDs)
+}
+
+func (b *ClipGearBinding) DeletePhraseGroup(id string) error {
+	return b.svc.DeletePhraseGroup(context.Background(), id)
+}
+
+func (b *ClipGearBinding) UpsertPhraseSlot(groupID string, slotNum int, title, content string) (*model.PhraseSlot, error) {
+	return b.svc.UpsertPhraseSlot(context.Background(), groupID, slotNum, title, content)
+}
+
+func (b *ClipGearBinding) ClearPhraseSlot(groupID string, slotNum int) error {
+	return b.svc.ClearPhraseSlot(context.Background(), groupID, slotNum)
+}
+
+func (b *ClipGearBinding) SwapPhraseSlots(groupID string, slotA, slotB int) error {
+	return b.svc.SwapPhraseSlots(context.Background(), groupID, slotA, slotB)
+}
+
+func (b *ClipGearBinding) SaveClipItemToPhraseSlot(itemID string, groupID string, slotNum int, title string) (*model.PhraseSlot, error) {
+	return b.svc.SaveClipItemToPhraseSlot(context.Background(), itemID, groupID, slotNum, title)
+}
+
+func (b *ClipGearBinding) PastePhrase(groupID string, slotNum int, autoSubmit bool) error {
+	if b.winCtrl != nil {
+		b.winCtrl.HidePhrasesPopup()
+		b.winCtrl.HidePopup()
+	}
+	err := b.svc.PastePhrase(context.Background(), groupID, slotNum, autoSubmit)
+	if err != nil && b.emitter != nil {
+		b.emitter.Emit("app:toast", map[string]any{"level": "error", "message": "发送快捷短语失败: " + err.Error()})
+	}
+	return err
+}
+
 func (b *ClipGearBinding) GetConfig() config.AppConfig {
 	return b.cfgMgr.Get()
 }
@@ -375,6 +439,7 @@ func canonicalizeShortcut(raw string) string {
 
 func validateAndNormalizeShortcutsForOS(goos string, c *config.AppConfig) error {
 	c.GlobalShortcut = canonicalizeShortcut(c.GlobalShortcut)
+	c.QuickPhraseShortcut = canonicalizeShortcut(c.QuickPhraseShortcut)
 	c.ScreenshotShortcut = canonicalizeShortcut(c.ScreenshotShortcut)
 	c.KeepAwakeShortcut = canonicalizeShortcut(c.KeepAwakeShortcut)
 	c.PlainPasteShortcut = canonicalizeShortcut(c.PlainPasteShortcut)
@@ -390,6 +455,7 @@ func validateAndNormalizeShortcutsForOS(goos string, c *config.AppConfig) error 
 	}
 	entries := []entry{
 		{label: "全局唤起弹窗", val: c.GlobalShortcut, popup: false},
+		{label: "快捷短语面板", val: c.QuickPhraseShortcut, popup: false},
 		{label: "全局截图", val: c.ScreenshotShortcut, popup: false},
 		{label: "切换阻止休眠", val: c.KeepAwakeShortcut, popup: false},
 		{label: "纯文本粘贴", val: c.PlainPasteShortcut, popup: true},
@@ -446,10 +512,21 @@ func (b *ClipGearBinding) UpdateConfig(next config.AppConfig) (config.AppConfig,
 			return prev, err
 		}
 	}
+	if b.winCtrl != nil && next.QuickPhraseShortcut != prev.QuickPhraseShortcut {
+		if err := b.winCtrl.RebindQuickPhraseShortcut(prev.QuickPhraseShortcut, next.QuickPhraseShortcut); err != nil {
+			if next.GlobalShortcut != prev.GlobalShortcut {
+				_ = b.winCtrl.RebindGlobalShortcut(next.GlobalShortcut, prev.GlobalShortcut)
+			}
+			return prev, err
+		}
+	}
 	prevScEff := effectiveScreenshotShortcut(prev)
 	nextScEff := effectiveScreenshotShortcut(next)
 	if b.winCtrl != nil && nextScEff != prevScEff {
 		if err := b.winCtrl.RebindScreenshotShortcut(prevScEff, nextScEff); err != nil {
+			if next.QuickPhraseShortcut != prev.QuickPhraseShortcut {
+				_ = b.winCtrl.RebindQuickPhraseShortcut(next.QuickPhraseShortcut, prev.QuickPhraseShortcut)
+			}
 			if next.GlobalShortcut != prev.GlobalShortcut {
 				_ = b.winCtrl.RebindGlobalShortcut(next.GlobalShortcut, prev.GlobalShortcut)
 			}
@@ -462,6 +539,9 @@ func (b *ClipGearBinding) UpdateConfig(next config.AppConfig) (config.AppConfig,
 		if err := b.winCtrl.RebindKeepAwakeShortcut(prevKaEff, nextKaEff); err != nil {
 			if nextScEff != prevScEff {
 				_ = b.winCtrl.RebindScreenshotShortcut(nextScEff, prevScEff)
+			}
+			if next.QuickPhraseShortcut != prev.QuickPhraseShortcut {
+				_ = b.winCtrl.RebindQuickPhraseShortcut(next.QuickPhraseShortcut, prev.QuickPhraseShortcut)
 			}
 			if next.GlobalShortcut != prev.GlobalShortcut {
 				_ = b.winCtrl.RebindGlobalShortcut(next.GlobalShortcut, prev.GlobalShortcut)

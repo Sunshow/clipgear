@@ -58,6 +58,23 @@ export interface Collection {
   itemCount: number
 }
 
+export interface PhraseSlot {
+  groupId: string
+  slotNum: number
+  title: string
+  content: string
+  updatedAt: number
+}
+
+export interface PhraseGroup {
+  id: string
+  name: string
+  sortOrder: number
+  slots: PhraseSlot[]
+  createdAt: number
+  updatedAt: number
+}
+
 export type KeepAwakeMode = 'display' | 'system'
 
 export interface KeepAwakeStatus {
@@ -67,6 +84,7 @@ export interface KeepAwakeStatus {
 
 export interface AppConfig {
   globalShortcut: string
+  quickPhraseShortcut?: string
   prevTabShortcut: string
   nextTabShortcut: string
   plainPasteShortcut: string
@@ -99,6 +117,7 @@ export interface AppConfig {
   syncFilesEnabled?: boolean
   maxFileSyncSizeMB?: number
   autoPrefetchFileMaxMB?: number
+  syncSettingsEnabled?: boolean
   autoCheckUpdates?: boolean
 }
 

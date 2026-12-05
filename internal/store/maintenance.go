@@ -170,6 +170,31 @@ func (s *SQLiteStore) RunRetentionAndPurge(
 		); err != nil {
 			return nil, err
 		}
+		if _, err := tx.ExecContext(ctx, `
+			DELETE FROM phrase_slots
+			WHERE deleted_at IS NOT NULL
+			  AND deleted_at < ?
+			  AND NOT EXISTS (
+			      SELECT 1 FROM sync_outbox o
+			      WHERE o.entity_type = ? AND o.entity_id = (phrase_slots.group_id || ':' || CAST(phrase_slots.slot_num AS TEXT))
+			  )`,
+			purgeCutoff, syncproto.EntityTypePhraseSlot,
+		); err != nil {
+			return nil, err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			DELETE FROM phrase_groups
+			WHERE deleted_at IS NOT NULL
+			  AND deleted_at < ?
+			  AND id != ?
+			  AND NOT EXISTS (
+			      SELECT 1 FROM sync_outbox o
+			      WHERE o.entity_type = ? AND o.entity_id = phrase_groups.id
+			  )`,
+			purgeCutoff, model.DefaultPhraseGroupID, syncproto.EntityTypePhraseGroup,
+		); err != nil {
+			return nil, err
+		}
 	}
 
 	if err := tx.Commit(); err != nil {

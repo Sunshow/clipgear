@@ -174,6 +174,7 @@ const (
 	inputKeyboard = 1
 	keyeventfKeyUp = 0x0002
 
+	vkReturn   = 0x0D
 	vkShift    = 0x10
 	vkControl  = 0x11
 	vkMenu     = 0x12 // Alt

@@ -156,6 +156,7 @@ function normalizeConfig(raw: AppConfig): AppConfig {
   return {
     ...raw,
     syncFilesEnabled: raw.syncFilesEnabled !== false,
+    syncSettingsEnabled: raw.syncSettingsEnabled !== false,
     maxFileSyncSizeMB:
       Number.isFinite(maxFileSync) && maxFileSync > 0 ? Math.trunc(maxFileSync) : 20,
     autoPrefetchFileMaxMB:
@@ -1262,6 +1263,21 @@ onUnmounted(() => {
           <input
             v-model="cfg.autoRelayClipboard"
             data-testid="sync-toggle-relay"
+            type="checkbox"
+            @change="onUpdateSyncConfig"
+          />
+        </label>
+
+        <label class="flex items-center justify-between gap-2 border-t border-black/6 dark:border-white/8 pt-2.5">
+          <div>
+            <div class="font-medium">同步应用偏好设置</div>
+            <div class="text-[11px] text-neutral-500">
+              加密同步主题、保留策略与过滤列表；快捷键与输入法按 macOS / Windows 独立同步，开机自启等本机项不同步
+            </div>
+          </div>
+          <input
+            v-model="cfg.syncSettingsEnabled"
+            data-testid="sync-toggle-settings"
             type="checkbox"
             @change="onUpdateSyncConfig"
           />

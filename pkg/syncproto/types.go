@@ -1,6 +1,7 @@
 package syncproto
 
 import (
+	"strconv"
 	"strings"
 
 	"clipgear/pkg/model"
@@ -31,7 +32,27 @@ const (
 	EntityTypeClipItem       = "clip_item"
 	EntityTypeCollection     = "collection"
 	EntityTypeCollectionItem = "collection_item"
+	EntityTypePhraseGroup    = "phrase_group"
+	EntityTypePhraseSlot     = "phrase_slot"
+	EntityTypeUserSettings   = "user_settings"
+
+	UserSettingsEntityID = "default"
 )
+
+// IsValidEntityType 校验同步实体类型是否在协议允许集合内。
+func IsValidEntityType(entityType string) bool {
+	switch entityType {
+	case EntityTypeClipItem,
+		EntityTypeCollection,
+		EntityTypeCollectionItem,
+		EntityTypePhraseGroup,
+		EntityTypePhraseSlot,
+		EntityTypeUserSettings:
+		return true
+	default:
+		return false
+	}
+}
 
 // 加密对象类型常量
 const (
@@ -66,6 +87,24 @@ func SplitCollectionItemEntityID(entityID string) (collectionID, itemID string, 
 		return "", "", false
 	}
 	return colID, itmID, true
+}
+
+// MakePhraseSlotEntityID 构造快捷短语槽位实体的确定性复合 ID (groupID + ":" + slotNum)。
+func MakePhraseSlotEntityID(groupID string, slotNum int) string {
+	return groupID + ":" + strconv.Itoa(slotNum)
+}
+
+// SplitPhraseSlotEntityID 解析快捷短语槽位实体的复合 ID（槽位号范围 1..10）。
+func SplitPhraseSlotEntityID(entityID string) (groupID string, slotNum int, ok bool) {
+	grpID, rawSlot, found := strings.Cut(entityID, ":")
+	if !found || strings.TrimSpace(grpID) == "" || rawSlot == "" {
+		return "", 0, false
+	}
+	n, err := strconv.Atoi(rawSlot)
+	if err != nil || n < 1 || n > model.PhraseSlotCount {
+		return "", 0, false
+	}
+	return grpID, n, true
 }
 
 // ClipItemPayload 为 entity_type = "clip_item" 的加密前明文 JSON 载荷。
@@ -111,6 +150,64 @@ type CollectionItemPayload struct {
 	CollectionID string `json:"collectionId"`
 	ItemID       string `json:"itemId"`
 	AddedAt      int64  `json:"addedAt"`
+}
+
+// PhraseGroupPayload 为 entity_type = "phrase_group" 的加密前明文 JSON 载荷。
+type PhraseGroupPayload struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	SortOrder int    `json:"sortOrder"`
+	CreatedAt int64  `json:"createdAt"`
+}
+
+// PhraseSlotPayload 为 entity_type = "phrase_slot" 的加密前明文 JSON 载荷。
+type PhraseSlotPayload struct {
+	GroupID   string `json:"groupId"`
+	SlotNum   int    `json:"slotNum"`
+	Title     string `json:"title"`
+	Content   string `json:"content"`
+	CreatedAt int64  `json:"createdAt"`
+}
+
+// OSSpecificSettings 描述按操作系统（darwin / windows）隔离同步的快捷键与输入法配置。
+type OSSpecificSettings struct {
+	GlobalShortcut        string `json:"globalShortcut"`
+	QuickPhraseShortcut   string `json:"quickPhraseShortcut"`
+	ScreenshotShortcut    string `json:"screenshotShortcut"`
+	KeepAwakeShortcut     string `json:"keepAwakeShortcut"`
+	PlainPasteShortcut    string `json:"plainPasteShortcut"`
+	PrevTabShortcut       string `json:"prevTabShortcut"`
+	NextTabShortcut       string `json:"nextTabShortcut"`
+	ForcePopupInputSource bool   `json:"forcePopupInputSource"`
+	PopupInputSourceID    string `json:"popupInputSourceId"`
+}
+
+// CommonSyncedSettings 描述跨平台直接共享同步的通用偏好设置。
+type CommonSyncedSettings struct {
+	Theme                 string   `json:"theme"`
+	PopupPosition         string   `json:"popupPosition"`
+	MoveToTopOnPaste      bool     `json:"moveToTopOnPaste"`
+	ScreenshotEnabled     bool     `json:"screenshotEnabled"`
+	KeepAwakeEnabled      bool     `json:"keepAwakeEnabled"`
+	KeepAwakeMode         string   `json:"keepAwakeMode"`
+	RetentionDays         int      `json:"retentionDays"`
+	MaxItems              int      `json:"maxItems"`
+	MaxBlobSizeMB         int      `json:"maxBlobSizeMB"`
+	MaxTextSizeMB         int      `json:"maxTextSizeMB"`
+	IgnoreConcealed       bool     `json:"ignoreConcealed"`
+	IgnoredAppBundleIDs   []string `json:"ignoredAppBundleIDs"`
+	AutoRelayClipboard    bool     `json:"autoRelayClipboard"`
+	AutoPrefetchMaxMB     int      `json:"autoPrefetchMaxMB"`
+	SyncFilesEnabled      bool     `json:"syncFilesEnabled"`
+	MaxFileSyncSizeMB     int      `json:"maxFileSyncSizeMB"`
+	AutoPrefetchFileMaxMB int      `json:"autoPrefetchFileMaxMB"`
+	AutoCheckUpdates      bool     `json:"autoCheckUpdates"`
+}
+
+// UserSettingsPayload 为 entity_type = "user_settings" (entity_id = "default") 的加密前明文 JSON 载荷。
+type UserSettingsPayload struct {
+	Common CommonSyncedSettings          `json:"common"`
+	ByOS   map[string]OSSpecificSettings `json:"byOS,omitempty"`
 }
 
 // ErrorResponse 为服务端统一错误响应结构。

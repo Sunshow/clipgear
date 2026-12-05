@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"clipgear/internal/config"
+	"clipgear/pkg/syncproto"
 )
 
 var _ config.Manager = (*config.FileManager)(nil)
@@ -347,5 +348,51 @@ func TestFileManager_SyncConfigDefaultsAndNormalization(t *testing.T) {
 	}
 	if !clampedFileCfg.SyncFilesEnabled || clampedFileCfg.MaxFileSyncSizeMB != 512 || clampedFileCfg.AutoPrefetchFileMaxMB != 10 {
 		t.Fatalf("expected MaxFileSyncSizeMB=512 and AutoPrefetchFileMaxMB=10, got %+v", clampedFileCfg)
+	}
+}
+
+func TestSyncedSettingsExtractApplyAndOSIsolation(t *testing.T) {
+	macCfg := config.DefaultConfigForOS("darwin")
+	macCfg.Theme = "dark"
+	macCfg.PopupPosition = "cursor"
+	macCfg.QuickPhraseShortcut = "Shift+Super+J"
+	macCfg.LaunchAtLogin = true
+	macCfg.PauseCapture = true
+	macCfg.DeviceName = "MacBook Pro"
+
+	common, macOSPart := macCfg.ExtractSyncedSettings("darwin")
+	if macOSPart.QuickPhraseShortcut != "Shift+Super+J" || common.Theme != "dark" {
+		t.Fatalf("unexpected extracted settings: common=%+v os=%+v", common, macOSPart)
+	}
+
+	// Changing local-only fields must NOT change EqualSyncedSettingsForOS
+	macLocalChanged := macCfg
+	macLocalChanged.PauseCapture = false
+	macLocalChanged.LaunchAtLogin = false
+	macLocalChanged.DeviceName = "Renamed Mac"
+	macLocalChanged.SyncEnabled = true
+	if !config.EqualSyncedSettingsForOS(macCfg, macLocalChanged, "darwin") {
+		t.Fatal("expected EqualSyncedSettingsForOS=true when only local-only fields differ")
+	}
+
+	// Applying darwin-only payload onto a Windows config must apply Common but preserve Windows shortcuts!
+	winCfg := config.DefaultConfigForOS("windows")
+	winCfg.LaunchAtLogin = false
+	winCfg.DeviceName = "Win Workstation"
+	payload := syncproto.UserSettingsPayload{
+		Common: common,
+		ByOS: map[string]syncproto.OSSpecificSettings{
+			"darwin": macOSPart,
+		},
+	}
+	winCfg.ApplySyncedSettings(payload, "windows")
+	if winCfg.Theme != "dark" || winCfg.PopupPosition != "cursor" {
+		t.Fatalf("expected Common settings applied to windows, got %+v", winCfg)
+	}
+	if winCfg.GlobalShortcut != "Alt+Shift+V" || winCfg.QuickPhraseShortcut != "Alt+Shift+K" {
+		t.Fatalf("expected Windows shortcuts preserved when darwin branch applied, got %+v", winCfg)
+	}
+	if winCfg.LaunchAtLogin || winCfg.PauseCapture || winCfg.DeviceName != "Win Workstation" {
+		t.Fatalf("expected local-only fields preserved, got %+v", winCfg)
 	}
 }

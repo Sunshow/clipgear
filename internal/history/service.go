@@ -48,6 +48,17 @@ type Service interface {
 	DeleteCollection(ctx context.Context, id string) error
 	SetItemCollections(ctx context.Context, itemID string, collectionIDs []string) error
 
+	ListPhraseGroups(ctx context.Context) ([]model.PhraseGroup, error)
+	CreatePhraseGroup(ctx context.Context, name string) (*model.PhraseGroup, error)
+	RenamePhraseGroup(ctx context.Context, id, name string) error
+	ReorderPhraseGroups(ctx context.Context, orderedIDs []string) error
+	DeletePhraseGroup(ctx context.Context, id string) error
+	UpsertPhraseSlot(ctx context.Context, groupID string, slotNum int, title, content string) (*model.PhraseSlot, error)
+	ClearPhraseSlot(ctx context.Context, groupID string, slotNum int) error
+	SwapPhraseSlots(ctx context.Context, groupID string, slotA, slotB int) error
+	SaveClipItemToPhraseSlot(ctx context.Context, itemID string, groupID string, slotNum int, title string) (*model.PhraseSlot, error)
+	PastePhrase(ctx context.Context, groupID string, slotNum int, autoSubmit bool) error
+
 	GetStorageStats(ctx context.Context) (*model.StorageStats, error)
 	ListRecentSourceApps(ctx context.Context) ([]model.SourceAppSummary, error)
 	RunMaintenanceNow(ctx context.Context) error
@@ -64,17 +75,18 @@ type thumbJob struct {
 }
 
 type DefaultService struct {
-	cfgMgr       config.Manager
-	store        store.Store
-	blobs        blob.Manager
-	clipboard    platform.ClipboardProvider
-	appDetect    platform.AppDetector
-	win          platform.WindowIntegration
-	events       EventEmitter
-	blobMu       sync.RWMutex
-	bgWg         sync.WaitGroup
-	thumbCh      chan thumbJob
-	iconInFlight sync.Map
+	cfgMgr             config.Manager
+	store              store.Store
+	blobs              blob.Manager
+	clipboard          platform.ClipboardProvider
+	appDetect          platform.AppDetector
+	win                platform.WindowIntegration
+	events             EventEmitter
+	phraseRestoreDelay time.Duration
+	blobMu             sync.RWMutex
+	bgWg               sync.WaitGroup
+	thumbCh            chan thumbJob
+	iconInFlight       sync.Map
 }
 
 func NewService(
@@ -87,14 +99,15 @@ func NewService(
 	events EventEmitter,
 ) *DefaultService {
 	return &DefaultService{
-		cfgMgr:    cfgMgr,
-		store:     st,
-		blobs:     blobs,
-		clipboard: clipboard,
-		appDetect: appDetect,
-		win:       win,
-		events:    events,
-		thumbCh:   make(chan thumbJob, 64),
+		cfgMgr:             cfgMgr,
+		store:              st,
+		blobs:              blobs,
+		clipboard:          clipboard,
+		appDetect:          appDetect,
+		win:                win,
+		events:             events,
+		phraseRestoreDelay: 260 * time.Millisecond,
+		thumbCh:            make(chan thumbJob, 64),
 	}
 }
 
