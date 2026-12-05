@@ -14,6 +14,7 @@ typedef struct {
 
 typedef struct {
     long change_count;
+    int is_empty;
     int is_sensitive;
     int is_self_write;
     CGFormatEntry *formats;
@@ -26,12 +27,13 @@ long cg_pasteboard_change_count(void);
 CGPasteboardSnapshot cg_read_pasteboard(const char *self_marker_uti);
 void cg_free_snapshot(CGPasteboardSnapshot snap);
 
-int cg_write_pasteboard(
+long cg_write_pasteboard(
     const CGFormatEntry *formats,
     size_t format_count,
     const char **file_paths,
     size_t file_count,
-    const char *self_marker_uti
+    const char *self_marker_uti,
+    long expected_count
 );
 
 void cg_frontmost_app(char **out_bundle_id, char **out_name);
@@ -96,8 +98,9 @@ void cg_open_accessibility_settings(void);
 void cg_current_app_bundle(char **out_bundle_id, char **out_bundle_path);
 int cg_set_launch_at_login(int enabled);
 int cg_is_control_pressed(void);
-void cg_restore_focus_and_paste(int simulate_cmd_v);
-void cg_restore_focus_and_paste_ex(int simulate_cmd_v, int auto_submit);
+enum { CG_INPUT_FAILED = -2, CG_INPUT_NO_FOCUS = -1, CG_INPUT_UNSUPPORTED = 0, CG_INPUT_OK = 1 };
+int cg_type_phrase(const uint16_t *chars, size_t length, int auto_submit);
+int cg_restore_focus_and_paste_ex(int simulate_cmd_v, int auto_submit);
 
 int cg_keychain_set(const char *service, const char *account, const unsigned char *data, size_t data_len);
 int cg_keychain_get(const char *service, const char *account, unsigned char **out_data, size_t *out_len);

@@ -372,6 +372,9 @@ func (b *ClipGearBinding) PastePhrase(groupID string, slotNum int, autoSubmit bo
 		b.winCtrl.HidePhrasesPopup()
 	}
 	err := b.svc.PastePhrase(context.Background(), groupID, slotNum, autoSubmit)
+	if err != nil && b.winCtrl != nil {
+		b.winCtrl.ShowPhrasesPopup()
+	}
 	if err != nil && b.emitter != nil {
 		b.emitter.Emit("app:toast", map[string]any{"level": "error", "message": "发送快捷短语失败: " + err.Error()})
 	}

@@ -50,6 +50,7 @@ CGPasteboardSnapshot cg_read_pasteboard(const char *self_marker_uti) {
             out.change_count = (long)[pb changeCount];
             NSArray<NSPasteboardType> *types = [pb types];
             if (!types || [types count] == 0) {
+                out.is_empty = 1;
                 return;
             }
 
@@ -131,21 +132,21 @@ void cg_free_snapshot(CGPasteboardSnapshot snap) {
     }
 }
 
-int cg_write_pasteboard(
+long cg_write_pasteboard(
     const CGFormatEntry *formats,
     size_t format_count,
     const char **file_paths,
     size_t file_count,
-    const char *self_marker_uti
+    const char *self_marker_uti,
+    long expected_count
 ) {
-    __block int result = 0;
+    __block long result = -1;
     run_on_main_sync(^{
         @autoreleasepool {
             NSPasteboard *pb = [NSPasteboard generalPasteboard];
 
             if (file_count > 0) {
                 if (file_paths == NULL) {
-                    result = 0;
                     return;
                 }
                 NSMutableArray<NSURL *> *urls = [NSMutableArray arrayWithCapacity:file_count];
@@ -158,10 +159,13 @@ int cg_write_pasteboard(
                     }
                 }
                 if ([urls count] == 0) {
-                    result = 0;
                     return;
                 }
-                [pb clearContents];
+                if (expected_count >= 0 && [pb changeCount] != expected_count) {
+                    result = -2;
+                    return;
+                }
+                [pb prepareForNewContentsWithOptions:expected_count >= 0 ? NSPasteboardContentsCurrentHostOnly : 0];
                 BOOL ok = [pb writeObjects:urls];
                 if (ok && self_marker_uti && strlen(self_marker_uti) > 0) {
                     NSString *marker = [NSString stringWithUTF8String:self_marker_uti];
@@ -172,12 +176,15 @@ int cg_write_pasteboard(
                         }
                     }
                 }
-                result = ok ? 1 : 0;
+                if (ok) result = [pb changeCount];
                 return;
             }
 
             if (format_count == 0 || formats == NULL) {
-                result = 0;
+                if (format_count == 0 && expected_count >= 0) {
+                    result = [pb changeCount] == expected_count
+                        ? [pb prepareForNewContentsWithOptions:NSPasteboardContentsCurrentHostOnly] : -2;
+                }
                 return;
             }
 
@@ -195,7 +202,6 @@ int cg_write_pasteboard(
                 }
             }
             if (added == 0) {
-                result = 0;
                 return;
             }
             if (self_marker_uti && strlen(self_marker_uti) > 0) {
@@ -204,8 +210,12 @@ int cg_write_pasteboard(
                     [item setData:[NSData dataWithBytes:"1" length:1] forType:marker];
                 }
             }
-            [pb clearContents];
-            result = [pb writeObjects:@[item]] ? 1 : 0;
+            if (expected_count >= 0 && [pb changeCount] != expected_count) {
+                result = -2;
+                return;
+            }
+            [pb prepareForNewContentsWithOptions:expected_count >= 0 ? NSPasteboardContentsCurrentHostOnly : 0];
+            if ([pb writeObjects:@[item]]) result = [pb changeCount];
         }
     });
     return result;
@@ -987,7 +997,7 @@ void cg_compute_popup_origin(int mode, int win_w, int win_h, int *out_x, int *ou
             q.win_h = win_h;
             q.mouse_x = mouse.x;
             q.mouse_y = mouse.y;
-            if (mode != 1) {
+            if (screenCount > 1 && mode != 1) {
                 NSRect focusedRect = NSZeroRect;
                 if (resolve_active_window_cocoa_rect(screens[0].frame_h, &focusedRect)) {
                     q.has_focused_win = 1;
@@ -1027,7 +1037,7 @@ void cg_compute_tray_popup_origin(int from_tray_click, int win_w, int win_h, int
             q.win_h = win_h;
             q.mouse_x = mouse.x;
             q.mouse_y = mouse.y;
-            if (!from_tray_click) {
+            if (screenCount > 1 && !from_tray_click) {
                 NSRect focusedRect = NSZeroRect;
                 if (resolve_active_window_cocoa_rect(screens[0].frame_h, &focusedRect)) {
                     q.has_focused_win = 1;
@@ -1108,183 +1118,139 @@ int cg_is_control_pressed(void) {
     return (flags & kCGEventFlagMaskControl) != 0 ? 1 : 0;
 }
 
-static CGEventSourceRef create_suppressed_event_source(void) {
-    CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStatePrivate);
-    if (src != NULL) {
-        // 对齐 Maccy / Raycast：在注入合成按键的短窗口内由系统内核自动屏蔽本地物理键盘修饰键干扰，无需阻塞等待手指松开
-        CGEventFilterMask permitMask = kCGEventFilterMaskPermitLocalMouseEvents | kCGEventFilterMaskPermitSystemDefinedEvents;
-        CGEventSourceSetLocalEventsFilterDuringSuppressionState(
-            src,
-            permitMask,
-            kCGEventSuppressionStateSuppressionInterval
-        );
-        CGEventSourceSetLocalEventsFilterDuringSuppressionState(
-            src,
-            permitMask,
-            kCGEventSuppressionStateRemoteMouseDrag
-        );
-        CGEventSourceSetLocalEventsSuppressionInterval(src, 0.25);
-    }
-    return src;
-}
-
-static void post_flags_changed(CGEventSourceRef src, CGKeyCode keyCode, CGEventFlags flags) {
-    CGEventRef ev = CGEventCreateKeyboardEvent(src, keyCode, flags != kCGEventFlagMaskNonCoalesced);
-    if (ev != NULL) {
-        CGEventSetType(ev, kCGEventFlagsChanged);
-        CGEventSetFlags(ev, flags);
-        CGEventPost(kCGAnnotatedSessionEventTap, ev);
-        CFRelease(ev);
+static NSRunningApplication *captured_target(BOOL *settings) {
+    @synchronized ([NSWorkspace sharedWorkspace]) {
+        *settings = gPasteTargetIsSettings;
+        return *settings ? nil : [[gPreviousExternalApp retain] autorelease];
     }
 }
 
-static void clear_session_modifier_flags(CGEventSourceRef src) {
-    post_flags_changed(src, (CGKeyCode)55, kCGEventFlagMaskNonCoalesced); // 55 = kVK_Command up
-    post_flags_changed(src, (CGKeyCode)56, kCGEventFlagMaskNonCoalesced); // 56 = kVK_Shift up
+static BOOL target_is_frontmost(NSRunningApplication *target) {
+    return target && !target.terminated &&
+        [NSWorkspace sharedWorkspace].frontmostApplication.processIdentifier == target.processIdentifier;
 }
 
-static void post_cmd_v(CGEventSourceRef src) {
-    // 投递至 kCGAnnotatedSessionEventTap（已注解会话层），显式围绕 V 按下/抬起闭合 Command 标志并在结束后立即清零修饰位
-    post_flags_changed(src, (CGKeyCode)55, kCGEventFlagMaskCommand);
-    CGEventRef down = CGEventCreateKeyboardEvent(src, (CGKeyCode)9, true); // 9 = kVK_ANSI_V
-    CGEventRef up = CGEventCreateKeyboardEvent(src, (CGKeyCode)9, false);
-    CGEventSetFlags(down, kCGEventFlagMaskCommand);
-    CGEventSetFlags(up, kCGEventFlagMaskCommand);
-    CGEventPost(kCGAnnotatedSessionEventTap, down);
-    CGEventPost(kCGAnnotatedSessionEventTap, up);
-    if (down) CFRelease(down);
-    if (up) CFRelease(up);
-    clear_session_modifier_flags(src);
-}
-
-static void post_return_key(CGEventSourceRef src) {
-    clear_session_modifier_flags(src);
-    CGEventRef down = CGEventCreateKeyboardEvent(src, (CGKeyCode)36, true); // 36 = kVK_Return
-    CGEventRef up = CGEventCreateKeyboardEvent(src, (CGKeyCode)36, false);
-    CGEventSetFlags(down, kCGEventFlagMaskNonCoalesced);
-    CGEventSetFlags(up, kCGEventFlagMaskNonCoalesced);
-    CGEventPost(kCGAnnotatedSessionEventTap, down);
-    CGEventPost(kCGAnnotatedSessionEventTap, up);
-    if (down) CFRelease(down);
-    if (up) CFRelease(up);
-}
-
-static void execute_restore_focus_and_paste(NSRunningApplication *target, int pasteToSettings, int simulate_cmd_v, int auto_submit) {
-    @autoreleasepool {
-        if (pasteToSettings) {
-            __block BOOL settingsReady = NO;
-            run_on_main_sync(^{
-                @autoreleasepool {
-                    if (gSettingsWindowOpen && gSettingsWindow != nil && [gSettingsWindow isVisible]) {
-                        if (NSApp != nil) {
-                            [NSApp activateIgnoringOtherApps:YES];
-                        }
-                        if ([gSettingsWindow isMiniaturized]) {
-                            [gSettingsWindow deminiaturize:nil];
-                        }
-                        [gSettingsWindow makeKeyAndOrderFront:nil];
-                        [gSettingsWindow makeKeyWindow];
-                        if ([gSettingsWindow respondsToSelector:@selector(webView)]) {
-                            id wv = [gSettingsWindow performSelector:@selector(webView)];
-                            if ([wv isKindOfClass:[NSView class]] &&
-                                ([gSettingsWindow firstResponder] == nil || [gSettingsWindow firstResponder] == gSettingsWindow)) {
-                                [gSettingsWindow makeFirstResponder:(NSView *)wv];
-                            }
-                        }
-                        settingsReady = YES;
-                    }
-                }
-            });
-            if (settingsReady) {
-                usleep(25 * 1000);
-                run_on_main_sync(^{
-                    @autoreleasepool {
-                        if (NSApp != nil && gSettingsWindowOpen && gSettingsWindow != nil && [gSettingsWindow isKeyWindow]) {
-                            [NSApp sendAction:@selector(paste:) to:nil from:nil];
-                        }
-                    }
-                });
-                if (simulate_cmd_v && auto_submit) {
-                    CGEventSourceRef src = create_suppressed_event_source();
-                    usleep(55 * 1000);
-                    post_return_key(src);
-                    if (src) CFRelease(src);
-                }
-            }
-            return;
+static BOOL restore_external_focus(NSRunningApplication *target) {
+    if (!target || target.terminated) return NO;
+    if (target_is_frontmost(target)) return YES;
+    run_on_main_sync(^{
+        if (@available(macOS 14.0, *)) {
+            [NSApp yieldActivationToApplication:target];
         }
-
-        __block BOOL wasAlreadyActive = NO;
-        if (target && ![target isTerminated]) {
-            run_on_main_sync(^{
-                @autoreleasepool {
-                    wasAlreadyActive = [target isActive];
-                    // 悬浮面板为 NonactivatingPanel，目标应用本身通常一直处于 Active 状态，无需重复调用 activateWithOptions 造成焦点抖动
-                    if (!wasAlreadyActive) {
-                        if (@available(macOS 14.0, *)) {
-                            if (NSApp != nil) {
-                                [NSApp yieldActivationToApplication:target];
-                            }
-                        }
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-                        [target activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+        [target activateWithOptions:NSApplicationActivateIgnoringOtherApps];
 #pragma clang diagnostic pop
-                    }
-                }
-            });
-        }
-        if (simulate_cmd_v) {
-            CGEventSourceRef src = create_suppressed_event_source();
-            // 原应用本就处于前台时，orderOut 后留 30ms 完成 KeyWindow 焦点回落；跨进程重激活留 55ms
-            usleep((wasAlreadyActive ? 30 : 55) * 1000);
-            clear_session_modifier_flags(src);
-            post_cmd_v(src);
-            if (auto_submit) {
-                // 留 105ms 让 Electron / WebView 聊天框完成异步 paste 状态提交后再发干净的 Return，避免草稿未刷出时回车被忽略
-                usleep(105 * 1000);
-                post_return_key(src);
-            }
-            if (src) CFRelease(src);
-        }
-    }
-}
-
-void cg_restore_focus_and_paste(int simulate_cmd_v) {
-    NSRunningApplication *target = nil;
-    int pasteToSettings = 0;
-    @synchronized ([NSWorkspace sharedWorkspace]) {
-        pasteToSettings = gPasteTargetIsSettings;
-        if (!pasteToSettings) {
-            target = [gPreviousExternalApp retain];
-        }
-    }
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
-        execute_restore_focus_and_paste(target, pasteToSettings, simulate_cmd_v, 0);
-        [target release];
     });
+    for (int i = 0; i < 30 && !target_is_frontmost(target); i++) {
+        usleep(5000);
+    }
+    return target_is_frontmost(target);
 }
 
-void cg_restore_focus_and_paste_ex(int simulate_cmd_v, int auto_submit) {
-    NSRunningApplication *target = nil;
-    int pasteToSettings = 0;
-    @synchronized ([NSWorkspace sharedWorkspace]) {
-        pasteToSettings = gPasteTargetIsSettings;
-        if (!pasteToSettings) {
-            target = [gPreviousExternalApp retain];
+// Post directly to the captured process. Event flags apply to this pair only;
+// a fast physical Cmd+V or the next panel shortcut stays in the user's event stream.
+static BOOL post_key_pair(pid_t pid, CGEventSourceRef source, CGKeyCode key, CGEventFlags flags,
+                          const UniChar *chars, size_t length) {
+    CGEventRef down = CGEventCreateKeyboardEvent(source, key, true);
+    CGEventRef up = CGEventCreateKeyboardEvent(source, key, false);
+    if (down && up) {
+        CGEventSetFlags(down, flags);
+        CGEventSetFlags(up, flags);
+        if (length > 0) {
+            CGEventKeyboardSetUnicodeString(down, length, chars);
+            CGEventKeyboardSetUnicodeString(up, length, chars);
         }
+        CGEventPostToPid(pid, down);
+        CGEventPostToPid(pid, up);
     }
-    if ([NSThread isMainThread]) {
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
-            execute_restore_focus_and_paste(target, pasteToSettings, simulate_cmd_v, auto_submit);
-            [target release];
+    BOOL posted = down && up;
+    if (down) CFRelease(down);
+    if (up) CFRelease(up);
+    return posted;
+}
+
+int cg_type_phrase(const UniChar *chars, size_t length, int auto_submit) {
+    @autoreleasepool {
+        BOOL settings;
+        NSRunningApplication *target = captured_target(&settings);
+        if (settings) return CG_INPUT_UNSUPPORTED;
+        if (!restore_external_focus(target)) return CG_INPUT_NO_FOCUS;
+
+        CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStatePrivate);
+        if (!source) return CG_INPUT_FAILED;
+        CGEventSourceSetLocalEventsSuppressionInterval(source, 0);
+        pid_t pid = target.processIdentifier;
+        int result = CG_INPUT_OK;
+        unsigned int pairs = 0;
+        for (size_t i = 0; i < length;) {
+            // Some editors use only the first character in a key event. Keep surrogate pairs together.
+            size_t count = CFStringIsSurrogateHighCharacter(chars[i]) && i + 1 < length ? 2 : 1;
+            if (!post_key_pair(pid, source, 0, 0, chars + i, count)) {
+                result = CG_INPUT_FAILED;
+                break;
+            }
+            i += count;
+            // WindowServer can drop events (including Return) if its per-process
+            // queue fills. Short phrases fit in one burst.
+            if (++pairs % 16 == 0 && i < length) usleep(2000);
+        }
+        if (result == CG_INPUT_OK && auto_submit) {
+            if (!target_is_frontmost(target)) result = CG_INPUT_NO_FOCUS;
+            else if (!post_key_pair(pid, source, 36, 0, NULL, 0)) result = CG_INPUT_FAILED;
+        }
+        CFRelease(source);
+        return result;
+    }
+}
+
+static int paste_to_settings(BOOL submit) {
+    __block BOOL pasted = NO;
+    run_on_main_sync(^{
+        if (!gSettingsWindowOpen || !gSettingsWindow.visible) return;
+        [NSApp activateIgnoringOtherApps:YES];
+        if (gSettingsWindow.miniaturized) [gSettingsWindow deminiaturize:nil];
+        [gSettingsWindow makeKeyAndOrderFront:nil];
+        if (!gSettingsWindow.firstResponder || gSettingsWindow.firstResponder == gSettingsWindow) {
+            NSView *webview = find_first_wkwebview_in_view(gSettingsWindow.contentView);
+            if (webview) [gSettingsWindow makeFirstResponder:webview];
+        }
+        pasted = [NSApp sendAction:@selector(paste:) to:nil from:nil];
+    });
+    if (!pasted) return CG_INPUT_FAILED;
+    if (submit) {
+        usleep(55000);
+        __block BOOL posted = NO;
+        run_on_main_sync(^{
+            if (gSettingsWindow.keyWindow) posted = post_key_pair(getpid(), NULL, 36, 0, NULL, 0);
         });
-        return;
+        if (!posted) return CG_INPUT_FAILED;
     }
-    // 在后台 Go 工作协程中同步等待焦点激活与 ⌘V / Return 发送完毕后再返回，
-    // 确保上层剪贴板还原计时器绝不会在目标应用读取剪贴板之前抢先覆盖回旧内容
-    execute_restore_focus_and_paste(target, pasteToSettings, simulate_cmd_v, auto_submit);
-    [target release];
+    return CG_INPUT_OK;
+}
+
+int cg_restore_focus_and_paste_ex(int simulate_cmd_v, int auto_submit) {
+    @autoreleasepool {
+        BOOL settings;
+        NSRunningApplication *target = captured_target(&settings);
+        if (settings) return paste_to_settings(simulate_cmd_v && auto_submit);
+        if (!restore_external_focus(target)) return simulate_cmd_v ? CG_INPUT_NO_FOCUS : CG_INPUT_OK;
+        if (!simulate_cmd_v) return CG_INPUT_OK;
+
+        CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStatePrivate);
+        if (!source) return CG_INPUT_FAILED;
+        CGEventSourceSetLocalEventsSuppressionInterval(source, 0);
+        pid_t pid = target.processIdentifier;
+        int result = post_key_pair(pid, source, 9, kCGEventFlagMaskCommand, NULL, 0) ? CG_INPUT_OK : CG_INPUT_FAILED;
+        if (result == CG_INPUT_OK && auto_submit) {
+            // Electron and WebView targets can run their paste handler asynchronously.
+            usleep(105000);
+            if (!target_is_frontmost(target)) result = CG_INPUT_NO_FOCUS;
+            else if (!post_key_pair(pid, source, 36, 0, NULL, 0)) result = CG_INPUT_FAILED;
+        }
+        CFRelease(source);
+        return result;
+    }
 }
 
 int cg_keychain_set(const char *service, const char *account, const unsigned char *data, size_t data_len) {

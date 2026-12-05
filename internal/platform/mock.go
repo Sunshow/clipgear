@@ -66,6 +66,7 @@ var (
 func NewMockPlatform() *MockPlatform {
 	return &MockPlatform{
 		watchCh:       make(chan RawSnapshot, 32),
+		current:       RawSnapshot{IsEmpty: true},
 		frontmost:     AppInfo{BundleID: "com.apple.Terminal", Name: "Terminal"},
 		accessibility: true,
 		screenCapture: true,
@@ -89,6 +90,7 @@ func cloneSnapshot(s RawSnapshot) RawSnapshot {
 	}
 	return RawSnapshot{
 		ChangeCount: s.ChangeCount,
+		IsEmpty:     s.IsEmpty,
 		Formats:     formats,
 		FileURLs:    slices.Clone(s.FileURLs),
 		IsSensitive: s.IsSensitive,
@@ -144,8 +146,16 @@ func (m *MockPlatform) ReadCurrent() (*RawSnapshot, error) {
 }
 
 func (m *MockPlatform) WriteFormats(formats []FormatData, fileURLs []string, markSelfWrite bool) error {
+	_, err := m.WriteFormatsIfUnchanged(-1, formats, fileURLs, markSelfWrite)
+	return err
+}
+
+func (m *MockPlatform) WriteFormatsIfUnchanged(expected int64, formats []FormatData, fileURLs []string, markSelfWrite bool) (int64, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if expected >= 0 && m.current.ChangeCount != expected {
+		return -1, ErrClipboardChanged
+	}
 	clonedFormats := make([]FormatData, len(formats))
 	for i, f := range formats {
 		clonedFormats[i] = FormatData{UTI: f.UTI, Bytes: slices.Clone(f.Bytes)}
@@ -162,12 +172,13 @@ func (m *MockPlatform) WriteFormats(formats []FormatData, fileURLs []string, mar
 	})
 	m.current = RawSnapshot{
 		ChangeCount: m.current.ChangeCount + 1,
+		IsEmpty:     len(formats) == 0 && len(fileURLs) == 0,
 		Formats:     cloneSnapshot(RawSnapshot{Formats: clonedFormats}).Formats,
 		FileURLs:    slices.Clone(fileURLs),
 		IsSensitive: false,
 		IsSelfWrite: markSelfWrite,
 	}
-	return nil
+	return m.current.ChangeCount, nil
 }
 
 func (m *MockPlatform) FrontmostApp() (*AppInfo, error) {

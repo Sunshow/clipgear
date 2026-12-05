@@ -45,6 +45,7 @@ func (a *Adapter) ReadCurrent() (*platform.RawSnapshot, error) {
 
 	out := &platform.RawSnapshot{
 		ChangeCount: int64(csnap.change_count),
+		IsEmpty:     csnap.is_empty != 0,
 		IsSensitive: csnap.is_sensitive != 0,
 		IsSelfWrite: csnap.is_self_write != 0,
 	}
@@ -109,6 +110,11 @@ func (a *Adapter) WatchChanges(ctx context.Context, pollIntervalMs int) (<-chan 
 }
 
 func (a *Adapter) WriteFormats(formats []platform.FormatData, fileURLs []string, markSelfWrite bool) error {
+	_, err := a.WriteFormatsIfUnchanged(-1, formats, fileURLs, markSelfWrite)
+	return err
+}
+
+func (a *Adapter) WriteFormatsIfUnchanged(expected int64, formats []platform.FormatData, fileURLs []string, markSelfWrite bool) (int64, error) {
 	var cMarker *C.char
 	if markSelfWrite {
 		cMarker = C.CString(model.SelfWriteMarkerUTI)
@@ -160,9 +166,12 @@ func (a *Adapter) WriteFormats(formats []platform.FormatData, fileURLs []string,
 		}
 	}
 
-	ok := C.cg_write_pasteboard(cFormats, C.size_t(len(formats)), cFiles, C.size_t(len(fileURLs)), cMarker)
-	if ok == 0 {
-		return errors.New("write NSPasteboard failed")
+	seq := C.cg_write_pasteboard(cFormats, C.size_t(len(formats)), cFiles, C.size_t(len(fileURLs)), cMarker, C.long(expected))
+	if seq == -2 {
+		return -1, platform.ErrClipboardChanged
 	}
-	return nil
+	if seq < 0 {
+		return -1, errors.New("write NSPasteboard failed")
+	}
+	return int64(seq), nil
 }

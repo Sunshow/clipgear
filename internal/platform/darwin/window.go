@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"strings"
 	"time"
+	"unicode/utf16"
 	"unsafe"
 
 	"clipgear/internal/platform"
@@ -268,6 +269,35 @@ func (a *Adapter) RestoreFocusAndPasteWithOptions(simulateCmdV bool, autoSubmit 
 	if autoSubmit {
 		submitFlag = 1
 	}
-	C.cg_restore_focus_and_paste_ex(C.int(pasteFlag), C.int(submitFlag))
-	return nil
+	return inputError(C.cg_restore_focus_and_paste_ex(C.int(pasteFlag), C.int(submitFlag)))
+}
+
+func inputError(result C.int) error {
+	switch result {
+	case C.CG_INPUT_OK:
+		return nil
+	case C.CG_INPUT_NO_FOCUS:
+		return errors.New("原输入窗口已关闭或失去焦点")
+	default:
+		return errors.New("未能向原输入窗口投递按键")
+	}
+}
+
+var _ platform.DirectPhraseTyper = (*Adapter)(nil)
+
+func (a *Adapter) TryTypePhrase(text string, autoSubmit bool) (bool, error) {
+	// Larger key bursts overflow the WindowServer queue in AppKit and WebKit targets.
+	if !platform.CanTypePhraseAsUnicode(text, 128) {
+		return false, nil
+	}
+	units := utf16.Encode([]rune(text))
+	submit := C.int(0)
+	if autoSubmit {
+		submit = 1
+	}
+	result := C.cg_type_phrase((*C.uint16_t)(&units[0]), C.size_t(len(units)), submit)
+	if result == C.CG_INPUT_UNSUPPORTED {
+		return false, nil
+	}
+	return true, inputError(result)
 }

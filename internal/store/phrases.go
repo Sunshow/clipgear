@@ -17,11 +17,27 @@ var (
 	ErrPhraseGroupMissing = errors.New("phrase group not found")
 )
 
+func (s *SQLiteStore) GetPhraseSlotContent(ctx context.Context, groupID string, slotNum int) (string, error) {
+	var content string
+	err := s.readDB.QueryRowContext(ctx, `
+		SELECT ps.content FROM phrase_slots ps JOIN phrase_groups pg ON pg.id = ps.group_id
+		WHERE ps.group_id = ? AND ps.slot_num = ? AND ps.deleted_at IS NULL AND pg.deleted_at IS NULL`,
+		groupID, slotNum,
+	).Scan(&content)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return content, err
+}
+
+// Keep in sync with model.NormalizePhraseEcho. The expression index also covers slots from older clients.
+const phraseEchoSQL = `rtrim(replace(replace(ltrim(content, char(65279)), char(13,10), char(10)), char(13), char(10)), char(10))`
+
 func (s *SQLiteStore) HasActivePhraseContent(ctx context.Context, content string) (bool, error) {
-	if strings.TrimSpace(content) == "" {
+	norm := model.NormalizePhraseEcho(content)
+	if strings.TrimSpace(norm) == "" {
 		return false, nil
 	}
-	norm := strings.ReplaceAll(content, "\r\n", "\n")
 	var dummy int
 	err := s.readDB.QueryRowContext(ctx, `
 		SELECT 1
@@ -29,9 +45,9 @@ func (s *SQLiteStore) HasActivePhraseContent(ctx context.Context, content string
 		JOIN phrase_groups pg ON pg.id = ps.group_id
 		WHERE ps.deleted_at IS NULL
 		  AND pg.deleted_at IS NULL
-		  AND (ps.content = ? OR REPLACE(ps.content, char(13), '') = ?)
+		  AND `+phraseEchoSQL+` = ?
 		LIMIT 1`,
-		content, norm,
+		norm,
 	).Scan(&dummy)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil

@@ -7,6 +7,9 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"clipgear/pkg/model"
 )
@@ -14,6 +17,7 @@ import (
 const SyncKeychainService = "com.sunshow.clipgear.sync"
 
 var ErrSecretNotFound = errors.New("secret not found")
+var ErrClipboardChanged = errors.New("剪贴板内容已更改")
 
 type FormatData struct {
 	UTI   string
@@ -22,6 +26,7 @@ type FormatData struct {
 
 type RawSnapshot struct {
 	ChangeCount int64
+	IsEmpty     bool // No native formats, including ones ClipGear cannot decode.
 	Formats     []FormatData
 	FileURLs    []string
 	IsSensitive bool
@@ -45,6 +50,9 @@ type ClipboardProvider interface {
 	WatchChanges(ctx context.Context, pollIntervalMs int) (<-chan RawSnapshot, error)
 	ReadCurrent() (*RawSnapshot, error)
 	WriteFormats(formats []FormatData, fileURLs []string, markSelfWrite bool) error
+	// WriteFormatsIfUnchanged checks the sequence immediately before replacement and returns the new sequence.
+	// An empty replacement with a non-negative expected sequence restores an empty clipboard.
+	WriteFormatsIfUnchanged(expected int64, formats []FormatData, fileURLs []string, markSelfWrite bool) (int64, error)
 }
 
 type AppDetector interface {
@@ -68,8 +76,24 @@ type PasteSubmitter interface {
 }
 
 type DirectPhraseTyper interface {
-	CanDirectTypePhrase(text string) bool
-	RestoreFocusAndTypePhrase(text string, autoSubmit bool) error
+	// Only (false, nil) requests a clipboard fallback. No input may have been sent in that case.
+	TryTypePhrase(text string, autoSubmit bool) (bool, error)
+}
+
+// Control characters such as Tab and Return have editing or submit semantics in some targets.
+// Longer phrases are more reliably delivered as a single paste.
+func CanTypePhraseAsUnicode(text string, maxUnits int) bool {
+	if text == "" || !utf8.ValidString(text) {
+		return false
+	}
+	units := 0
+	for _, r := range text {
+		units += utf16.RuneLen(r)
+		if units > maxUnits || unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+			return false
+		}
+	}
+	return true
 }
 
 type CredentialStore interface {

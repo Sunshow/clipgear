@@ -147,6 +147,15 @@ func HashText(plainText string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+// NormalizePhraseEcho accounts for clipboard encodings and a line ending appended on submit.
+// Preserve indentation, spaces, punctuation and internal line breaks.
+func NormalizePhraseEcho(text string) string {
+	text = strings.TrimLeft(text, "\uFEFF")
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	text = strings.ReplaceAll(text, "\r", "\n")
+	return strings.TrimRight(text, "\n")
+}
+
 func MakeSnippet(s string, maxRunes int) (snippet string, truncated bool) {
 	if maxRunes <= 0 {
 		return "", len(s) > 0

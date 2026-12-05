@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -197,6 +198,8 @@ func (a *Adapter) ReadCurrent() (*platform.RawSnapshot, error) {
 
 	a.clipMu.Lock()
 	defer a.clipMu.Unlock()
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 
 	if err := openClipboardWithRetry(8, 15*time.Millisecond); err != nil {
 		return nil, err
@@ -204,8 +207,10 @@ func (a *Adapter) ReadCurrent() (*platform.RawSnapshot, error) {
 	defer procCloseClipboard.Call()
 
 	seq := clipboardSequenceNumber()
+	formatCount, _, _ := procCountClipboardFormats.Call()
 	out := &platform.RawSnapshot{
 		ChangeCount: int64(seq),
+		IsEmpty:     formatCount == 0,
 	}
 
 	if isFormatAvailable(cfSelfMarker) || (seq != 0 && seq == a.lastSelfWriteSq.Load()) {
@@ -357,6 +362,11 @@ func (a *Adapter) WatchChanges(ctx context.Context, pollIntervalMs int) (<-chan 
 }
 
 func (a *Adapter) WriteFormats(formats []platform.FormatData, fileURLs []string, markSelfWrite bool) error {
+	_, err := a.WriteFormatsIfUnchanged(-1, formats, fileURLs, markSelfWrite)
+	return err
+}
+
+func (a *Adapter) WriteFormatsIfUnchanged(expected int64, formats []platform.FormatData, fileURLs []string, markSelfWrite bool) (int64, error) {
 	ensureRegisteredFormats()
 
 	// Validate all inputs up front BEFORE EmptyClipboard so invalid writes never clobber existing clipboard content.
@@ -365,22 +375,23 @@ func (a *Adapter) WriteFormats(formats []platform.FormatData, fileURLs []string,
 		data []byte
 	}
 	var entries []preparedEntry
+	clearOnly := expected >= 0 && len(formats) == 0 && len(fileURLs) == 0
 
 	if len(fileURLs) > 0 {
 		cleanPaths := make([]string, 0, len(fileURLs))
 		for _, raw := range fileURLs {
 			if !utf8.ValidString(raw) {
-				return errors.New("invalid UTF-8 file path")
+				return -1, errors.New("invalid UTF-8 file path")
 			}
 			p := strings.TrimSpace(raw)
 			if p == "" {
-				return errors.New("empty file path")
+				return -1, errors.New("empty file path")
 			}
 			cleanPaths = append(cleanPaths, p)
 		}
 		dropBytes, err := wincodec.BuildDropFilesUTF16(cleanPaths)
 		if err != nil {
-			return err
+			return -1, err
 		}
 		entries = append(entries, preparedEntry{cf: cfHDrop, data: dropBytes})
 		if cfPreferredDropEffect != 0 {
@@ -388,18 +399,18 @@ func (a *Adapter) WriteFormats(formats []platform.FormatData, fileURLs []string,
 			binary.LittleEndian.PutUint32(dropEffectCopy[:], 1) // DROPEFFECT_COPY = 1
 			entries = append(entries, preparedEntry{cf: cfPreferredDropEffect, data: dropEffectCopy[:]})
 		}
-	} else {
+	} else if !clearOnly {
 		if len(formats) == 0 {
-			return errors.New("no clipboard formats or files provided")
+			return -1, errors.New("no clipboard formats or files provided")
 		}
 		for _, f := range formats {
 			if f.UTI == "" || !utf8.ValidString(f.UTI) {
-				return errors.New("invalid clipboard format UTI")
+				return -1, errors.New("invalid clipboard format UTI")
 			}
 			switch f.UTI {
 			case "public.utf8-plain-text":
 				if !utf8.Valid(f.Bytes) {
-					return errors.New("invalid UTF-8 text payload")
+					return -1, errors.New("invalid UTF-8 text payload")
 				}
 				units := utf16.Encode([]rune(string(f.Bytes)))
 				units = append(units, 0)
@@ -463,29 +474,29 @@ func (a *Adapter) WriteFormats(formats []platform.FormatData, fileURLs []string,
 			}
 		}
 		if len(entries) == 0 {
-			return errors.New("no valid clipboard entries produced")
+			return -1, errors.New("no valid clipboard entries produced")
 		}
 	}
 
-	if markSelfWrite && cfSelfMarker != 0 {
+	if markSelfWrite && !clearOnly && cfSelfMarker != 0 {
 		entries = append(entries, preparedEntry{cf: cfSelfMarker, data: []byte("1")})
 	}
 
 	a.clipMu.Lock()
 	defer a.clipMu.Unlock()
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 
 	if err := openClipboardWithRetry(8, 15*time.Millisecond); err != nil {
-		return err
+		return -1, err
 	}
-	defer func() {
-		procCloseClipboard.Call()
-		if markSelfWrite {
-			a.lastSelfWriteSq.Store(clipboardSequenceNumber())
-		}
-	}()
+	defer procCloseClipboard.Call()
+	if expected >= 0 && int64(clipboardSequenceNumber()) != expected {
+		return -1, platform.ErrClipboardChanged
+	}
 
 	if r, _, err := procEmptyClipboard.Call(); r == 0 {
-		return fmt.Errorf("EmptyClipboard failed: %w", err)
+		return -1, fmt.Errorf("EmptyClipboard failed: %w", err)
 	}
 
 	var firstErr error
@@ -500,7 +511,11 @@ func (a *Adapter) WriteFormats(formats []platform.FormatData, fileURLs []string,
 		wrote++
 	}
 	if wrote == 0 && firstErr != nil {
-		return firstErr
+		return -1, firstErr
 	}
-	return nil
+	seq := clipboardSequenceNumber()
+	if markSelfWrite {
+		a.lastSelfWriteSq.Store(seq)
+	}
+	return int64(seq), nil
 }

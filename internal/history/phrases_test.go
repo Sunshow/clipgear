@@ -2,6 +2,7 @@ package history_test
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
@@ -165,17 +166,17 @@ type mockDirectTyper struct {
 	directTypedText       string
 	directTypedAutoSubmit bool
 	directTypeCalls       int
+	dispatchErr           error
 }
 
-func (m *mockDirectTyper) CanDirectTypePhrase(text string) bool {
-	return len(text) > 0 && text[0] != '\n'
-}
-
-func (m *mockDirectTyper) RestoreFocusAndTypePhrase(text string, autoSubmit bool) error {
+func (m *mockDirectTyper) TryTypePhrase(text string, autoSubmit bool) (bool, error) {
+	if !platform.CanTypePhraseAsUnicode(text, 128) {
+		return false, nil
+	}
 	m.directTypeCalls++
 	m.directTypedText = text
 	m.directTypedAutoSubmit = autoSubmit
-	return nil
+	return true, m.dispatchErr
 }
 
 func TestPastePhrase_DirectUnicodeTyperFastPath_SkipsClipboardCompletely(t *testing.T) {
@@ -223,6 +224,24 @@ func TestPastePhrase_DirectUnicodeTyperFastPath_SkipsClipboardCompletely(t *test
 		t.Fatalf("expected zero clipboard writes and zero Cmd+V fallback calls on direct typer fast path, got writes=%d pastes=%d",
 			len(baseMock.WriteHistory), baseMock.PasteCalls)
 	}
+	if err := svc.PastePhrase(ctx, grpID, 1, false); err != nil || typer.directTypedAutoSubmit || typer.directTypeCalls != 2 {
+		t.Fatalf("immediate insert-only err=%v submit=%v calls=%d", err, typer.directTypedAutoSubmit, typer.directTypeCalls)
+	}
+	typer.dispatchErr = errors.New("partial dispatch")
+	if err := svc.PastePhrase(ctx, grpID, 1, true); !errors.Is(err, typer.dispatchErr) || len(baseMock.WriteHistory) != 0 {
+		t.Fatalf("partial dispatch retried or lost error: err=%v writes=%d", err, len(baseMock.WriteHistory))
+	}
+	// An IME can copy committed text even though the sender never wrote the clipboard.
+	if err := svc.ClearPhraseSlot(ctx, grpID, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Ingest(ctx, capture.IngestPayload{PrimaryType: model.TypeText, PlainText: "\uFEFF继续执行并跑完整单测\r\n"}); err != nil {
+		t.Fatal(err)
+	}
+	items, err := svc.ListItems(ctx, model.ListQuery{Filter: model.FilterAll, Limit: 10})
+	if err != nil || len(items.Items) != 0 {
+		t.Fatalf("recent direct input echo: items=%+v err=%v", items, err)
+	}
 }
 
 func TestPastePhrase_NeverPollutesHistory_EvenWhenRemoteBridgeStripsMarkers(t *testing.T) {
@@ -253,7 +272,7 @@ func TestPastePhrase_NeverPollutesHistory_EvenWhenRemoteBridgeStripsMarkers(t *t
 
 	groups, _ := svc.ListPhraseGroups(ctx)
 	grpID := groups[0].ID
-	const phraseText = "PR已合并，清理分支并完成任务"
+	const phraseText = "PR已合并\r\n  清理分支并完成任务"
 	if _, err := svc.UpsertPhraseSlot(ctx, grpID, 1, "合并收尾", phraseText); err != nil {
 		t.Fatalf("UpsertPhraseSlot: %v", err)
 	}
@@ -318,9 +337,8 @@ func TestPastePhrase_NeverPollutesHistory_EvenWhenRemoteBridgeStripsMarkers(t *t
 	groupsB, _ := svcB.ListPhraseGroups(ctx)
 	_, _ = svcB.UpsertPhraseSlot(ctx, groupsB[0].ID, 1, "合并收尾", phraseText)
 	if err := svcB.Ingest(ctx, capture.IngestPayload{
-		PrimaryType: model.TypeText,
-		PlainText:   phraseText,
-		SourceApp:   platform.AppInfo{BundleID: "exe:C:\\Program Files\\Netease\\UURemote\\UURemote.exe", Name: "UU远程"},
+		PrimaryType: model.TypeRichText,
+		PlainText:   "\uFEFFPR已合并\r  清理分支并完成任务\r\n",
 	}); err != nil {
 		t.Fatalf("svcB Ingest echoed phrase error = %v", err)
 	}
@@ -329,6 +347,10 @@ func TestPastePhrase_NeverPollutesHistory_EvenWhenRemoteBridgeStripsMarkers(t *t
 	listB, _ := svcB.ListItems(ctx, model.ListQuery{Filter: model.FilterAll, Limit: 10})
 	if len(listA.Items) != 0 || len(listB.Items) != 0 {
 		t.Fatalf("expected 0 items in clipboard history on both devices, got A=%+v B=%+v", listA.Items, listB.Items)
+	}
+	// Real edits (including indentation changes) still enter history.
+	if err := svcB.Ingest(ctx, capture.IngestPayload{PrimaryType: model.TypeText, PlainText: "PR已合并\n清理分支并完成任务"}); err != nil {
+		t.Fatal(err)
 	}
 
 	// 清空该快捷短语槽位后，普通复制该文本应恢复正常入库
@@ -342,7 +364,7 @@ func TestPastePhrase_NeverPollutesHistory_EvenWhenRemoteBridgeStripsMarkers(t *t
 		t.Fatalf("svcB Ingest after ClearPhraseSlot: %v", err)
 	}
 	listBAfterClear, _ := svcB.ListItems(ctx, model.ListQuery{Filter: model.FilterAll, Limit: 10})
-	if len(listBAfterClear.Items) != 1 {
+	if len(listBAfterClear.Items) != 2 {
 		t.Fatalf("expected normal copy ingested once phrase slot is cleared, got %+v", listBAfterClear.Items)
 	}
 }
@@ -410,5 +432,53 @@ func TestPastePhrase_DefaultRestoreDelayProtectsSlowAsyncPaste_AndInheritsAcross
 	finalSnap, _ := mockPlat.ReadCurrent()
 	if len(finalSnap.Formats) != 1 || finalSnap.Formats[0].UTI != "public.png" {
 		t.Fatalf("expected original PNG clipboard inherited and restored after consecutive phrase sends with bridge rewrite, got %+v", finalSnap)
+	}
+}
+
+type copyDuringRestore struct{ *platform.MockPlatform }
+
+func (c copyDuringRestore) WriteFormatsIfUnchanged(seq int64, formats []platform.FormatData, files []string, self bool) (int64, error) {
+	if len(formats) > 0 && string(formats[0].Bytes) == "original" {
+		c.PushSnapshot(platform.RawSnapshot{ChangeCount: seq + 1, Formats: []platform.FormatData{
+			{UTI: "public.utf8-plain-text", Bytes: []byte("new user copy")},
+		}})
+	}
+	return c.MockPlatform.WriteFormatsIfUnchanged(seq, formats, files, self)
+}
+
+func TestPastePhrase_RespectsCopyBetweenRestoreCheckAndWrite(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLiteStore(filepath.Join(t.TempDir(), "clips.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	clip := copyDuringRestore{platform.NewMockPlatform()}
+	svc := history.NewService(nil, st, nil, clip, clip, clip, nil)
+	svc.SetPhraseRestoreDelayForTest(time.Millisecond)
+	if _, err := svc.ListPhraseGroups(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.UpsertPhraseSlot(ctx, model.DefaultPhraseGroupID, 1, "", "first\nsecond"); err != nil {
+		t.Fatal(err)
+	}
+	clip.PushSnapshot(platform.RawSnapshot{ChangeCount: 10, Formats: []platform.FormatData{
+		{UTI: "public.utf8-plain-text", Bytes: []byte("original")},
+	}})
+	if err := svc.PastePhrase(ctx, model.DefaultPhraseGroupID, 1, true); err != nil {
+		t.Fatal(err)
+	}
+	svc.Wait()
+	current, err := clip.ReadCurrent()
+	if err != nil || len(current.Formats) != 1 || string(current.Formats[0].Bytes) != "new user copy" {
+		t.Fatalf("clipboard after concurrent copy = %+v, err = %v", current, err)
+	}
+	clip.PushSnapshot(platform.RawSnapshot{IsEmpty: true, ChangeCount: 20})
+	if err := svc.PastePhrase(ctx, model.DefaultPhraseGroupID, 1, false); err != nil {
+		t.Fatal(err)
+	}
+	svc.Wait()
+	if current, err := clip.ReadCurrent(); err != nil || !current.IsEmpty {
+		t.Fatalf("expected original empty clipboard, got %+v, err = %v", current, err)
 	}
 }

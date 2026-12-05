@@ -417,18 +417,22 @@ func sendSyntheticCtrlV() {
 	)
 }
 
-func sendSyntheticReturn() {
+func sendSyntheticReturn() error {
 	seq := make([]keyboardInputRecord, 0, 10)
 	seq = appendModifierReleaseInputs(seq)
 	seq = append(seq,
 		makeKeyInput(vkReturn, false),
 		makeKeyInput(vkReturn, true),
 	)
-	procSendInput.Call(
+	inserted, _, err := procSendInput.Call(
 		uintptr(len(seq)),
 		uintptr(unsafe.Pointer(&seq[0])),
 		unsafe.Sizeof(seq[0]),
 	)
+	if inserted != uintptr(len(seq)) {
+		return fmt.Errorf("SendInput delivered %d of %d events: %v", inserted, len(seq), err)
+	}
+	return nil
 }
 
 func restoreTargetWindowFast(targetHwnd uintptr) {
@@ -464,30 +468,24 @@ func executeWindowsRestoreFocusAndPaste(pasteToSettings bool, settingsHwnd uintp
 	}
 }
 
-func (a *Adapter) CanDirectTypePhrase(text string) bool {
-	if text == "" || strings.ContainsAny(text, "\r\n") {
-		return false
+func (a *Adapter) TryTypePhrase(text string, autoSubmit bool) (bool, error) {
+	if !platform.CanTypePhraseAsUnicode(text, 512) {
+		return false, nil
 	}
 	a.focusMu.Lock()
 	toSettings := a.pasteTargetIsSettings && a.settingsOpen && a.settingsHwnd != 0
-	a.focusMu.Unlock()
-	if toSettings {
-		return false
-	}
-	return len(utf16.Encode([]rune(text))) <= 512
-}
-
-func (a *Adapter) RestoreFocusAndTypePhrase(text string, autoSubmit bool) error {
-	a.focusMu.Lock()
 	targetHwnd := a.previousExternalHwnd
 	a.focusMu.Unlock()
+	if toSettings {
+		return false, nil
+	}
 
 	restoreTargetWindowFast(targetHwnd)
+	if fg, _, _ := procGetForegroundWindow.Call(); targetHwnd == 0 || fg != targetHwnd {
+		return true, errors.New("原输入窗口已关闭或失去焦点")
+	}
 
 	units := utf16.Encode([]rune(text))
-	if len(units) == 0 {
-		return nil
-	}
 	seq := make([]keyboardInputRecord, 0, len(units)*2+10)
 	seq = appendModifierReleaseInputs(seq)
 	for _, u := range units {
@@ -496,17 +494,22 @@ func (a *Adapter) RestoreFocusAndTypePhrase(text string, autoSubmit bool) error 
 			makeUnicodeCharInput(u, true),
 		)
 	}
-	procSendInput.Call(
+	inserted, _, err := procSendInput.Call(
 		uintptr(len(seq)),
 		uintptr(unsafe.Pointer(&seq[0])),
 		unsafe.Sizeof(seq[0]),
 	)
-	if autoSubmit {
-		// 留 45ms 让 Electron / WebView 控制型输入框刷出 WM_CHAR 文本状态后再发送回车提交
-		time.Sleep(45 * time.Millisecond)
-		sendSyntheticReturn()
+	if inserted != uintptr(len(seq)) {
+		return true, fmt.Errorf("SendInput delivered %d of %d events: %v", inserted, len(seq), err)
 	}
-	return nil
+	if autoSubmit {
+		time.Sleep(45 * time.Millisecond)
+		if fg, _, _ := procGetForegroundWindow.Call(); fg != targetHwnd {
+			return true, errors.New("提交前原输入窗口已失去焦点")
+		}
+		return true, sendSyntheticReturn()
+	}
+	return true, nil
 }
 
 func (a *Adapter) RestoreFocusAndPaste(simulatePaste bool) error {
@@ -516,7 +519,7 @@ func (a *Adapter) RestoreFocusAndPaste(simulatePaste bool) error {
 	targetHwnd := a.previousExternalHwnd
 	a.focusMu.Unlock()
 
-	go executeWindowsRestoreFocusAndPaste(pasteToSettings, settingsHwnd, targetHwnd, simulatePaste, false)
+	executeWindowsRestoreFocusAndPaste(pasteToSettings, settingsHwnd, targetHwnd, simulatePaste, false)
 	return nil
 }
 

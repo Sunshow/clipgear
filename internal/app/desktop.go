@@ -1246,7 +1246,9 @@ func (d *DesktopApp) isPopupVisible() bool {
 }
 
 func (d *DesktopApp) SuppressGlobalShortcuts(dur time.Duration) {
-	if dur <= 0 {
+	// macOS posts synthetic keys directly to the captured process. Genuine
+	// shortcuts can immediately open the next panel while a send completes.
+	if runtime.GOOS == "darwin" || dur <= 0 {
 		return
 	}
 	d.suppressShortcutsUntil.Store(time.Now().Add(dur).UnixMilli())
@@ -1297,8 +1299,9 @@ func (d *DesktopApp) showPopupInternal(fromTrayClick bool) {
 	if d.phrasesWin != nil && d.isPhrasesPopupVisible() {
 		d.suppressPhrasesBlurUntil.Store(time.Now().Add(200 * time.Millisecond).UnixMilli())
 		d.phrasesWin.Hide()
+	} else {
+		_ = d.winInt.CapturePreviousApp(model.AppBundleID)
 	}
-	_ = d.winInt.CapturePreviousApp(model.AppBundleID)
 	cfg := d.cfgMgr.Get()
 	d.suppressBlurUntil.Store(time.Now().Add(180 * time.Millisecond).UnixMilli())
 
@@ -1436,8 +1439,9 @@ func (d *DesktopApp) ShowPhrasesPopup() {
 		d.contextMenuOpen.Store(false)
 		d.popupWin.Hide()
 		d.restorePopupInputSource()
+	} else {
+		_ = d.winInt.CapturePreviousApp(model.AppBundleID)
 	}
-	_ = d.winInt.CapturePreviousApp(model.AppBundleID)
 	cfg := d.cfgMgr.Get()
 	d.suppressPhrasesBlurUntil.Store(time.Now().Add(180 * time.Millisecond).UnixMilli())
 

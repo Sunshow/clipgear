@@ -141,6 +141,7 @@ type Store interface {
 	SetItemCollections(ctx context.Context, itemID string, collectionIDs []string, nowMs int64) error
 
 	ListPhraseGroups(ctx context.Context) ([]model.PhraseGroup, error)
+	GetPhraseSlotContent(ctx context.Context, groupID string, slotNum int) (string, error)
 	CreatePhraseGroup(ctx context.Context, id, name string, nowMs int64) (*model.PhraseGroup, error)
 	RenamePhraseGroup(ctx context.Context, id, name string, nowMs int64) error
 	ReorderPhraseGroups(ctx context.Context, orderedIDs []string, nowMs int64) error

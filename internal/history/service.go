@@ -88,27 +88,21 @@ type thumbJob struct {
 }
 
 type DefaultService struct {
-	cfgMgr             config.Manager
-	store              store.Store
-	blobs              blob.Manager
-	clipboard          platform.ClipboardProvider
-	appDetect          platform.AppDetector
-	win                platform.WindowIntegration
+	cfgMgr              config.Manager
+	store               store.Store
+	blobs               blob.Manager
+	clipboard           platform.ClipboardProvider
+	appDetect           platform.AppDetector
+	win                 platform.WindowIntegration
 	events              EventEmitter
 	phraseRestoreDelay  time.Duration
 	multiPasteStepDelay time.Duration
-	phraseSendMu        sync.Mutex
-	phraseRestoreMu    sync.Mutex
-	phraseRestoreGen   uint64
-	pendingPhraseSeq   int64
-	pendingPhraseText  string
-	hasPendingOrig     bool
-	pendingOrigFormats []platform.FormatData
-	pendingOrigFiles   []string
-	blobMu             sync.RWMutex
-	bgWg               sync.WaitGroup
-	thumbCh            chan thumbJob
-	iconInFlight       sync.Map
+	pasteMu             sync.Mutex
+	pendingPhrase       *phraseRestore
+	blobMu              sync.RWMutex
+	bgWg                sync.WaitGroup
+	thumbCh             chan thumbJob
+	iconInFlight        sync.Map
 }
 
 func NewService(
@@ -121,17 +115,16 @@ func NewService(
 	events EventEmitter,
 ) *DefaultService {
 	return &DefaultService{
-		cfgMgr:             cfgMgr,
-		store:              st,
-		blobs:              blobs,
-		clipboard:          clipboard,
-		appDetect:          appDetect,
-		win:                win,
+		cfgMgr:              cfgMgr,
+		store:               st,
+		blobs:               blobs,
+		clipboard:           clipboard,
+		appDetect:           appDetect,
+		win:                 win,
 		events:              events,
 		phraseRestoreDelay:  1800 * time.Millisecond,
 		multiPasteStepDelay: 120 * time.Millisecond,
-		pendingPhraseSeq:    -1,
-		thumbCh:            make(chan thumbJob, 64),
+		thumbCh:             make(chan thumbJob, 64),
 	}
 }
 
@@ -458,17 +451,21 @@ func (s *DefaultService) Ingest(ctx context.Context, p capture.IngestPayload) er
 			transientRecordKeys = append(transientRecordKeys, "transient:"+contentHash)
 
 		default:
-			if matcher, ok := s.store.(store.ActivePhraseMatcher); ok && plainText != "" {
-				if matched, mErr := matcher.HasActivePhraseContent(ctx, plainText); mErr == nil && matched {
-					suppressedEcho = true
-					return nil
-				}
-			}
 			contentHash = model.HashText(plainText)
-			echoCheckKeys = append(echoCheckKeys, "relay:"+contentHash)
+			echoCheckKeys = append(echoCheckKeys, "relay:"+contentHash, phraseEchoKey(plainText))
 			if echoSup != nil && echoSup.ShouldSuppressClipboardEcho(echoCheckKeys) {
 				suppressedEcho = true
 				return nil
+			}
+			if matcher, ok := s.store.(store.ActivePhraseMatcher); ok && plainText != "" {
+				matched, err := matcher.HasActivePhraseContent(ctx, plainText)
+				if err != nil {
+					return err
+				}
+				if matched {
+					suppressedEcho = true
+					return nil
+				}
 			}
 			transientRecordKeys = append(transientRecordKeys, "transient:"+contentHash)
 
@@ -1011,6 +1008,8 @@ func plainTextToHTMLBlock(plain string) string {
 }
 
 func (s *DefaultService) PasteItem(ctx context.Context, id string, mode model.PasteMode) error {
+	s.pasteMu.Lock()
+	defer s.pasteMu.Unlock()
 	detail, formats, err := s.store.GetItemByID(ctx, id)
 	if err != nil {
 		return err
@@ -1084,6 +1083,8 @@ func (s *DefaultService) PasteItems(ctx context.Context, ids []string, mode mode
 	if len(cleanIDs) == 1 {
 		return s.PasteItem(ctx, cleanIDs[0], mode)
 	}
+	s.pasteMu.Lock()
+	defer s.pasteMu.Unlock()
 
 	type loadedEntry struct {
 		detail  *model.ClipItemDetail

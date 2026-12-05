@@ -352,6 +352,31 @@ describe('Quick Phrases HUD, Settings Panel, and Popup Integration', () => {
     wrapper.unmount()
   })
 
+  it('handles a physical slot key during initial load and leaves IME candidate selection in the editor', async () => {
+    const { api } = createPhrasesMockEnv()
+    const groups = await api.listPhraseGroups!()
+    let finishLoad!: (value: PhraseGroup[]) => void
+    vi.mocked(api.listPhraseGroups!).mockReturnValueOnce(new Promise(resolve => { finishLoad = resolve }))
+    const wrapper = mount(PhrasesView, { props: { api }, attachTo: document.body })
+    const imeDigit = () => new KeyboardEvent('keydown', {
+      key: 'Process', code: 'Digit1', keyCode: 229, isComposing: true, bubbles: true, cancelable: true,
+    })
+    try {
+      window.dispatchEvent(imeDigit())
+      finishLoad(groups)
+      await flushPromises()
+      expect(api.pastePhrase).toHaveBeenCalledTimes(1)
+      expect(api.pastePhrase).toHaveBeenCalledWith('grp-1', 1, true)
+      await wrapper.find('[data-testid="phrase-slot-edit-1"]').trigger('click')
+      const event = imeDigit()
+      wrapper.find('[data-testid="phrase-editor-content"]').element.dispatchEvent(event)
+      expect(event.defaultPrevented).toBe(false)
+      expect(api.pastePhrase).toHaveBeenCalledTimes(1)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('supports managing phrase groups/slots, recording quickPhraseShortcut, and toggling syncSettingsEnabled in SettingsView', async () => {
     const { api } = createPhrasesMockEnv()
     const wrapper = mount(SettingsView, { props: { api } })

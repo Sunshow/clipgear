@@ -21,6 +21,7 @@ var (
 
 	// Clipboard (user32)
 	procGetClipboardSequenceNumber = modUser32.NewProc("GetClipboardSequenceNumber")
+	procCountClipboardFormats      = modUser32.NewProc("CountClipboardFormats")
 	procOpenClipboard              = modUser32.NewProc("OpenClipboard")
 	procCloseClipboard             = modUser32.NewProc("CloseClipboard")
 	procEmptyClipboard             = modUser32.NewProc("EmptyClipboard")

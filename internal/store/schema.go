@@ -161,6 +161,8 @@ CREATE TABLE IF NOT EXISTS phrase_slots (
     origin_device_id TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (group_id, slot_num)
 );
+
+CREATE INDEX IF NOT EXISTS idx_phrase_slots_echo ON phrase_slots(` + phraseEchoSQL + `) WHERE deleted_at IS NULL;
 `
 
 func ensureSchemaMigrations(db *sql.DB) error {

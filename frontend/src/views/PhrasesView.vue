@@ -3,6 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import { defaultBackendAPI, type BackendAPI } from '../api/bridge'
 import { useTheme } from '../composables/useTheme'
 import {
+  extractDigitSlotNum,
   isPrimaryModifierOnly,
   isWindowsPlatform,
   matchesPhraseGroupSwitch,
@@ -43,7 +44,8 @@ const renameGroupDraft = ref('')
 const renameGroupInputEl = ref<HTMLInputElement | null>(null)
 
 let toastTimer: ReturnType<typeof setTimeout> | null = null
-let sendingInFlight = false
+let pendingSend: symbol | null = null
+let groupLoad: Promise<void> | null = null
 let unmounted = false
 
 const themeMode = computed(() => config.value?.theme ?? 'system')
@@ -140,6 +142,11 @@ async function refreshGroups() {
   rememberGroupId(matched.id)
 }
 
+function loadPopupGroups() {
+  groupLoad ??= refreshGroups().finally(() => { groupLoad = null })
+  return groupLoad
+}
+
 function selectGroup(id: string) {
   groupMenu.value = null
   previewSlotNum.value = null
@@ -207,26 +214,29 @@ async function clearCurrentEditingSlot() {
 }
 
 async function triggerSend(slotNum: number, autoSubmit: boolean) {
-  if (sendingInFlight) return
-  const grp = activeGroup.value
-  const slot = normalizedSlots.value[slotNum - 1]
-  if (!grp || !slot) return
-  selectedSlotNum.value = slotNum
-  if (!slot.content.trim()) {
-    showToast(
-      `槽位 [${formatKeycap(slotNum)}] 为空，点击或按 ${isWin ? 'Ctrl+E' : '⌘E'} 添加预设短语`,
-    )
-    return
-  }
-  previewSlotNum.value = null
-  editingSlotNum.value = null
-  sendingInFlight = true
+  if (pendingSend) return
+  const send = Symbol()
+  pendingSend = send
   try {
+    if (!activeGroup.value) await loadPopupGroups()
+    if (pendingSend !== send) return
+    const grp = activeGroup.value
+    const slot = normalizedSlots.value[slotNum - 1]
+    if (!grp || !slot) return
+    selectedSlotNum.value = slotNum
+    if (!slot.content.trim()) {
+      showToast(
+        `槽位 [${formatKeycap(slotNum)}] 为空，点击或按 ${isWin ? 'Ctrl+E' : '⌘E'} 添加预设短语`,
+      )
+      return
+    }
+    previewSlotNum.value = null
+    editingSlotNum.value = null
     await props.api.pastePhrase?.(grp.id, slotNum, autoSubmit)
   } catch (err) {
     reportError(err)
   } finally {
-    sendingInFlight = false
+    if (pendingSend === send) pendingSend = null
   }
 }
 
@@ -327,8 +337,12 @@ async function onRequestAccessibility() {
 }
 
 function onGlobalKeyDown(e: KeyboardEvent) {
-  if (e.isComposing || e.keyCode === 229) {
-    return
+  const composing = e.isComposing || e.keyCode === 229
+  const isEnter = e.key === 'Enter' || (composing && (e.code === 'Enter' || e.code === 'NumpadEnter'))
+  const textInput = e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement
+  if (composing) {
+    if (textInput || editingSlotNum.value !== null || creatingGroup.value || renamingGroupId.value) return
+    if (!isEnter && extractDigitSlotNum(e) === null) return
   }
 
   if (groupMenu.value) {
@@ -370,7 +384,7 @@ function onGlobalKeyDown(e: KeyboardEvent) {
   }
 
   // 顶部分组新建/重命名输入框聚焦时放行原生输入
-  if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) {
+  if (textInput) {
     return
   }
 
@@ -386,15 +400,16 @@ function onGlobalKeyDown(e: KeyboardEvent) {
       openSlotEditor(previewSlotNum.value)
       return
     }
-    if (e.key === 'Enter' && !e.metaKey && !e.ctrlKey && !(e.target instanceof HTMLButtonElement)) {
+    if (isEnter && !e.metaKey && !e.ctrlKey && !(e.target instanceof HTMLButtonElement)) {
       e.preventDefault()
-      void triggerSend(previewSlotNum.value, !e.altKey)
+      if (!e.repeat) void triggerSend(previewSlotNum.value, !e.altKey)
     }
     return
   }
 
   if (e.key === 'Escape') {
     e.preventDefault()
+    pendingSend = null
     void props.api.hidePhrasesPopup?.().catch(reportError)
     return
   }
@@ -485,11 +500,11 @@ function onGlobalKeyDown(e: KeyboardEvent) {
   }
 
   // Enter / Option+Enter 触发当前选中行（忽略长按自动重复）
-  if (e.key === 'Enter' && !e.ctrlKey) {
+  if (isEnter && !e.ctrlKey) {
     e.preventDefault()
     if (e.repeat) return
     const cur = selectedSlot.value
-    if (cur && !cur.content.trim()) {
+    if (activeGroup.value && cur && !cur.content.trim()) {
       openSlotEditor(cur.slotNum)
       return
     }
@@ -515,16 +530,21 @@ function closeMenusOnClick() {
   groupMenu.value = null
 }
 
+function onWindowBlur() {
+  pendingSend = null
+}
+
 const unsubs: Array<() => void> = []
 
 onMounted(async () => {
   window.addEventListener('keydown', onGlobalKeyDown)
   window.addEventListener('click', closeMenusOnClick)
+  window.addEventListener('blur', onWindowBlur)
 
   unsubs.push(
     props.api.onEvent('phrases:shown', (data: any) => {
       if (unmounted) return
-      sendingInFlight = false
+      if (activeGroup.value) pendingSend = null
       groupMenu.value = null
       previewSlotNum.value = null
       editingSlotNum.value = null
@@ -532,7 +552,7 @@ onMounted(async () => {
       if (typeof data?.accessibilityTrusted === 'boolean') {
         accessibilityTrusted.value = data.accessibilityTrusted
       }
-      void refreshGroups().catch(reportError)
+      void loadPopupGroups().catch(reportError)
     }),
     props.api.onEvent('phrases:changed', () => {
       if (unmounted) return
@@ -554,11 +574,11 @@ onMounted(async () => {
     const [cfg, trusted] = await Promise.all([
       props.api.getConfig(),
       props.api.getAccessibilityStatus(),
+      loadPopupGroups(),
     ])
     if (unmounted) return
     config.value = cfg
     accessibilityTrusted.value = trusted
-    await refreshGroups()
   } catch (err) {
     reportError(err)
   }
@@ -566,6 +586,8 @@ onMounted(async () => {
 
 onUnmounted(() => {
   unmounted = true
+  pendingSend = null
+  window.removeEventListener('blur', onWindowBlur)
   window.removeEventListener('keydown', onGlobalKeyDown)
   window.removeEventListener('click', closeMenusOnClick)
   if (toastTimer) {
@@ -783,7 +805,9 @@ onUnmounted(() => {
     <div class="px-3 py-1.5 border-t border-black/8 dark:border-white/10 flex items-center justify-between gap-2 text-[10.5px] text-neutral-500">
       <span class="truncate">
         {{
-          isWin
+          !accessibilityTrusted
+            ? '选择短语后，请在原窗口手动粘贴'
+            : isWin
             ? '1-0 发送 · Alt+数字 仅粘贴 · Tab/[ ]/Ctrl+1-9 切组 · Space 预览'
             : '1-0 发送 · ⌥+数字 仅粘贴 · Tab/[ ]/⌃1-9 切组 · Space 预览'
         }}
