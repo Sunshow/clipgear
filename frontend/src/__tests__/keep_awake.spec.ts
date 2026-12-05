@@ -254,11 +254,11 @@ describe('Keep Awake Feature (Opt-in Settings, Mode Sub-option, Shortcut & Popup
         screenshotEnabled: true,
         keepAwakeEnabled: true,
         keepAwakeMode: 'display',
-        keepAwakeShortcut: 'Alt+Shift+K',
+        keepAwakeShortcut: 'Alt+Shift+M',
       }),
     )
     await flushPromises()
-    expect(btn.attributes('title')).toBe('正在阻止息屏与休眠（点击关闭） (⌥⇧K)')
+    expect(btn.attributes('title')).toBe('正在阻止息屏与休眠（点击关闭） (⌥⇧M)')
 
     // 6. 在设置中关闭功能开关后：主弹窗立即隐藏该按钮并重置激活态
     emit(

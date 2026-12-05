@@ -61,13 +61,13 @@ func TestKeepAwake_OptInGate_ModeLiveSwitch_ShortcutIsolation_AndAutoRelease(t *
 	}
 
 	// 2. 未开启功能时预先保存快捷键：规范化入库但不绑定系统全局快捷键
-	cfg.KeepAwakeShortcut = "alt+shift+k"
+	cfg.KeepAwakeShortcut = "alt+shift+m"
 	saved, err := binding.UpdateConfig(cfg)
 	if err != nil {
 		t.Fatalf("UpdateConfig(disabled with shortcut) error = %v", err)
 	}
-	if saved.KeepAwakeShortcut != "Alt+Shift+K" {
-		t.Fatalf("expected canonicalized KeepAwakeShortcut=Alt+Shift+K, got %q", saved.KeepAwakeShortcut)
+	if saved.KeepAwakeShortcut != "Alt+Shift+M" {
+		t.Fatalf("expected canonicalized KeepAwakeShortcut=Alt+Shift+M, got %q", saved.KeepAwakeShortcut)
 	}
 	if winCtrl.lastNewAwakeSc != "" {
 		t.Fatalf("expected no global keep-awake shortcut bound while disabled, got %q", winCtrl.lastNewAwakeSc)
@@ -89,7 +89,7 @@ func TestKeepAwake_OptInGate_ModeLiveSwitch_ShortcutIsolation_AndAutoRelease(t *
 	if err != nil {
 		t.Fatalf("UpdateConfig(enable keep-awake) error = %v", err)
 	}
-	if winCtrl.lastOldAwakeSc != "" || winCtrl.lastNewAwakeSc != "Alt+Shift+K" {
+	if winCtrl.lastOldAwakeSc != "" || winCtrl.lastNewAwakeSc != "Alt+Shift+M" {
 		t.Fatalf("expected keep-awake shortcut bound on enable, got old=%q new=%q", winCtrl.lastOldAwakeSc, winCtrl.lastNewAwakeSc)
 	}
 
@@ -125,7 +125,7 @@ func TestKeepAwake_OptInGate_ModeLiveSwitch_ShortcutIsolation_AndAutoRelease(t *
 		t.Fatalf("expected sleep prevention automatically released on feature disable, got status=%+v plat=(active=%v, display=%v)",
 			stAfterDisable, plat.PreventSleepActive, plat.PreventDisplaySleep)
 	}
-	if winCtrl.lastOldAwakeSc != "Alt+Shift+K" || winCtrl.lastNewAwakeSc != "" || saved.KeepAwakeShortcut != "Alt+Shift+K" {
+	if winCtrl.lastOldAwakeSc != "Alt+Shift+M" || winCtrl.lastNewAwakeSc != "" || saved.KeepAwakeShortcut != "Alt+Shift+M" {
 		t.Fatalf("expected keep-awake shortcut unbound while preserving config string, got old=%q new=%q sc=%q",
 			winCtrl.lastOldAwakeSc, winCtrl.lastNewAwakeSc, saved.KeepAwakeShortcut)
 	}
