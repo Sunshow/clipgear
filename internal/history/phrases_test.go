@@ -159,3 +159,68 @@ func TestPastePhrase_AutoSubmit_OptionPasteOnly_AndClipboardRestore(t *testing.T
 		t.Fatalf("unexpected saved slot: %+v", slot)
 	}
 }
+
+type mockDirectTyper struct {
+	*platform.MockPlatform
+	directTypedText       string
+	directTypedAutoSubmit bool
+	directTypeCalls       int
+}
+
+func (m *mockDirectTyper) CanDirectTypePhrase(text string) bool {
+	return len(text) > 0 && text[0] != '\n'
+}
+
+func (m *mockDirectTyper) RestoreFocusAndTypePhrase(text string, autoSubmit bool) error {
+	m.directTypeCalls++
+	m.directTypedText = text
+	m.directTypedAutoSubmit = autoSubmit
+	return nil
+}
+
+func TestPastePhrase_DirectUnicodeTyperFastPath_SkipsClipboardCompletely(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	cfgMgr, err := config.NewFileManager(filepath.Join(tmp, "config.json"))
+	if err != nil {
+		t.Fatalf("NewFileManager: %v", err)
+	}
+	blobs, err := blob.NewFSManager(
+		filepath.Join(tmp, "blobs"),
+		filepath.Join(tmp, "thumbs"),
+		filepath.Join(tmp, "icons"),
+	)
+	if err != nil {
+		t.Fatalf("NewFSManager: %v", err)
+	}
+	st, err := store.OpenSQLiteStore(filepath.Join(tmp, "clipgear.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLiteStore: %v", err)
+	}
+	defer st.Close()
+
+	baseMock := platform.NewMockPlatform()
+	typer := &mockDirectTyper{MockPlatform: baseMock}
+	svc := history.NewService(cfgMgr, st, blobs, typer, typer, typer, nil)
+
+	groups, err := svc.ListPhraseGroups(ctx)
+	if err != nil || len(groups) == 0 {
+		t.Fatalf("ListPhraseGroups: %v", err)
+	}
+	grpID := groups[0].ID
+	if _, err := svc.UpsertPhraseSlot(ctx, grpID, 1, "直接敲入", "继续执行并跑完整单测"); err != nil {
+		t.Fatalf("UpsertPhraseSlot: %v", err)
+	}
+
+	if err := svc.PastePhrase(ctx, grpID, 1, true); err != nil {
+		t.Fatalf("PastePhrase(direct typer): %v", err)
+	}
+	if typer.directTypeCalls != 1 || typer.directTypedText != "继续执行并跑完整单测" || !typer.directTypedAutoSubmit {
+		t.Fatalf("expected direct typer called once with autoSubmit=true, got calls=%d text=%q submit=%v",
+			typer.directTypeCalls, typer.directTypedText, typer.directTypedAutoSubmit)
+	}
+	if len(baseMock.WriteHistory) != 0 || baseMock.PasteCalls != 0 {
+		t.Fatalf("expected zero clipboard writes and zero Cmd+V fallback calls on direct typer fast path, got writes=%d pastes=%d",
+			len(baseMock.WriteHistory), baseMock.PasteCalls)
+	}
+}

@@ -139,6 +139,20 @@ func (s *DefaultService) PastePhrase(ctx context.Context, groupID string, slotNu
 	s.phraseSendMu.Lock()
 	defer s.phraseSendMu.Unlock()
 
+	trusted := s.win.IsAccessibilityTrusted(false)
+	// Windows 单行纯文本快速通道：通过单次 SendInput(KEYEVENTF_UNICODE + VK_RETURN) 原子注入内核队列，0ms 等待且完全不触碰系统剪贴板
+	if trusted {
+		if typer, ok := s.win.(platform.DirectPhraseTyper); ok && typer.CanDirectTypePhrase(targetText) {
+			if typeErr := typer.RestoreFocusAndTypePhrase(targetText, autoSubmit); typeErr != nil {
+				if s.events != nil {
+					s.events.Emit("app:toast", map[string]any{"level": "error", "message": "发送快捷短语失败: " + typeErr.Error()})
+				}
+				return typeErr
+			}
+			return nil
+		}
+	}
+
 	// 1. 暂存写入前的系统剪贴板快照（若上一次短语尚未到达还原时间点且无外部新复制，则继承最初的用户剪贴板内容如图片/代码）
 	s.phraseRestoreMu.Lock()
 	s.phraseRestoreGen++
@@ -196,7 +210,6 @@ func (s *DefaultService) PastePhrase(ctx context.Context, groupID string, slotNu
 	s.phraseRestoreMu.Unlock()
 
 	// 3. 同步等待恢复原窗口焦点并完成 ⌘V（及可选自动回车提交）投递
-	trusted := s.win.IsAccessibilityTrusted(false)
 	var pasteErr error
 	if submitter, ok := s.win.(platform.PasteSubmitter); ok {
 		pasteErr = submitter.RestoreFocusAndPasteWithOptions(trusted, autoSubmit)

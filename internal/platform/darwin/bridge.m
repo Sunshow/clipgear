@@ -1108,75 +1108,52 @@ int cg_is_control_pressed(void) {
     return (flags & kCGEventFlagMaskControl) != 0 ? 1 : 0;
 }
 
-static BOOL are_shortcut_trigger_keys_pressed(void) {
-    static const CGKeyCode watchedKeys[] = {
-        18, 19, 20, 21, 23, 22, 26, 28, 25, 29, // Digit 1~9, 0
-        82, 83, 84, 85, 86, 87, 88, 89, 91, 92, // Numpad 0~9
-        36, 76,                                 // Return / KeypadEnter
-        40                                      // Key K (default shortcut trigger)
-    };
-    size_t count = sizeof(watchedKeys) / sizeof(watchedKeys[0]);
-    for (size_t i = 0; i < count; i++) {
-        if (CGEventSourceKeyState(kCGEventSourceStateHIDSystemState, watchedKeys[i])) {
-            return YES;
-        }
-    }
-    return NO;
-}
-
-static void wait_for_physical_keys_settled(int max_wait_ms) {
-    const CGEventFlags mask =
-        kCGEventFlagMaskShift |
-        kCGEventFlagMaskControl |
-        kCGEventFlagMaskAlternate |
-        kCGEventFlagMaskCommand;
-    int steps = max_wait_ms / 8;
-    BOOL wasHeld = NO;
-    for (int i = 0; i < steps; i++) {
-        CGEventFlags hidFlags = CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState);
-        CGEventFlags sesFlags = CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState);
-        BOOL modsDown = (((hidFlags | sesFlags) & mask) != 0);
-        BOOL keysDown = are_shortcut_trigger_keys_pressed();
-        if (!modsDown && !keysDown) {
-            if (wasHeld) {
-                // 留出 40ms 让松开修饰键/数字键的 flagsChanged 与 keyUp 事件先在目标应用中消化完毕
-                usleep(40 * 1000);
-            }
-            return;
-        }
-        wasHeld = YES;
-        usleep(8 * 1000);
-    }
-}
-
-static void post_cmd_v(void) {
-    // 使用 Private 事件源隔离用户当前物理修饰键（例如按 ⇧↩ 时手指尚未松开 Shift，防止合成出 ⇧⌘V 重新触发全局唤起快捷键）
+static CGEventSourceRef create_suppressed_event_source(void) {
     CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStatePrivate);
+    if (src != NULL) {
+        // 对齐 Maccy / Raycast：在注入合成按键的短窗口内由系统内核自动屏蔽本地物理键盘修饰键干扰，无需阻塞等待手指松开
+        CGEventSourceSetLocalEventsFilterDuringSuppressionState(
+            src,
+            kCGEventFilterMaskPermitLocalMouseEvents | kCGEventFilterMaskPermitSystemDefinedEvents,
+            kCGEventSuppressionStateSuppressionInterval
+        );
+        CGEventSourceSetLocalEventsSuppressionInterval(src, 0.16);
+    }
+    return src;
+}
+
+static void clear_session_modifier_flags(CGEventSourceRef src) {
+    CGEventRef ev = CGEventCreateKeyboardEvent(src, (CGKeyCode)56, false); // 56 = kVK_Shift
+    if (ev != NULL) {
+        CGEventSetType(ev, kCGEventFlagsChanged);
+        CGEventSetFlags(ev, kCGEventFlagMaskNonCoalesced);
+        CGEventPost(kCGAnnotatedSessionEventTap, ev);
+        CFRelease(ev);
+    }
+}
+
+static void post_cmd_v(CGEventSourceRef src) {
+    // 投递至 kCGAnnotatedSessionEventTap（已注解会话层），使 WindowServer 严格采用显式设置的 Command 标志而绝不合并残留物理 Shift/Option
     CGEventRef down = CGEventCreateKeyboardEvent(src, (CGKeyCode)9, true); // 9 = kVK_ANSI_V
     CGEventRef up = CGEventCreateKeyboardEvent(src, (CGKeyCode)9, false);
     CGEventSetFlags(down, kCGEventFlagMaskCommand);
     CGEventSetFlags(up, kCGEventFlagMaskCommand);
-    CGEventPost(kCGHIDEventTap, down);
-    usleep(8 * 1000);
-    CGEventPost(kCGHIDEventTap, up);
+    CGEventPost(kCGAnnotatedSessionEventTap, down);
+    CGEventPost(kCGAnnotatedSessionEventTap, up);
     if (down) CFRelease(down);
     if (up) CFRelease(up);
-    if (src) CFRelease(src);
 }
 
-static void post_return_key(void) {
-    // 使用 kCGEventFlagMaskNonCoalesced + kCGSessionEventTap 投递纯净回车，避免 flags=0 在 HID 层合并残留硬件修饰键（如 Shift 变换行）
-    CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStatePrivate);
+static void post_return_key(CGEventSourceRef src) {
+    clear_session_modifier_flags(src);
     CGEventRef down = CGEventCreateKeyboardEvent(src, (CGKeyCode)36, true); // 36 = kVK_Return
     CGEventRef up = CGEventCreateKeyboardEvent(src, (CGKeyCode)36, false);
     CGEventSetFlags(down, kCGEventFlagMaskNonCoalesced);
     CGEventSetFlags(up, kCGEventFlagMaskNonCoalesced);
-    CGEventPost(kCGSessionEventTap, down);
-    usleep(10 * 1000);
-    CGEventPost(kCGSessionEventTap, up);
+    CGEventPost(kCGAnnotatedSessionEventTap, down);
+    CGEventPost(kCGAnnotatedSessionEventTap, up);
     if (down) CFRelease(down);
     if (up) CFRelease(up);
-    if (src) CFRelease(src);
 }
 
 static void execute_restore_focus_and_paste(NSRunningApplication *target, int pasteToSettings, int simulate_cmd_v, int auto_submit) {
@@ -1206,51 +1183,55 @@ static void execute_restore_focus_and_paste(NSRunningApplication *target, int pa
                 }
             });
             if (settingsReady) {
-                usleep(45 * 1000); // 等待设置窗口与 WKWebView 恢复第一响应者焦点
+                usleep(25 * 1000);
                 run_on_main_sync(^{
                     @autoreleasepool {
                         if (NSApp != nil && gSettingsWindowOpen && gSettingsWindow != nil && [gSettingsWindow isKeyWindow]) {
-                            // 应用内自有设置窗口直接沿 Cocoa Responder Chain 发送 paste:，
-                            // 无需辅助功能权限且绝不会切走焦点到外部应用
                             [NSApp sendAction:@selector(paste:) to:nil from:nil];
                         }
                     }
                 });
                 if (simulate_cmd_v && auto_submit) {
-                    wait_for_physical_keys_settled(2000);
-                    usleep(120 * 1000);
-                    post_return_key();
+                    CGEventSourceRef src = create_suppressed_event_source();
+                    usleep(35 * 1000);
+                    post_return_key(src);
+                    if (src) CFRelease(src);
                 }
             }
             return;
         }
 
+        __block BOOL wasAlreadyActive = NO;
         if (target && ![target isTerminated]) {
             run_on_main_sync(^{
                 @autoreleasepool {
-                    if (@available(macOS 14.0, *)) {
-                        if (NSApp != nil) {
-                            [NSApp yieldActivationToApplication:target];
+                    wasAlreadyActive = [target isActive];
+                    // 悬浮面板为 NonactivatingPanel，目标应用本身通常一直处于 Active 状态，无需重复调用 activateWithOptions 造成焦点抖动
+                    if (!wasAlreadyActive) {
+                        if (@available(macOS 14.0, *)) {
+                            if (NSApp != nil) {
+                                [NSApp yieldActivationToApplication:target];
+                            }
                         }
-                    }
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-                    [target activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+                        [target activateWithOptions:NSApplicationActivateIgnoringOtherApps];
 #pragma clang diagnostic pop
+                    }
                 }
             });
         }
         if (simulate_cmd_v) {
-            usleep(95 * 1000); // 95ms 确保快速唤起又立即收起面板时，目标窗口与输入框已完成 KeyWindow 焦点恢复
-            // 等待用户物理释放 Cmd / Shift / Option / Ctrl 及数字触发键（最长 2s，未按住时 0ms 立即通过）
-            wait_for_physical_keys_settled(2000);
-            post_cmd_v();
+            CGEventSourceRef src = create_suppressed_event_source();
+            // 原应用本就处于前台时，orderOut 后仅需 15ms（约 1 帧）即可归还键盘路由；若发生跨进程重激活则留 45ms
+            usleep((wasAlreadyActive ? 15 : 45) * 1000);
+            clear_session_modifier_flags(src);
+            post_cmd_v(src);
             if (auto_submit) {
-                // 留出 180ms 让 Cocoa Edit 菜单高亮与 Electron / React / 富文本编辑器完成异步粘贴状态提交后再触发回车发送
-                usleep(180 * 1000);
-                wait_for_physical_keys_settled(800);
-                post_return_key();
+                usleep(38 * 1000);
+                post_return_key(src);
             }
+            if (src) CFRelease(src);
         }
     }
 }

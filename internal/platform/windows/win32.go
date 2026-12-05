@@ -171,8 +171,9 @@ const (
 	shgfiIcon      = 0x000000100
 	shgfiLargeIcon = 0x000000000
 
-	inputKeyboard = 1
-	keyeventfKeyUp = 0x0002
+	inputKeyboard    = 1
+	keyeventfKeyUp   = 0x0002
+	keyeventfUnicode = 0x0004
 
 	vkReturn   = 0x0D
 	vkShift    = 0x10

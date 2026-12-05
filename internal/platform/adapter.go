@@ -67,6 +67,11 @@ type PasteSubmitter interface {
 	RestoreFocusAndPasteWithOptions(simulateCmdV bool, autoSubmit bool) error
 }
 
+type DirectPhraseTyper interface {
+	CanDirectTypePhrase(text string) bool
+	RestoreFocusAndTypePhrase(text string, autoSubmit bool) error
+}
+
 type CredentialStore interface {
 	SetSecret(account string, secret []byte) error
 	GetSecret(account string) ([]byte, error)

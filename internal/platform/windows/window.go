@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf16"
 	"unsafe"
 
 	"golang.org/x/sys/windows/registry"
@@ -363,45 +364,7 @@ func forceForegroundWindow(targetHwnd uintptr) {
 	}
 }
 
-func areWindowsTriggerKeysDown() bool {
-	if isKeyDown(vkReturn) || isKeyDown(0x4B) { // VK_RETURN or 'K'
-		return true
-	}
-	for vk := 0x30; vk <= 0x39; vk++ { // '0'..'9'
-		if isKeyDown(vk) {
-			return true
-		}
-	}
-	for vk := 0x60; vk <= 0x69; vk++ { // VK_NUMPAD0..VK_NUMPAD9
-		if isKeyDown(vk) {
-			return true
-		}
-	}
-	return false
-}
-
-func waitWindowsPhysicalKeysSettled(maxWait time.Duration) {
-	deadline := time.Now().Add(maxWait)
-	wasHeld := false
-	for time.Now().Before(deadline) {
-		modsDown := isKeyDown(vkShift) || isKeyDown(vkMenu) || isKeyDown(vkLWin) || isKeyDown(vkRWin) || isKeyDown(vkControl)
-		keysDown := areWindowsTriggerKeysDown()
-		if !modsDown && !keysDown {
-			if wasHeld {
-				time.Sleep(40 * time.Millisecond)
-			}
-			return
-		}
-		wasHeld = true
-		time.Sleep(8 * time.Millisecond)
-	}
-}
-
-func sendSyntheticCtrlV() {
-	waitWindowsPhysicalKeysSettled(2000 * time.Millisecond)
-
-	var seq []keyboardInputRecord
-	// Explicitly release interfering modifiers if still logically pressed
+func appendModifierReleaseInputs(seq []keyboardInputRecord) []keyboardInputRecord {
 	for _, modVK := range []struct {
 		check int
 		vk    uint16
@@ -419,7 +382,27 @@ func sendSyntheticCtrlV() {
 			seq = append(seq, makeKeyInput(modVK.vk, true))
 		}
 	}
+	return seq
+}
 
+func makeUnicodeCharInput(codeUnit uint16, keyUp bool) keyboardInputRecord {
+	flags := uint32(keyeventfUnicode)
+	if keyUp {
+		flags |= keyeventfKeyUp
+	}
+	return keyboardInputRecord{
+		Type: inputKeyboard,
+		Ki: keybdInput{
+			WVk:     0,
+			WScan:   codeUnit,
+			DwFlags: flags,
+		},
+	}
+}
+
+func sendSyntheticCtrlV() {
+	seq := make([]keyboardInputRecord, 0, 12)
+	seq = appendModifierReleaseInputs(seq)
 	seq = append(seq,
 		makeKeyInput(vkLControl, false),
 		makeKeyInput(vkV, false),
@@ -435,11 +418,12 @@ func sendSyntheticCtrlV() {
 }
 
 func sendSyntheticReturn() {
-	waitWindowsPhysicalKeysSettled(800 * time.Millisecond)
-	seq := []keyboardInputRecord{
+	seq := make([]keyboardInputRecord, 0, 10)
+	seq = appendModifierReleaseInputs(seq)
+	seq = append(seq,
 		makeKeyInput(vkReturn, false),
 		makeKeyInput(vkReturn, true),
-	}
+	)
 	procSendInput.Call(
 		uintptr(len(seq)),
 		uintptr(unsafe.Pointer(&seq[0])),
@@ -447,28 +431,83 @@ func sendSyntheticReturn() {
 	)
 }
 
+func restoreTargetWindowFast(targetHwnd uintptr) {
+	if targetHwnd == 0 {
+		return
+	}
+	fgHwnd, _, _ := procGetForegroundWindow.Call()
+	if fgHwnd == targetHwnd {
+		time.Sleep(15 * time.Millisecond)
+		return
+	}
+	forceForegroundWindow(targetHwnd)
+	time.Sleep(40 * time.Millisecond)
+}
+
 func executeWindowsRestoreFocusAndPaste(pasteToSettings bool, settingsHwnd uintptr, targetHwnd uintptr, simulatePaste bool, autoSubmit bool) {
 	if pasteToSettings {
-		forceForegroundWindow(settingsHwnd)
-		time.Sleep(45 * time.Millisecond)
+		restoreTargetWindowFast(settingsHwnd)
 		sendSyntheticCtrlV()
 		if simulatePaste && autoSubmit {
-			time.Sleep(120 * time.Millisecond)
+			time.Sleep(35 * time.Millisecond)
 			sendSyntheticReturn()
 		}
 		return
 	}
-	if targetHwnd != 0 {
-		forceForegroundWindow(targetHwnd)
-	}
+	restoreTargetWindowFast(targetHwnd)
 	if simulatePaste {
-		time.Sleep(95 * time.Millisecond)
 		sendSyntheticCtrlV()
 		if autoSubmit {
-			time.Sleep(180 * time.Millisecond)
+			time.Sleep(38 * time.Millisecond)
 			sendSyntheticReturn()
 		}
 	}
+}
+
+func (a *Adapter) CanDirectTypePhrase(text string) bool {
+	if text == "" || strings.ContainsAny(text, "\r\n") {
+		return false
+	}
+	a.focusMu.Lock()
+	toSettings := a.pasteTargetIsSettings && a.settingsOpen && a.settingsHwnd != 0
+	a.focusMu.Unlock()
+	if toSettings {
+		return false
+	}
+	return len(utf16.Encode([]rune(text))) <= 512
+}
+
+func (a *Adapter) RestoreFocusAndTypePhrase(text string, autoSubmit bool) error {
+	a.focusMu.Lock()
+	targetHwnd := a.previousExternalHwnd
+	a.focusMu.Unlock()
+
+	restoreTargetWindowFast(targetHwnd)
+
+	units := utf16.Encode([]rune(text))
+	if len(units) == 0 {
+		return nil
+	}
+	seq := make([]keyboardInputRecord, 0, len(units)*2+12)
+	seq = appendModifierReleaseInputs(seq)
+	for _, u := range units {
+		seq = append(seq,
+			makeUnicodeCharInput(u, false),
+			makeUnicodeCharInput(u, true),
+		)
+	}
+	if autoSubmit {
+		seq = append(seq,
+			makeKeyInput(vkReturn, false),
+			makeKeyInput(vkReturn, true),
+		)
+	}
+	procSendInput.Call(
+		uintptr(len(seq)),
+		uintptr(unsafe.Pointer(&seq[0])),
+		unsafe.Sizeof(seq[0]),
+	)
+	return nil
 }
 
 func (a *Adapter) RestoreFocusAndPaste(simulatePaste bool) error {

@@ -85,6 +85,7 @@ type DesktopApp struct {
 	suppressBlurUntil           atomic.Int64
 	suppressPhrasesBlurUntil    atomic.Int64
 	suppressScreenshotBlurUntil atomic.Int64
+	suppressShortcutsUntil      atomic.Int64
 	lastBlurHideAt              atomic.Int64
 }
 
@@ -1244,7 +1245,17 @@ func (d *DesktopApp) isPopupVisible() bool {
 	return d.popupWin.IsVisible()
 }
 
+func (d *DesktopApp) SuppressGlobalShortcuts(dur time.Duration) {
+	if dur <= 0 {
+		return
+	}
+	d.suppressShortcutsUntil.Store(time.Now().Add(dur).UnixMilli())
+}
+
 func (d *DesktopApp) TogglePopup() {
+	if time.Now().UnixMilli() < d.suppressShortcutsUntil.Load() {
+		return
+	}
 	d.togglePopupInternal(false)
 }
 
@@ -1409,6 +1420,9 @@ func (d *DesktopApp) HidePopup() {
 }
 
 func (d *DesktopApp) TogglePhrasesPopup() {
+	if time.Now().UnixMilli() < d.suppressShortcutsUntil.Load() {
+		return
+	}
 	if d.isPhrasesPopupVisible() {
 		d.HidePhrasesPopup()
 		return

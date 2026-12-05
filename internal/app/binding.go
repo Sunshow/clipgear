@@ -150,6 +150,10 @@ func (b *ClipGearBinding) UpdateItemText(id string, newText string) (*model.Clip
 	return b.svc.UpdateItemText(context.Background(), id, newText)
 }
 
+type globalShortcutSuppressor interface {
+	SuppressGlobalShortcuts(dur time.Duration)
+}
+
 func (b *ClipGearBinding) PasteItem(id string, mode model.PasteMode) error {
 	ensureCtx, cancel := context.WithTimeout(context.Background(), pasteEnsureBlobTimeout)
 	err := b.svc.EnsureItemBlobs(ensureCtx, id, mode)
@@ -165,6 +169,9 @@ func (b *ClipGearBinding) PasteItem(id string, mode model.PasteMode) error {
 		return err
 	}
 	if b.winCtrl != nil {
+		if sup, ok := b.winCtrl.(globalShortcutSuppressor); ok {
+			sup.SuppressGlobalShortcuts(200 * time.Millisecond)
+		}
 		b.winCtrl.HidePopup()
 	}
 	err = b.svc.PasteItem(context.Background(), id, mode)
@@ -301,6 +308,9 @@ func (b *ClipGearBinding) SaveClipItemToPhraseSlot(itemID string, groupID string
 
 func (b *ClipGearBinding) PastePhrase(groupID string, slotNum int, autoSubmit bool) error {
 	if b.winCtrl != nil {
+		if sup, ok := b.winCtrl.(globalShortcutSuppressor); ok {
+			sup.SuppressGlobalShortcuts(200 * time.Millisecond)
+		}
 		b.winCtrl.HidePhrasesPopup()
 	}
 	err := b.svc.PastePhrase(context.Background(), groupID, slotNum, autoSubmit)
@@ -595,6 +605,9 @@ func (b *ClipGearBinding) SetPauseCapture(paused bool) (config.AppConfig, error)
 
 func (b *ClipGearBinding) HidePopup() {
 	if b.winCtrl != nil {
+		if sup, ok := b.winCtrl.(globalShortcutSuppressor); ok {
+			sup.SuppressGlobalShortcuts(200 * time.Millisecond)
+		}
 		b.winCtrl.HidePopup()
 	}
 }
