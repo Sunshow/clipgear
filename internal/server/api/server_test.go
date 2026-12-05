@@ -152,6 +152,13 @@ func (e *apiTestEnv) doJSON(method, path, token string, reqBody any, respOut any
 
 func (e *apiTestEnv) dialWS(ctx context.Context, token string) *websocket.Conn {
 	e.t.Helper()
+	var userID string
+	var beforeCount int
+	if claims, err := e.authMgr.VerifyAccessToken(token); err == nil && claims != nil {
+		userID = claims.UserID
+		beforeCount = e.wsHub.ActiveDeviceCount(userID)
+	}
+
 	wsURL := "ws" + strings.TrimPrefix(e.httpSrv.URL, "http") + "/api/v1/sync/ws"
 	hdr := http.Header{}
 	hdr.Set("Authorization", "Bearer "+token)
@@ -160,6 +167,15 @@ func (e *apiTestEnv) dialWS(ctx context.Context, token string) *websocket.Conn {
 	})
 	if err != nil {
 		e.t.Fatalf("dial ws failed: %v", err)
+	}
+	if userID != "" {
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if e.wsHub.ActiveDeviceCount(userID) > beforeCount {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
 	}
 	return conn
 }
