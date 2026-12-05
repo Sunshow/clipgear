@@ -55,6 +55,7 @@ cd clipgear
 | macOS 默认快捷键 | Windows 默认快捷键 | 功能说明 |
 | --- | --- | --- |
 | `⇧⌘V` | `Alt+Shift+V` | 全局唤起 / 隐藏 ClipGear 悬浮窗（可在「偏好设置 -> 快捷键」自定义） |
+| `⇧⌘K` | `Alt+Shift+K` | 全局唤起 / 隐藏 **快捷短语** 悬浮窗（按住修饰键 + `1~9` 切组，单按 `1~0` 粘贴并自动回车，按住 `Option`/`Alt` + `1~0` 仅粘贴） |
 | `↑` / `↓` | `↑` / `↓` | 上下移动选中历史记录（虚拟列表自动平滑跟随） |
 | `↩` (`Enter`) | `Enter` | **原格式粘贴**当前选中项（保留 HTML/RTF 富文本、图片、Finder / Explorer 文件） |
 | `⌘↩` / `⇧↩` | `Ctrl+Enter` / `Shift+Enter` | **纯文本粘贴**当前选中项，自动剥离富文本样式（主组合键支持自定义） |
@@ -75,7 +76,8 @@ cd clipgear
 - **多格式完整保留、跨平台互通与去重**：支持纯文本、富文本（macOS Pasteboard 与 Windows `CF_HTML` / `Rich Text Format` 自动双向转换，保留前景色与背景色块预览）、图片（PNG / TIFF / `CF_DIB` / `CF_DIBV5` 统一归一化与 `240px` 异步缩略图）、Finder / Explorer 多文件引用（`CF_HDROP`）、链接与颜色色板（HEX/RGB/HSL）自动识别。
 - **隐私与防循环保护**：自动跳过自身回写剪贴板事件，默认识别并忽略 1Password / Keychain / Bitwarden / KeePassXC 等密码管理器的敏感剪贴板标记（macOS `ConcealedType` / `TransientType` 与 Windows `ExcludeClipboardContentFromMonitorProcessing` / `CanIncludeInClipboardHistory` / `CanUploadToCloudClipboard`），支持按来源 App 黑名单过滤与托盘一键暂停记录。
 - **5~10 万级历史毫秒级检索**：SQLite WAL 读写连接池分离 + FTS5 `trigram` 索引（`>= 3` 字符走 FTS5 索引检索，`1~2` 字符走 `Limit + 1` 短词流式扫描），配合二进制 `/local-assets/*` 零 Base64 直出资源管线与虚拟滚动列表。
-- **零知识端到端加密跨平台同步（可选自托管）**：账号登录密码与端到端同步主密码完全分离；同步主密码仅在客户端内存经 `Argon2id` 派生密钥信封，剪贴板记录、收藏夹、图片与复制文件均在本地使用 `XChaCha20-Poly1305` 加密且对象 ID 经 `HMAC-SHA256` 盲化后再上传，支持 **macOS <-> Windows 跨平台实时接力剪贴板**。
+- **零知识端到端加密跨平台同步（可选自托管）**：账号登录密码与端到端同步主密码完全分离；同步主密码仅在客户端内存经 `Argon2id` 派生密钥信封，剪贴板记录、收藏夹、快捷短语、应用偏好设置（跨平台通用项与按 macOS / Windows 独立隔离的快捷键/输入法项）、图片与复制文件均在本地使用 `XChaCha20-Poly1305` 加密且对象 ID 经 `HMAC-SHA256` 盲化后再上传，支持 **macOS <-> Windows 跨平台实时接力剪贴板**。
+- **快捷短语一级面板（1~0 槽位直发）**：独立全局快捷键（默认 `⇧⌘K` / `Alt+Shift+K`）唤起预设短语悬浮窗，支持多分组（呼出后按住修饰键 + `1~9` 或 `Tab` 极速切组）与每组固定 `1~9`、`0` 共 10 个肌肉记忆槽位（保留空槽位占位）；单按数字键即刻完成**无痕粘贴 + 自动回车提交**（适合 Vibe Coding 常用 Prompt 直发，不污染剪贴板历史且发送后自动还原原剪贴板），按住 `Option` / `Alt` + 数字键则**仅粘贴不回车**；支持从剪贴板历史右键一键「存入快捷短语」。
 - **跨设备文件复制同步与一键另存为**：支持单文件与多文件列表端到端加密同步（可配置上传开关、上传总大小上限与接收端自动预下载上限，自动跳过文件夹并脱敏本机私有路径、过滤远程桌面虚拟占位文件）；预下载文件支持直接 `⌘V` / `Ctrl+V` 原生粘贴，剪贴板界面与预览弹窗均支持文件与图片一键「另存为...」（`⌘S` / `Ctrl+S`）。
 - **按需启用的应急截图功能**：默认关闭且不申请任何屏幕录制权限、不预设默认快捷键（零冲突不抢键）；在「偏好设置 -> 通用」开启后，可在悬浮窗顶部与托盘右键菜单一键触发**基础框选、无遮挡独立窗体图层（macOS `ScreenCaptureKit` / Windows `PrintWindow`）与全屏截图**，支持 8 锚点微调并自动写入系统剪贴板与历史记录。
 - **按需启用的阻止休眠快捷开关**：默认关闭且无需任何额外系统权限；在「偏好设置 -> 通用」开启后，可在悬浮窗顶部（截图按钮旁）、托盘右键菜单及可选自定义全局快捷键一键切换防休眠状态（macOS `IOKit` 电源断言 / Windows `PowerCreateRequest`），支持切换「同时阻止息屏与系统休眠」或「仅阻止系统休眠」，退出应用自动释放。
@@ -238,12 +240,12 @@ ClipGear/
 仓库已配置 [.github/workflows/release.yml](.github/workflows/release.yml)，支持两种使用方式：
 
 1. **按需单独打出 Windows 安装包（无需打 Tag）**：
-   - 进入 GitHub 仓库 **Actions -> Release -> Run workflow**，将 `platform` 选择为 `windows`（或执行 `gh workflow run release.yml -f platform=windows -f version=0.4.0-dev`）。
+   - 进入 GitHub 仓库 **Actions -> Release -> Run workflow**，将 `platform` 选择为 `windows`（或执行 `gh workflow run release.yml -f platform=windows -f version=0.5.0-dev`）。
    - 构建完成后在运行页底部的 **Artifacts** 中下载 `ClipGear-<version>-windows`，内含 `x64` 与 `arm64` 两个架构的 `_setup.exe` 安装向导、`.zip` 免安装便携包以及 `checksums_windows.txt`。
 2. **推送 `v*` 标签自动发布双平台正式版 Release**：
    - 并行运行 macOS 与 Windows 前后端全量测试门禁，自动构建 **macOS (`arm64` / `x64` `.dmg`)** 与 **Windows (`x64` / `arm64` `_setup.exe` + `.zip`)** 全套安装包及合并后的 `checksums.txt` 并发布 GitHub Release：
 
 ```bash
-git tag v0.4.0
-git push origin v0.4.0
+git tag v0.5.0
+git push origin v0.5.0
 ```
