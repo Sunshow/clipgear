@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"image"
 	_ "image/gif"
 	_ "image/jpeg"
@@ -41,14 +42,17 @@ type EventEmitter interface {
 type Service interface {
 	capture.IngestSink
 	ListItems(ctx context.Context, q model.ListQuery) (*model.ListResult, error)
+	LocateItem(ctx context.Context, id string, windowSize int) (*model.LocateResult, error)
 	GetItemDetail(ctx context.Context, id string) (*model.ClipItemDetail, error)
 	UpdateItemText(ctx context.Context, id string, newText string) (*model.ClipItemDetail, error)
 	EnsureItemBlobs(ctx context.Context, id string, mode model.PasteMode) error
 	PasteItem(ctx context.Context, id string, mode model.PasteMode) error
+	PasteItems(ctx context.Context, ids []string, mode model.PasteMode) error
 	PrepareSaveAs(ctx context.Context, id string) (*model.SaveAsPlan, error)
 	SaveItemToPath(ctx context.Context, id string, destPath string) (string, error)
 	SetPinned(ctx context.Context, id string, pinned bool) error
 	DeleteItem(ctx context.Context, id string) error
+	DeleteItems(ctx context.Context, ids []string) error
 	ClearUnprotectedHistory(ctx context.Context) (int64, error)
 
 	ListCollections(ctx context.Context) ([]model.Collection, error)
@@ -90,9 +94,10 @@ type DefaultService struct {
 	clipboard          platform.ClipboardProvider
 	appDetect          platform.AppDetector
 	win                platform.WindowIntegration
-	events             EventEmitter
-	phraseRestoreDelay time.Duration
-	phraseSendMu       sync.Mutex
+	events              EventEmitter
+	phraseRestoreDelay  time.Duration
+	multiPasteStepDelay time.Duration
+	phraseSendMu        sync.Mutex
 	phraseRestoreMu    sync.Mutex
 	phraseRestoreGen   uint64
 	pendingPhraseSeq   int64
@@ -121,9 +126,10 @@ func NewService(
 		clipboard:          clipboard,
 		appDetect:          appDetect,
 		win:                win,
-		events:             events,
-		phraseRestoreDelay: 220 * time.Millisecond,
-		pendingPhraseSeq:   -1,
+		events:              events,
+		phraseRestoreDelay:  220 * time.Millisecond,
+		multiPasteStepDelay: 120 * time.Millisecond,
+		pendingPhraseSeq:    -1,
 		thumbCh:            make(chan thumbJob, 64),
 	}
 }
@@ -567,6 +573,14 @@ func (s *DefaultService) ListItems(ctx context.Context, q model.ListQuery) (*mod
 	return s.store.ListItems(ctx, q, startOfLocalDayMs(time.Now()))
 }
 
+func (s *DefaultService) LocateItem(ctx context.Context, id string, windowSize int) (*model.LocateResult, error) {
+	return s.store.LocateItem(ctx, id, windowSize)
+}
+
+func (s *DefaultService) SetMultiPasteStepDelayForTest(d time.Duration) {
+	s.multiPasteStepDelay = d
+}
+
 type fileStatInfo struct {
 	exists    bool
 	isDir     bool
@@ -886,6 +900,115 @@ func findFormatByUTI(formats []store.FormatRecord, uti string) (store.FormatReco
 	return store.FormatRecord{}, false
 }
 
+func dedupNonEmptyIDs(ids []string) []string {
+	seen := make(map[string]struct{}, len(ids))
+	out := make([]string, 0, len(ids))
+	for _, raw := range ids {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if _, exists := seen[id]; exists {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
+}
+
+func collectDetailEchoKeys(detail *model.ClipItemDetail) []string {
+	if detail == nil {
+		return nil
+	}
+	var keys []string
+	if detail.ContentHash != "" {
+		keys = append(keys, "relay:"+detail.ContentHash, "transient:"+detail.ContentHash)
+	}
+	if detail.PreviewMeta != "" {
+		var metaMap map[string]any
+		if json.Unmarshal([]byte(detail.PreviewMeta), &metaMap) == nil {
+			if bh, _ := metaMap["blobHash"].(string); bh != "" {
+				keys = append(keys, "relay:blob:"+bh, "transient:blob:"+bh)
+			}
+		}
+		if syncedFiles, _, hasSynced := model.ParseSyncedFilesMeta(detail.PreviewMeta); hasSynced {
+			for _, sf := range syncedFiles {
+				if sf.SHA256 != "" {
+					low := strings.ToLower(sf.SHA256)
+					keys = append(keys, "relay:file-sha256:"+low, "transient:file-sha256:"+low)
+				}
+			}
+		}
+	}
+	return keys
+}
+
+func (s *DefaultService) resolveItemPlainText(ctx context.Context, detail *model.ClipItemDetail, formats []store.FormatRecord) string {
+	plainOut := detail.PlainText
+	if detail.PrimaryType == model.TypeFile {
+		if localPaths, allLocalOK := s.readLocalFilePaths(ctx, formats); allLocalOK {
+			plainOut = strings.Join(localPaths, "\n")
+		} else if syncedFiles, _, hasSynced := model.ParseSyncedFilesMeta(detail.PreviewMeta); hasSynced {
+			formatByUTI := make(map[string]store.FormatRecord, len(formats))
+			for _, f := range formats {
+				formatByUTI[f.UTIType] = f
+			}
+			allCached := true
+			for _, sf := range syncedFiles {
+				if !s.isSyncedFileFormatCached(sf, formatByUTI) {
+					allCached = false
+					break
+				}
+			}
+			if allCached {
+				if staged, stErr := s.materializeSyncedFiles(ctx, detail.ID, syncedFiles, formats); stErr == nil && len(staged) > 0 {
+					plainOut = strings.Join(staged, "\n")
+				}
+			}
+		}
+	}
+	return plainOut
+}
+
+func (s *DefaultService) resolveItemFilePaths(ctx context.Context, detail *model.ClipItemDetail, formats []store.FormatRecord) ([]string, error) {
+	localPaths, allLocalOK := s.readLocalFilePaths(ctx, formats)
+	if allLocalOK {
+		return localPaths, nil
+	}
+	if syncedFiles, _, hasSynced := model.ParseSyncedFilesMeta(detail.PreviewMeta); hasSynced {
+		return s.materializeSyncedFiles(ctx, detail.ID, syncedFiles, formats)
+	}
+	return localPaths, nil
+}
+
+func extractHTMLBodyFragment(rawHTML string) string {
+	const startMarker = "<!--StartFragment-->"
+	const endMarker = "<!--EndFragment-->"
+	if sIdx := strings.Index(rawHTML, startMarker); sIdx >= 0 {
+		rest := rawHTML[sIdx+len(startMarker):]
+		if eIdx := strings.Index(rest, endMarker); eIdx >= 0 {
+			return strings.TrimSpace(rest[:eIdx])
+		}
+	}
+	lower := strings.ToLower(rawHTML)
+	if bStart := strings.Index(lower, "<body"); bStart >= 0 {
+		if gt := strings.IndexByte(rawHTML[bStart:], '>'); gt >= 0 {
+			contentStart := bStart + gt + 1
+			if bEnd := strings.LastIndex(lower, "</body>"); bEnd >= contentStart {
+				return strings.TrimSpace(rawHTML[contentStart:bEnd])
+			}
+		}
+	}
+	return strings.TrimSpace(rawHTML)
+}
+
+func plainTextToHTMLBlock(plain string) string {
+	normalized := strings.ReplaceAll(plain, "\r\n", "\n")
+	escaped := html.EscapeString(normalized)
+	return "<div>" + strings.ReplaceAll(escaped, "\n", "<br>") + "</div>"
+}
+
 func (s *DefaultService) PasteItem(ctx context.Context, id string, mode model.PasteMode) error {
 	detail, formats, err := s.store.GetItemByID(ctx, id)
 	if err != nil {
@@ -893,42 +1016,13 @@ func (s *DefaultService) PasteItem(ctx context.Context, id string, mode model.Pa
 	}
 
 	if mode == model.PastePlainText {
-		plainOut := detail.PlainText
-		if detail.PrimaryType == model.TypeFile {
-			if localPaths, allLocalOK := s.readLocalFilePaths(ctx, formats); allLocalOK {
-				plainOut = strings.Join(localPaths, "\n")
-			} else if syncedFiles, _, hasSynced := model.ParseSyncedFilesMeta(detail.PreviewMeta); hasSynced {
-				formatByUTI := make(map[string]store.FormatRecord, len(formats))
-				for _, f := range formats {
-					formatByUTI[f.UTIType] = f
-				}
-				allCached := true
-				for _, sf := range syncedFiles {
-					if !s.isSyncedFileFormatCached(sf, formatByUTI) {
-						allCached = false
-						break
-					}
-				}
-				if allCached {
-					if staged, stErr := s.materializeSyncedFiles(ctx, detail.ID, syncedFiles, formats); stErr == nil && len(staged) > 0 {
-						plainOut = strings.Join(staged, "\n")
-					}
-				}
-			}
-		}
+		plainOut := s.resolveItemPlainText(ctx, detail, formats)
 		err = s.clipboard.WriteFormats([]platform.FormatData{
 			{UTI: "public.utf8-plain-text", Bytes: []byte(plainOut)},
 		}, nil, true)
 	} else if detail.PrimaryType == model.TypeFile {
-		localPaths, allLocalOK := s.readLocalFilePaths(ctx, formats)
 		var targetPaths []string
-		if allLocalOK {
-			targetPaths = localPaths
-		} else if syncedFiles, _, hasSynced := model.ParseSyncedFilesMeta(detail.PreviewMeta); hasSynced {
-			targetPaths, err = s.materializeSyncedFiles(ctx, detail.ID, syncedFiles, formats)
-		} else {
-			targetPaths = localPaths
-		}
+		targetPaths, err = s.resolveItemFilePaths(ctx, detail, formats)
 		if err == nil {
 			err = s.clipboard.WriteFormats(nil, targetPaths, true)
 		}
@@ -951,27 +1045,7 @@ func (s *DefaultService) PasteItem(ctx context.Context, id string, mode model.Pa
 	}
 
 	if echoSup, ok := s.store.(store.ClipboardEchoSuppressor); ok {
-		var keys []string
-		if detail.ContentHash != "" {
-			keys = append(keys, "relay:"+detail.ContentHash, "transient:"+detail.ContentHash)
-		}
-		if detail.PreviewMeta != "" {
-			var metaMap map[string]any
-			if json.Unmarshal([]byte(detail.PreviewMeta), &metaMap) == nil {
-				if bh, _ := metaMap["blobHash"].(string); bh != "" {
-					keys = append(keys, "relay:blob:"+bh, "transient:blob:"+bh)
-				}
-			}
-			if syncedFiles, _, hasSynced := model.ParseSyncedFilesMeta(detail.PreviewMeta); hasSynced {
-				for _, sf := range syncedFiles {
-					if sf.SHA256 != "" {
-						low := strings.ToLower(sf.SHA256)
-						keys = append(keys, "relay:file-sha256:"+low, "transient:file-sha256:"+low)
-					}
-				}
-			}
-		}
-		echoSup.RecordClipboardEcho(keys, 10*time.Second)
+		echoSup.RecordClipboardEcho(collectDetailEchoKeys(detail), 10*time.Second)
 	}
 
 	if s.cfgMgr.Get().MoveToTopOnPaste {
@@ -986,6 +1060,231 @@ func (s *DefaultService) PasteItem(ctx context.Context, id string, mode model.Pa
 		}
 		return pasteErr
 	}
+	return nil
+}
+
+func (s *DefaultService) touchMultipleCopiedAt(ctx context.Context, ids []string) {
+	if len(ids) == 0 || !s.cfgMgr.Get().MoveToTopOnPaste {
+		return
+	}
+	baseNow := time.Now().UnixMilli()
+	for i := len(ids) - 1; i >= 0; i-- {
+		ts := baseNow + int64(len(ids)-1-i)
+		_ = s.store.TouchCopiedAt(ctx, ids[i], ts)
+	}
+	s.emitChanged("updated", ids[0])
+}
+
+func (s *DefaultService) PasteItems(ctx context.Context, ids []string, mode model.PasteMode) error {
+	cleanIDs := dedupNonEmptyIDs(ids)
+	if len(cleanIDs) == 0 {
+		return nil
+	}
+	if len(cleanIDs) == 1 {
+		return s.PasteItem(ctx, cleanIDs[0], mode)
+	}
+
+	type loadedEntry struct {
+		detail  *model.ClipItemDetail
+		formats []store.FormatRecord
+	}
+	entries := make([]loadedEntry, 0, len(cleanIDs))
+	var echoKeys []string
+	for _, id := range cleanIDs {
+		detail, formats, err := s.store.GetItemByID(ctx, id)
+		if err != nil {
+			return err
+		}
+		entries = append(entries, loadedEntry{detail: detail, formats: formats})
+		echoKeys = append(echoKeys, collectDetailEchoKeys(detail)...)
+	}
+
+	if mode == model.PastePlainText {
+		plainParts := make([]string, 0, len(entries))
+		for _, ent := range entries {
+			if ent.detail.PrimaryType == model.TypeImage && strings.TrimSpace(ent.detail.PlainText) == "" {
+				continue
+			}
+			plainParts = append(plainParts, s.resolveItemPlainText(ctx, ent.detail, ent.formats))
+		}
+		if len(plainParts) == 0 {
+			err := errors.New("所选图片记录不包含纯文本内容")
+			if s.events != nil {
+				s.events.Emit("app:toast", map[string]any{"level": "error", "message": err.Error()})
+			}
+			return err
+		}
+		mergedPlain := strings.Join(plainParts, "\n")
+		mergedHash := model.HashText(mergedPlain)
+		echoKeys = append(echoKeys, "relay:"+mergedHash, "transient:"+mergedHash)
+		if echoSup, ok := s.store.(store.ClipboardEchoSuppressor); ok {
+			echoSup.RecordClipboardEcho(echoKeys, 10*time.Second)
+		}
+		if err := s.clipboard.WriteFormats([]platform.FormatData{
+			{UTI: "public.utf8-plain-text", Bytes: []byte(mergedPlain)},
+		}, nil, true); err != nil {
+			if s.events != nil {
+				s.events.Emit("app:toast", map[string]any{"level": "error", "message": "写入系统剪贴板失败: " + err.Error()})
+			}
+			return err
+		}
+		s.touchMultipleCopiedAt(ctx, cleanIDs)
+		trusted := s.win.IsAccessibilityTrusted(false)
+		if pasteErr := s.win.RestoreFocusAndPaste(trusted); pasteErr != nil {
+			if s.events != nil {
+				s.events.Emit("app:toast", map[string]any{"level": "error", "message": "恢复焦点或自动粘贴失败: " + pasteErr.Error()})
+			}
+			return pasteErr
+		}
+		return nil
+	}
+
+	type pasteBatch struct {
+		formats  []platform.FormatData
+		fileURLs []string
+	}
+
+	var batches []pasteBatch
+	idx := 0
+	for idx < len(entries) {
+		cur := entries[idx]
+		switch cur.detail.PrimaryType {
+		case model.TypeFile:
+			var combinedPaths []string
+			seenPaths := make(map[string]struct{})
+			for idx < len(entries) && entries[idx].detail.PrimaryType == model.TypeFile {
+				paths, fErr := s.resolveItemFilePaths(ctx, entries[idx].detail, entries[idx].formats)
+				if fErr != nil {
+					return fErr
+				}
+				for _, p := range paths {
+					if _, dup := seenPaths[p]; !dup {
+						seenPaths[p] = struct{}{}
+						combinedPaths = append(combinedPaths, p)
+					}
+				}
+				idx++
+			}
+			if len(combinedPaths) > 0 {
+				norm := model.NormalizeFilePaths(combinedPaths)
+				if len(norm) > 0 {
+					fh := model.HashFiles(norm)
+					echoKeys = append(echoKeys, "relay:"+fh, "transient:"+fh)
+				}
+				batches = append(batches, pasteBatch{fileURLs: combinedPaths})
+			}
+
+		case model.TypeImage:
+			outFormats := make([]platform.FormatData, 0, len(cur.formats))
+			for _, f := range cur.formats {
+				raw, readErr := s.readFormatBytes(ctx, f)
+				if readErr != nil {
+					return readErr
+				}
+				outFormats = append(outFormats, platform.FormatData{UTI: f.UTIType, Bytes: raw})
+			}
+			batches = append(batches, pasteBatch{formats: outFormats})
+			idx++
+
+		default:
+			var plainParts []string
+			var htmlBlocks []string
+			hasHTML := false
+			for idx < len(entries) &&
+				entries[idx].detail.PrimaryType != model.TypeFile &&
+				entries[idx].detail.PrimaryType != model.TypeImage {
+				ent := entries[idx]
+				plain := ent.detail.PlainText
+				plainParts = append(plainParts, plain)
+				if htmlFmt, ok := findFormatByUTI(ent.formats, "public.html"); ok {
+					if rawHTML, rErr := s.readFormatBytes(ctx, htmlFmt); rErr == nil && len(rawHTML) > 0 {
+						frag := extractHTMLBodyFragment(string(rawHTML))
+						if frag != "" {
+							hasHTML = true
+							htmlBlocks = append(htmlBlocks, "<div>"+frag+"</div>")
+							idx++
+							continue
+						}
+					}
+				}
+				htmlBlocks = append(htmlBlocks, plainTextToHTMLBlock(plain))
+				idx++
+			}
+			mergedPlain := strings.Join(plainParts, "\n")
+			mergedHash := model.HashText(mergedPlain)
+			echoKeys = append(echoKeys, "relay:"+mergedHash, "transient:"+mergedHash)
+			batchFormats := []platform.FormatData{
+				{UTI: "public.utf8-plain-text", Bytes: []byte(mergedPlain)},
+			}
+			if hasHTML {
+				batchFormats = append(batchFormats, platform.FormatData{
+					UTI:   "public.html",
+					Bytes: []byte(strings.Join(htmlBlocks, "")),
+				})
+			}
+			batches = append(batches, pasteBatch{formats: batchFormats})
+		}
+	}
+
+	if len(batches) == 0 {
+		return nil
+	}
+
+	trusted := s.win.IsAccessibilityTrusted(false)
+	if len(batches) > 1 && !trusted {
+		err := errors.New("包含图片或混合类型的多选粘贴需要先开启自动粘贴权限")
+		if s.events != nil {
+			s.events.Emit("app:toast", map[string]any{"level": "error", "message": err.Error()})
+		}
+		return err
+	}
+
+	if echoSup, ok := s.store.(store.ClipboardEchoSuppressor); ok {
+		echoSup.RecordClipboardEcho(echoKeys, 10*time.Second)
+	}
+
+	if len(batches) == 1 {
+		b := batches[0]
+		if err := s.clipboard.WriteFormats(b.formats, b.fileURLs, true); err != nil {
+			if s.events != nil {
+				s.events.Emit("app:toast", map[string]any{"level": "error", "message": "写入系统剪贴板失败: " + err.Error()})
+			}
+			return err
+		}
+		s.touchMultipleCopiedAt(ctx, cleanIDs)
+		if pasteErr := s.win.RestoreFocusAndPaste(trusted); pasteErr != nil {
+			if s.events != nil {
+				s.events.Emit("app:toast", map[string]any{"level": "error", "message": "恢复焦点或自动粘贴失败: " + pasteErr.Error()})
+			}
+			return pasteErr
+		}
+		return nil
+	}
+
+	for i, b := range batches {
+		if err := s.clipboard.WriteFormats(b.formats, b.fileURLs, true); err != nil {
+			if s.events != nil {
+				s.events.Emit("app:toast", map[string]any{"level": "error", "message": "写入系统剪贴板失败: " + err.Error()})
+			}
+			return err
+		}
+		var pasteErr error
+		if submitter, ok := s.win.(platform.PasteSubmitter); ok {
+			pasteErr = submitter.RestoreFocusAndPasteWithOptions(true, false)
+		} else {
+			pasteErr = s.win.RestoreFocusAndPaste(true)
+		}
+		if pasteErr != nil {
+			if s.events != nil {
+				s.events.Emit("app:toast", map[string]any{"level": "error", "message": "恢复焦点或自动粘贴失败: " + pasteErr.Error()})
+			}
+			return pasteErr
+		}
+		if i < len(batches)-1 && s.multiPasteStepDelay > 0 {
+			time.Sleep(s.multiPasteStepDelay)
+		}
+	}
+	s.touchMultipleCopiedAt(ctx, cleanIDs)
 	return nil
 }
 
@@ -1350,6 +1649,21 @@ func (s *DefaultService) DeleteItem(ctx context.Context, id string) error {
 		return err
 	}
 	s.emitChanged("deleted", id)
+	return nil
+}
+
+func (s *DefaultService) DeleteItems(ctx context.Context, ids []string) error {
+	cleanIDs := dedupNonEmptyIDs(ids)
+	if len(cleanIDs) == 0 {
+		return nil
+	}
+	nowMs := time.Now().UnixMilli()
+	for _, id := range cleanIDs {
+		if err := s.store.SoftDeleteItem(ctx, id, nowMs); err != nil {
+			return err
+		}
+	}
+	s.emitChanged("deleted", "")
 	return nil
 }
 

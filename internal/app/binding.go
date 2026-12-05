@@ -142,6 +142,10 @@ func (b *ClipGearBinding) ListItems(q model.ListQuery) (*model.ListResult, error
 	return b.svc.ListItems(context.Background(), q)
 }
 
+func (b *ClipGearBinding) LocateItem(id string) (*model.LocateResult, error) {
+	return b.svc.LocateItem(context.Background(), id, 100)
+}
+
 func (b *ClipGearBinding) GetItemDetail(id string) (*model.ClipItemDetail, error) {
 	return b.svc.GetItemDetail(context.Background(), id)
 }
@@ -179,6 +183,56 @@ func (b *ClipGearBinding) PasteItem(id string, mode model.PasteMode) error {
 		b.emitter.Emit("app:toast", map[string]any{"level": "error", "message": "粘贴失败: " + err.Error()})
 	}
 	return err
+}
+
+func (b *ClipGearBinding) PasteItems(ids []string, mode model.PasteMode) error {
+	seen := make(map[string]struct{}, len(ids))
+	clean := make([]string, 0, len(ids))
+	for _, raw := range ids {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		if _, dup := seen[trimmed]; dup {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		clean = append(clean, trimmed)
+	}
+	if len(clean) == 0 {
+		return nil
+	}
+	if len(clean) == 1 {
+		return b.PasteItem(clean[0], mode)
+	}
+
+	ensureCtx, cancel := context.WithTimeout(context.Background(), pasteEnsureBlobTimeout)
+	var ensureErr error
+	for _, id := range clean {
+		if err := b.svc.EnsureItemBlobs(ensureCtx, id, mode); err != nil {
+			ensureErr = err
+			break
+		}
+	}
+	cancel()
+	if ensureErr != nil {
+		if b.emitter != nil {
+			msg := "云端内容尚未缓存到本地，请联网后重试"
+			if errors.Is(ensureErr, sql.ErrNoRows) {
+				msg = "粘贴失败: " + ensureErr.Error()
+			}
+			b.emitter.Emit("app:toast", map[string]any{"level": "error", "message": msg})
+		}
+		return ensureErr
+	}
+
+	if b.winCtrl != nil {
+		if sup, ok := b.winCtrl.(globalShortcutSuppressor); ok {
+			sup.SuppressGlobalShortcuts(200 * time.Millisecond)
+		}
+		b.winCtrl.HidePopup()
+	}
+	return b.svc.PasteItems(context.Background(), clean, mode)
 }
 
 func (b *ClipGearBinding) SaveItemAs(id string) (string, error) {
@@ -232,6 +286,10 @@ func (b *ClipGearBinding) SetPinned(id string, pinned bool) error {
 
 func (b *ClipGearBinding) DeleteItem(id string) error {
 	return b.svc.DeleteItem(context.Background(), id)
+}
+
+func (b *ClipGearBinding) DeleteItems(ids []string) error {
+	return b.svc.DeleteItems(context.Background(), ids)
 }
 
 func (b *ClipGearBinding) ClearUnprotectedHistory() (int64, error) {

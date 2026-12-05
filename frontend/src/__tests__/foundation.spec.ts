@@ -318,6 +318,36 @@ describe('defaultBackendAPI Wails runtime bridge', () => {
       'plaintext',
     )
 
+    byNameMock.mockResolvedValueOnce({
+      items: [],
+      targetIndex: 0,
+      prevCursor: '',
+      hasPrev: false,
+      nextCursor: '',
+      hasMore: false,
+      totalCount: 0,
+    })
+    await defaultBackendAPI.locateItem!('item-9')
+    expect(byNameMock).toHaveBeenCalledWith(
+      'clipgear/internal/app.ClipGearBinding.LocateItem',
+      'item-9',
+    )
+
+    byNameMock.mockResolvedValueOnce(undefined)
+    await defaultBackendAPI.pasteItems!(['item-1', 'item-2'], 'original')
+    expect(byNameMock).toHaveBeenCalledWith(
+      'clipgear/internal/app.ClipGearBinding.PasteItems',
+      ['item-1', 'item-2'],
+      'original',
+    )
+
+    byNameMock.mockResolvedValueOnce(undefined)
+    await defaultBackendAPI.deleteItems!(['item-1', 'item-2'])
+    expect(byNameMock).toHaveBeenCalledWith(
+      'clipgear/internal/app.ClipGearBinding.DeleteItems',
+      ['item-1', 'item-2'],
+    )
+
     byNameMock.mockResolvedValueOnce(undefined)
     await defaultBackendAPI.setItemCollections('item-9', ['c1', 'c2'])
     expect(byNameMock).toHaveBeenCalledWith(

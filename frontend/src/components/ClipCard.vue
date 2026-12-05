@@ -3,13 +3,32 @@ import { computed } from 'vue'
 import { isWindowsPlatform } from '../utils/shortcuts'
 import type { ClipItemSummary } from '../types/models'
 
-const props = defineProps<{
-  item: ClipItemSummary
-  index: number
-  selected: boolean
+const props = withDefaults(
+  defineProps<{
+    item: ClipItemSummary
+    index: number
+    selected: boolean
+    selectionOrder?: number
+    showQuickIndex?: boolean
+    showLocate?: boolean
+    locatedHighlight?: boolean
+  }>(),
+  {
+    selectionOrder: undefined,
+    showQuickIndex: undefined,
+    showLocate: false,
+    locatedHighlight: false,
+  },
+)
+
+const emit = defineEmits<{
+  (e: 'locate'): void
 }>()
 
 const isWin = isWindowsPlatform()
+
+const isMultiSelected = computed(() => Boolean(props.selectionOrder && props.selectionOrder > 0))
+const displayQuickIndex = computed(() => props.showQuickIndex ?? props.index < 9)
 
 const meta = computed<Record<string, any>>(() => {
   try {
@@ -61,20 +80,37 @@ const formattedTime = computed(() => {
   <div
     class="group relative flex items-center gap-2.5 px-3 py-2.5 rounded-xl border transition-all cursor-pointer"
     :class="[
-      selected
-        ? 'border-blue-500 ring-1 ring-blue-500/40'
-        : 'border-black/6 dark:border-white/8 hover:border-black/15 dark:hover:border-white/20',
-      !customCardStyle ? 'bg-white/90 dark:bg-neutral-800/90 text-neutral-800 dark:text-neutral-100' : '',
+      locatedHighlight
+        ? 'border-amber-500 ring-2 ring-amber-400/55'
+        : selected && isMultiSelected
+          ? 'border-blue-500 ring-2 ring-blue-500/55'
+          : selected || isMultiSelected
+            ? 'border-blue-500 ring-1 ring-blue-500/40'
+            : 'border-black/6 dark:border-white/8 hover:border-black/15 dark:hover:border-white/20',
+      !customCardStyle
+        ? isMultiSelected
+          ? 'bg-blue-50/85 dark:bg-blue-950/35 text-neutral-800 dark:text-neutral-100'
+          : 'bg-white/90 dark:bg-neutral-800/90 text-neutral-800 dark:text-neutral-100'
+        : '',
     ]"
     :style="customCardStyle"
   >
-    <img
-      :src="`/local-assets/icon/${encodeURIComponent(item.sourceAppId || 'default')}`"
-      :alt="item.sourceAppName"
-      class="w-7 h-7 rounded-md shrink-0 object-contain"
-    />
+    <div class="relative w-7 h-7 shrink-0">
+      <img
+        :src="`/local-assets/icon/${encodeURIComponent(item.sourceAppId || 'default')}`"
+        :alt="item.sourceAppName"
+        class="w-7 h-7 rounded-md object-contain"
+      />
+      <span
+        v-if="isMultiSelected"
+        data-testid="card-selection-order"
+        class="absolute -top-1.5 -left-1.5 min-w-4 h-4 px-1 rounded-full bg-blue-600 text-white text-[10px] leading-none font-semibold flex items-center justify-center shadow-xs"
+      >
+        {{ selectionOrder }}
+      </span>
+    </div>
 
-    <div class="flex-1 min-w-0 pr-10">
+    <div class="flex-1 min-w-0" :class="showLocate ? 'pr-16' : 'pr-10'">
       <div v-if="item.primaryType === 'image'" class="flex justify-center py-0.5">
         <img
           v-if="meta.thumbReady && meta.blobHash"
@@ -117,8 +153,36 @@ const formattedTime = computed(() => {
       <span>{{ formattedTime }}</span>
     </div>
 
-    <div v-if="index < 9" class="absolute right-2.5 bottom-2 text-[10px] font-medium opacity-60">
-      {{ isWin ? `Ctrl+${index + 1}` : `⌘${index + 1}` }}
+    <div
+      v-if="showLocate || displayQuickIndex"
+      class="absolute right-2 bottom-1.5 flex items-center gap-1"
+    >
+      <button
+        v-if="showLocate"
+        type="button"
+        data-testid="card-locate-btn"
+        title="定位到所在位置（清空搜索条件）"
+        class="p-0.5 rounded-md opacity-65 hover:opacity-100 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-black/6 dark:hover:bg-white/12 transition-all"
+        @mousedown.stop
+        @click.stop="emit('locate')"
+        @dblclick.stop
+      >
+        <svg
+          class="w-3.5 h-3.5"
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.5"
+          stroke-linecap="round"
+        >
+          <circle cx="8" cy="8" r="4.5" />
+          <circle cx="8" cy="8" r="1.2" fill="currentColor" stroke="none" />
+          <path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2" />
+        </svg>
+      </button>
+      <span v-if="displayQuickIndex" class="text-[10px] font-medium opacity-60 pr-0.5">
+        {{ isWin ? `Ctrl+${index + 1}` : `⌘${index + 1}` }}
+      </span>
     </div>
   </div>
 </template>

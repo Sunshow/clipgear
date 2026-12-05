@@ -357,3 +357,108 @@ func TestConcurrentListItems_HasMore_NoDeadlock(t *testing.T) {
 		t.Fatalf("concurrent ListItems with HasMore=true failed: %v", err)
 	}
 }
+
+func TestLocateItem_AndBidirectionalBeforeCursor(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+
+	const total = 25
+	expectedOrder := make([]string, 0, total)
+	insertedIDs := make([]string, total)
+	for i := 0; i < total; i++ {
+		id := fmt.Sprintf("loc-item-%02d", i)
+		insertedIDs[i] = id
+		// 故意让部分相邻记录共享相同时间戳，验证 (last_copied_at, id) 二级游标在双向翻页下无重无漏
+		ts := int64(1000 + (i/2)*10)
+		seedSearchItem(t, st, id, fmt.Sprintf("timeline entry %02d", i), "com.test.app", "TestApp", model.TypeText, ts)
+	}
+
+	fullList, err := st.ListItems(ctx, model.ListQuery{Filter: model.FilterAll, Limit: 50, IncludeTotal: true}, 0)
+	if err != nil || len(fullList.Items) != total {
+		t.Fatalf("ListItems(all) unexpected: len=%d, err=%v", len(fullList.Items), err)
+	}
+	for _, it := range fullList.Items {
+		expectedOrder = append(expectedOrder, it.ID)
+	}
+
+	// 定位排在第 14 位（0-based index=14）的目标记录，窗口大小设为 10（half=5：上方 5 条 + 目标 + 下方 5 条 = 11 条）
+	targetID := expectedOrder[14]
+	locRes, err := st.LocateItem(ctx, targetID, 10)
+	if err != nil {
+		t.Fatalf("LocateItem() error = %v", err)
+	}
+	if locRes.TotalCount != total {
+		t.Fatalf("expected TotalCount=%d, got %d", total, locRes.TotalCount)
+	}
+	if !locRes.HasPrev || locRes.PrevCursor == "" || !locRes.HasMore || locRes.NextCursor == "" {
+		t.Fatalf("expected both HasPrev and HasMore true for mid-timeline locate, got %+v", locRes)
+	}
+	if locRes.TargetIndex != 5 || locRes.Items[locRes.TargetIndex].ID != targetID {
+		t.Fatalf("expected TargetIndex=5 pointing to %s, got idx=%d items=%+v", targetID, locRes.TargetIndex, locRes.Items)
+	}
+
+	reconstructed := make([]string, 0, total)
+	for _, it := range locRes.Items {
+		reconstructed = append(reconstructed, it.ID)
+	}
+
+	// 向上使用 BeforeCursor 翻页直至到达时间轴最顶部
+	prevCur := locRes.PrevCursor
+	hasPrev := locRes.HasPrev
+	for hasPrev {
+		upRes, err := st.ListItems(ctx, model.ListQuery{
+			Filter:       model.FilterAll,
+			BeforeCursor: prevCur,
+			Limit:        4,
+		}, 0)
+		if err != nil {
+			t.Fatalf("ListItems(BeforeCursor=%s) error = %v", prevCur, err)
+		}
+		chunk := make([]string, len(upRes.Items))
+		for i, it := range upRes.Items {
+			chunk[i] = it.ID
+		}
+		reconstructed = append(chunk, reconstructed...)
+		hasPrev = upRes.HasPrev
+		prevCur = upRes.PrevCursor
+	}
+
+	// 向下使用 Cursor 翻页直至到达时间轴最底部
+	nextCur := locRes.NextCursor
+	hasMore := locRes.HasMore
+	for hasMore {
+		downRes, err := st.ListItems(ctx, model.ListQuery{
+			Filter: model.FilterAll,
+			Cursor: nextCur,
+			Limit:  4,
+		}, 0)
+		if err != nil {
+			t.Fatalf("ListItems(Cursor=%s) error = %v", nextCur, err)
+		}
+		for _, it := range downRes.Items {
+			reconstructed = append(reconstructed, it.ID)
+		}
+		hasMore = downRes.HasMore
+		nextCur = downRes.NextCursor
+	}
+
+	if len(reconstructed) != len(expectedOrder) {
+		t.Fatalf("reconstructed length=%d, expected=%d (%v vs %v)", len(reconstructed), len(expectedOrder), reconstructed, expectedOrder)
+	}
+	for i := range expectedOrder {
+		if reconstructed[i] != expectedOrder[i] {
+			t.Fatalf("mismatch at index %d: got %s, want %s", i, reconstructed[i], expectedOrder[i])
+		}
+	}
+
+	// 定位首条记录时 HasPrev=false, TargetIndex=0
+	topLoc, err := st.LocateItem(ctx, expectedOrder[0], 10)
+	if err != nil || topLoc.HasPrev || topLoc.TargetIndex != 0 {
+		t.Fatalf("unexpected top LocateItem result: %+v, err=%v", topLoc, err)
+	}
+
+	// 不存在的条目返回错误
+	if _, err := st.LocateItem(ctx, "missing-item", 10); err == nil {
+		t.Fatal("expected error when locating non-existent item")
+	}
+}

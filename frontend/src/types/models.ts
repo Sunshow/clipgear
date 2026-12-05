@@ -7,6 +7,7 @@ export interface ListQuery {
   collectionId?: string
   keyword?: string
   cursor?: string
+  beforeCursor?: string
   limit: number
   includeTotal?: boolean
 }
@@ -29,6 +30,18 @@ export interface ClipItemSummary {
 
 export interface ListResult {
   items: ClipItemSummary[]
+  prevCursor?: string
+  hasPrev?: boolean
+  nextCursor: string
+  hasMore: boolean
+  totalCount: number
+}
+
+export interface LocateResult {
+  items: ClipItemSummary[]
+  targetIndex: number
+  prevCursor: string
+  hasPrev: boolean
   nextCursor: string
   hasMore: boolean
   totalCount: number

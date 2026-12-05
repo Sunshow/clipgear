@@ -1115,3 +1115,175 @@ func TestHistoryService_PromotesTempClipboardImages_DedupsReencodedPixels_AndSup
 		t.Fatalf("expected relayed echo text suppressed, got %+v", textRes.Items)
 	}
 }
+
+func TestHistoryService_LocateItem_PasteItems_AndDeleteItems(t *testing.T) {
+	tmp := t.TempDir()
+	cfgMgr, err := config.NewFileManager(filepath.Join(tmp, "config.json"))
+	if err != nil {
+		t.Fatalf("NewFileManager() error = %v", err)
+	}
+	_, _ = cfgMgr.Update(func(c *config.AppConfig) error {
+		c.MoveToTopOnPaste = true
+		return nil
+	})
+	st, err := store.OpenSQLiteStore(filepath.Join(tmp, "clipgear.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLiteStore() error = %v", err)
+	}
+	defer st.Close()
+
+	blobMgr, err := blob.NewFSManager(
+		filepath.Join(tmp, "blobs"),
+		filepath.Join(tmp, "thumbs"),
+		filepath.Join(tmp, "icons"),
+	)
+	if err != nil {
+		t.Fatalf("NewFSManager() error = %v", err)
+	}
+	mockPlat := platform.NewMockPlatform()
+	svc := history.NewService(cfgMgr, st, blobMgr, mockPlat, mockPlat, mockPlat, nil)
+	svc.SetMultiPasteStepDelayForTest(0)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	svc.StartBackgroundWorkers(ctx)
+	defer func() {
+		cancel()
+		svc.Wait()
+	}()
+
+	srcApp := platform.AppInfo{BundleID: "com.apple.Notes", Name: "Notes"}
+
+	// 1. 写入两条文本与一条富文本记录
+	_ = svc.Ingest(ctx, capture.IngestPayload{
+		PrimaryType: model.TypeText,
+		PlainText:   "first line",
+		SourceApp:   srcApp,
+	})
+	time.Sleep(2 * time.Millisecond)
+	_ = svc.Ingest(ctx, capture.IngestPayload{
+		PrimaryType: model.TypeRichText,
+		PlainText:   "bold second",
+		ExtraFormats: []platform.FormatData{
+			{UTI: "public.html", Bytes: []byte("<html><body><!--StartFragment--><b>bold second</b><!--EndFragment--></body></html>")},
+		},
+		SourceApp: srcApp,
+	})
+	time.Sleep(2 * time.Millisecond)
+	_ = svc.Ingest(ctx, capture.IngestPayload{
+		PrimaryType: model.TypeLink,
+		PlainText:   "https://clipgear.dev/docs",
+		SourceApp:   srcApp,
+	})
+
+	list1, err := svc.ListItems(ctx, model.ListQuery{Filter: model.FilterAll, Limit: 10})
+	if err != nil || len(list1.Items) != 3 {
+		t.Fatalf("ListItems() len=%d, err=%v", len(list1.Items), err)
+	}
+	// list1.Items[2] = "first line", list1.Items[1] = "bold second", list1.Items[0] = "https://clipgear.dev/docs"
+	idFirst := list1.Items[2].ID
+	idSecond := list1.Items[1].ID
+	idLink := list1.Items[0].ID
+
+	// 2. 按用户选择顺序 [idFirst, idSecond, idLink] 原格式合并粘贴：单次写入同时输出换行拼接文本与合并 HTML，且置顶保持所选顺序
+	if err := svc.PasteItems(ctx, []string{idFirst, idSecond, idLink}, model.PasteOriginal); err != nil {
+		t.Fatalf("PasteItems(original text+rich+link) error = %v", err)
+	}
+	var gotPlain, gotHTML string
+	for _, f := range mockPlat.LastWrite.Formats {
+		if f.UTI == "public.utf8-plain-text" {
+			gotPlain = string(f.Bytes)
+		}
+		if f.UTI == "public.html" {
+			gotHTML = string(f.Bytes)
+		}
+	}
+	if gotPlain != "first line\nbold second\nhttps://clipgear.dev/docs" {
+		t.Fatalf("unexpected merged plain text: %q", gotPlain)
+	}
+	if !strings.Contains(gotHTML, "<div>first line</div>") || !strings.Contains(gotHTML, "<div><b>bold second</b></div>") {
+		t.Fatalf("unexpected merged HTML: %q", gotHTML)
+	}
+
+	// 验证合并后的临时文本开启了回环抑制，不会污染剪贴板历史
+	_ = svc.Ingest(ctx, capture.IngestPayload{
+		PrimaryType: model.TypeText,
+		PlainText:   gotPlain,
+		SourceApp:   srcApp,
+	})
+	afterPasteList, _ := svc.ListItems(ctx, model.ListQuery{Filter: model.FilterAll, Limit: 10})
+	if len(afterPasteList.Items) != 3 || afterPasteList.Items[0].ID != idFirst || afterPasteList.Items[1].ID != idSecond {
+		t.Fatalf("expected 3 items with [idFirst, idSecond, idLink] moved to top in order, got %+v", afterPasteList.Items)
+	}
+
+	// 3. 多文件原格式合并粘贴：合并所有文件路径为单次系统剪贴板 FileURLs 投递
+	fileA := filepath.Join(tmp, "a.txt")
+	fileB := filepath.Join(tmp, "b.txt")
+	_ = os.WriteFile(fileA, []byte("aaa"), 0o644)
+	_ = os.WriteFile(fileB, []byte("bbb"), 0o644)
+	finderApp := platform.AppInfo{BundleID: "com.apple.finder", Name: "Finder"}
+	_ = svc.Ingest(ctx, capture.IngestPayload{PrimaryType: model.TypeFile, FileURLs: []string{fileA}, SourceApp: finderApp})
+	time.Sleep(2 * time.Millisecond)
+	_ = svc.Ingest(ctx, capture.IngestPayload{PrimaryType: model.TypeFile, FileURLs: []string{fileB}, SourceApp: finderApp})
+
+	fileItems, _ := svc.ListItems(ctx, model.ListQuery{Filter: model.FilterFile, Limit: 10})
+	if len(fileItems.Items) != 2 {
+		t.Fatalf("expected 2 file items, got %d", len(fileItems.Items))
+	}
+	idFileA := fileItems.Items[1].ID
+	idFileB := fileItems.Items[0].ID
+
+	if err := svc.PasteItems(ctx, []string{idFileA, idFileB}, model.PasteOriginal); err != nil {
+		t.Fatalf("PasteItems(files original) error = %v", err)
+	}
+	if len(mockPlat.LastWrite.FileURLs) != 2 || mockPlat.LastWrite.FileURLs[0] != fileA || mockPlat.LastWrite.FileURLs[1] != fileB {
+		t.Fatalf("unexpected merged FileURLs: %+v", mockPlat.LastWrite.FileURLs)
+	}
+
+	// 纯文本模式粘贴多文件 + 文本：按行拼接路径与文本
+	if err := svc.PasteItems(ctx, []string{idFirst, idFileA}, model.PastePlainText); err != nil {
+		t.Fatalf("PasteItems(plaintext text+file) error = %v", err)
+	}
+	if len(mockPlat.LastWrite.Formats) != 1 || string(mockPlat.LastWrite.Formats[0].Bytes) != "first line\n"+fileA {
+		t.Fatalf("unexpected plaintext text+file output: %+v", mockPlat.LastWrite.Formats)
+	}
+
+	// 4. 含图片或混合批次原格式粘贴：已授权辅助功能时按批次顺序逐段投递；未授权时拒绝多批次投递
+	img := image.NewNRGBA(image.Rect(0, 0, 12, 12))
+	img.SetNRGBA(1, 1, color.NRGBA{R: 120, G: 80, B: 200, A: 255})
+	var pngBuf bytes.Buffer
+	_ = png.Encode(&pngBuf, img)
+	_ = svc.Ingest(ctx, capture.IngestPayload{
+		PrimaryType:   model.TypeImage,
+		RawImageBytes: pngBuf.Bytes(),
+		SourceApp:     platform.AppInfo{BundleID: "com.apple.Preview", Name: "Preview"},
+	})
+	imgList, _ := svc.ListItems(ctx, model.ListQuery{Filter: model.FilterImage, Limit: 5})
+	idImg := imgList.Items[0].ID
+
+	prevSnapCount := len(mockPlat.PastedSnapshots)
+	if err := svc.PasteItems(ctx, []string{idFirst, idSecond, idImg}, model.PasteOriginal); err != nil {
+		t.Fatalf("PasteItems(text+text+image) error = %v", err)
+	}
+	if len(mockPlat.PastedSnapshots)-prevSnapCount != 2 {
+		t.Fatalf("expected 2 sequential paste batches (merged text batch + image batch), got %d", len(mockPlat.PastedSnapshots)-prevSnapCount)
+	}
+
+	mockPlat.SetAccessibilityTrusted(false)
+	if err := svc.PasteItems(ctx, []string{idFirst, idImg}, model.PasteOriginal); err == nil {
+		t.Fatal("expected error for multi-batch image+text paste without accessibility permission")
+	}
+	mockPlat.SetAccessibilityTrusted(true)
+
+	// 5. LocateItem 与 DeleteItems 验证
+	loc, err := svc.LocateItem(ctx, idSecond, 20)
+	if err != nil || loc.Items[loc.TargetIndex].ID != idSecond {
+		t.Fatalf("svc.LocateItem() unexpected: %+v, err=%v", loc, err)
+	}
+	if err := svc.DeleteItems(ctx, []string{idFileA, idFileB}); err != nil {
+		t.Fatalf("DeleteItems() error = %v", err)
+	}
+	remFiles, _ := svc.ListItems(ctx, model.ListQuery{Filter: model.FilterFile, Limit: 10})
+	if len(remFiles.Items) != 0 {
+		t.Fatalf("expected 0 file items after DeleteItems, got %d", len(remFiles.Items))
+	}
+}

@@ -216,12 +216,40 @@ function closeContextMenu() {
 function openContextMenu(payload: { item: ClipItemSummary; x: number; y: number }) {
   const idx = state.items.value.findIndex((i) => i.id === payload.item.id)
   if (idx !== -1) {
-    state.selectedIndex.value = idx
+    if (state.selectedCount.value > 1 && state.isItemSelected(payload.item.id)) {
+      state.selectedIndex.value = idx
+    } else {
+      state.selectSingle(idx)
+    }
   }
   const wasOpen = Boolean(contextMenu.value)
   contextMenu.value = payload
   if (!wasOpen) {
     void props.api.setContextMenuOpen(true).catch(reportError)
+  }
+}
+
+function onCardClick(payload: { index: number; event: MouseEvent }) {
+  const { index, event } = payload
+  const hasPrimaryMod = isWin ? event.ctrlKey && !event.metaKey : event.metaKey && !event.ctrlKey
+  if (event.shiftKey && !event.altKey) {
+    state.rangeSelect(index)
+    return
+  }
+  if (hasPrimaryMod && !event.altKey) {
+    state.toggleSelect(index)
+    return
+  }
+  state.selectSingle(index)
+}
+
+async function onLocateCard(item: ClipItemSummary) {
+  closeContextMenu()
+  searchBarRef.value?.blur()
+  try {
+    await state.locateItem(item.id)
+  } catch (err) {
+    reportError(err)
   }
 }
 
@@ -287,6 +315,24 @@ async function onContextPaste(itemId: string, mode: PasteMode) {
   }
 }
 
+async function onContextPasteSelection(mode: PasteMode) {
+  closeContextMenu()
+  try {
+    await state.triggerPasteSelection(mode)
+  } catch (err) {
+    reportError(err)
+  }
+}
+
+async function onContextDeleteSelection() {
+  closeContextMenu()
+  try {
+    await state.deleteSelectedItems()
+  } catch (err) {
+    reportError(err)
+  }
+}
+
 async function onContextSaveAs(itemId: string) {
   closeContextMenu()
   if (!props.api.saveItemAs) return
@@ -328,7 +374,7 @@ async function onContextTogglePin(item: ClipItemSummary) {
   try {
     await props.api.setPinned(item.id, !item.isPinned)
     if (!unmounted) {
-      await state.refreshFirstPage()
+      await state.refreshCurrentView(item.id)
     }
   } catch (err) {
     reportError(err)
@@ -337,10 +383,13 @@ async function onContextTogglePin(item: ClipItemSummary) {
 
 async function onContextDelete(item: ClipItemSummary) {
   closeContextMenu()
+  const idx = state.items.value.findIndex((i) => i.id === item.id)
+  const neighborId =
+    (idx !== -1 && (state.items.value[idx + 1]?.id || state.items.value[idx - 1]?.id)) || undefined
   try {
     await props.api.deleteItem(item.id)
     if (!unmounted) {
-      await state.refreshFirstPage()
+      await state.refreshCurrentView(neighborId)
     }
   } catch (err) {
     reportError(err)
@@ -356,7 +405,7 @@ async function toggleItemInCollection(item: ClipItemSummary, colId: string) {
   try {
     await props.api.setItemCollections(item.id, next)
     if (!unmounted) {
-      await state.refreshFirstPage()
+      await state.refreshCurrentView(item.id)
     }
   } catch (err) {
     reportError(err)
@@ -409,7 +458,7 @@ async function onSaveEdit(newText: string) {
       state.previewDetail.value = updated
       state.isEditingPreview.value = false
     }
-    await state.refreshFirstPage()
+    await state.refreshCurrentView(updated.id)
   } catch (err) {
     reportError(err)
   }
@@ -605,7 +654,7 @@ function onGlobalKeyDown(e: KeyboardEvent) {
 
   if (matchesShortcut(e, shortcuts.plainPasteShortcut)) {
     e.preventDefault()
-    void state.triggerPaste(state.selectedIndex.value, 'plaintext').catch(reportError)
+    void state.triggerPasteSelection('plaintext').catch(reportError)
     return
   }
 
@@ -646,18 +695,29 @@ function onGlobalKeyDown(e: KeyboardEvent) {
     return
   }
 
-  if (e.key === 'ArrowDown') {
+  if (e.key === 'ArrowDown' && !e.metaKey && !e.ctrlKey && !e.altKey) {
     e.preventDefault()
-    if (state.selectedIndex.value < state.items.value.length - 1) {
-      state.selectedIndex.value++
+    state.moveCursor(1, e.shiftKey)
+    if (state.selectedIndex.value >= state.items.value.length - 3 && state.hasMore.value) {
+      void state.loadNextPage().catch(reportError)
     }
     return
   }
 
-  if (e.key === 'ArrowUp') {
+  if (e.key === 'ArrowUp' && !e.metaKey && !e.ctrlKey && !e.altKey) {
     e.preventDefault()
     if (state.selectedIndex.value > 0) {
-      state.selectedIndex.value--
+      state.moveCursor(-1, e.shiftKey)
+    } else if (state.hasPrev.value) {
+      const extend = e.shiftKey
+      void state
+        .loadPrevPage()
+        .then((prependedCount) => {
+          if (!unmounted && prependedCount > 0) {
+            state.moveCursor(-1, extend)
+          }
+        })
+        .catch(reportError)
     }
     return
   }
@@ -671,7 +731,7 @@ function onGlobalKeyDown(e: KeyboardEvent) {
   if (e.key === 'Enter' && !e.metaKey && !e.ctrlKey && !e.altKey) {
     e.preventDefault()
     void state
-      .triggerPaste(state.selectedIndex.value, e.shiftKey ? 'plaintext' : 'original')
+      .triggerPasteSelection(e.shiftKey ? 'plaintext' : 'original')
       .catch(reportError)
     return
   }
@@ -692,9 +752,10 @@ function onGlobalKeyDown(e: KeyboardEvent) {
     state.selectedItem.value
   ) {
     e.preventDefault()
+    const targetId = state.selectedItem.value.id
     void props.api
-      .setPinned(state.selectedItem.value.id, !state.selectedItem.value.isPinned)
-      .then(() => state.refreshFirstPage())
+      .setPinned(targetId, !state.selectedItem.value.isPinned)
+      .then(() => state.refreshCurrentView(targetId))
       .catch(reportError)
     return
   }
@@ -702,13 +763,10 @@ function onGlobalKeyDown(e: KeyboardEvent) {
   if (
     isPrimaryModifierOnly(e, isWin) &&
     (e.key === 'Backspace' || (isWin && e.key === 'Delete')) &&
-    state.selectedItem.value
+    state.selectedCount.value > 0
   ) {
     e.preventDefault()
-    void props.api
-      .deleteItem(state.selectedItem.value.id)
-      .then(() => state.refreshFirstPage())
-      .catch(reportError)
+    void state.deleteSelectedItems().catch(reportError)
     return
   }
 
@@ -743,7 +801,7 @@ onMounted(async () => {
         const cols = await props.api.listCollections()
         if (unmounted) return
         state.collections.value = cols
-        await state.refreshFirstPage()
+        await state.refreshCurrentView()
       } catch (err) {
         reportError(err)
       }
@@ -760,11 +818,12 @@ onMounted(async () => {
       } else {
         state.isEditingPreview.value = false
       }
-      state.selectedIndex.value = 0
+      const wasMidTimeline = state.hasPrev.value
+      state.selectSingle(0)
       if (typeof data?.accessibilityTrusted === 'boolean') {
         state.accessibilityTrusted.value = data.accessibilityTrusted
       }
-      if (!state.activeCollectionId.value && state.activeFilter.value === 'today') {
+      if (wasMidTimeline || (!state.activeCollectionId.value && state.activeFilter.value === 'today')) {
         state.refreshFirstPageSafe()
       }
       void refreshSyncStatus()
@@ -876,9 +935,16 @@ onUnmounted(() => {
     <VirtualClipList
       :items="state.items.value"
       :selected-index="state.selectedIndex.value"
-      @select="(i) => (state.selectedIndex.value = i)"
+      :selected-order-map="state.selectedOrderMap.value"
+      :show-locate="state.isFiltered.value"
+      :located-item-id="state.locatedItemId.value"
+      :locate-seq="state.locateTargetSeq.value"
+      :has-prev="state.hasPrev.value"
+      @card-click="onCardClick"
       @paste="(i) => void state.triggerPaste(i, 'original').catch(reportError)"
+      @locate="onLocateCard"
       @context-menu="openContextMenu"
+      @reach-top="() => void state.loadPrevPage().catch(reportError)"
       @reach-bottom="() => void state.loadNextPage().catch(reportError)"
     />
 
@@ -892,6 +958,20 @@ onUnmounted(() => {
     <div class="px-3 py-1.5 border-t border-black/8 dark:border-white/10 flex items-center justify-between gap-2 text-[11px] text-neutral-500">
       <div class="flex items-center gap-1.5 min-w-0">
         <span class="shrink-0">{{ statusCountLabel }}</span>
+        <template v-if="state.selectedCount.value > 1">
+          <span class="text-neutral-300 dark:text-neutral-700">·</span>
+          <button
+            type="button"
+            data-testid="popup-multiselection-badge"
+            title="按 Enter 合并粘贴，按 Esc 或点击取消多选"
+            class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-blue-500/14 text-blue-600 dark:text-blue-400 hover:bg-blue-500/22 font-medium shrink-0 transition-colors"
+            @mousedown.prevent
+            @click="state.clearMultiSelection()"
+          >
+            <span>已选 {{ state.selectedCount.value }} 项</span>
+            <span class="opacity-70">✕</span>
+          </button>
+        </template>
         <span class="text-neutral-300 dark:text-neutral-700">·</span>
         <button
           type="button"
@@ -997,77 +1077,140 @@ onUnmounted(() => {
     <!-- 右键操作菜单 -->
     <div
       v-if="contextMenu"
-      class="fixed z-40 w-44 py-1 rounded-xl shadow-xl border border-black/10 dark:border-white/15 bg-white dark:bg-neutral-800 text-xs"
-      :style="{ left: `${Math.min(contextMenu.x, 240)}px`, top: `${Math.min(contextMenu.y, 520)}px` }"
+      class="fixed z-40 w-48 py-1 rounded-xl shadow-xl border border-black/10 dark:border-white/15 bg-white dark:bg-neutral-800 text-xs"
+      :style="{ left: `${Math.min(contextMenu.x, 224)}px`, top: `${Math.min(contextMenu.y, 500)}px` }"
       @click.stop
     >
-      <button
-        type="button"
-        class="w-full px-3 py-1.5 text-left hover:bg-blue-500 hover:text-white"
-        @click="onContextPaste(contextMenu.item.id, 'original')"
-      >
-        {{ isWin ? '原格式粘贴 (Enter)' : '原格式粘贴 (↩)' }}
-      </button>
-      <button
-        type="button"
-        class="w-full px-3 py-1.5 text-left hover:bg-blue-500 hover:text-white"
-        @click="onContextPaste(contextMenu.item.id, 'plaintext')"
-      >
-        纯文本粘贴 ({{ plainPasteHintLabel }})
-      </button>
-      <button
-        type="button"
-        class="w-full px-3 py-1.5 text-left hover:bg-blue-500 hover:text-white"
-        @click="onContextPreview(contextMenu.item)"
-      >
-        预览 / 编辑 (Space)
-      </button>
-      <button
-        v-if="canSaveAsItem(contextMenu.item)"
-        type="button"
-        data-testid="context-save-as"
-        class="w-full px-3 py-1.5 text-left hover:bg-blue-500 hover:text-white"
-        @click="onContextSaveAs(contextMenu.item.id)"
-      >
-        {{ isWin ? '另存为... (Ctrl+S)' : '另存为... (⌘S)' }}
-      </button>
-      <button
-        type="button"
-        class="w-full px-3 py-1.5 text-left hover:bg-blue-500 hover:text-white"
-        @click="onContextTogglePin(contextMenu.item)"
-      >
-        {{ contextMenu.item.isPinned ? '取消置顶' : '置顶固定 📌' }}
-      </button>
-      <button
-        v-if="canSaveToPhraseItem(contextMenu.item) && props.api.saveClipItemToPhraseSlot"
-        type="button"
-        data-testid="context-save-phrase"
-        class="w-full px-3 py-1.5 text-left hover:bg-blue-500 hover:text-white"
-        @click="onContextSaveToPhrase(contextMenu.item)"
-      >
-        存入快捷短语... ⚡
-      </button>
-      <div v-if="state.collections.value.length" class="border-t border-black/8 dark:border-white/10 my-1 pt-1">
-        <div class="px-3 py-0.5 text-[10px] text-neutral-400">收藏分组</div>
+      <template v-if="state.selectedCount.value > 1 && state.isItemSelected(contextMenu.item.id)">
         <button
-          v-for="col in state.collections.value"
-          :key="col.id"
           type="button"
-          class="w-full px-3 py-1 text-left flex justify-between hover:bg-blue-500 hover:text-white"
-          @click="toggleItemInCollection(contextMenu.item, col.id)"
+          data-testid="context-paste-multi-original"
+          class="w-full px-3 py-1.5 text-left hover:bg-blue-500 hover:text-white"
+          @click="onContextPasteSelection('original')"
         >
-          <span class="truncate">{{ col.name }}</span>
-          <span v-if="contextMenu.item.collectionIds.includes(col.id)">✓</span>
+          {{
+            isWin
+              ? `合并粘贴已选 ${state.selectedCount.value} 项 (Enter)`
+              : `合并粘贴已选 ${state.selectedCount.value} 项 (↩)`
+          }}
         </button>
-      </div>
-      <div class="border-t border-black/8 dark:border-white/10 my-1" />
-      <button
-        type="button"
-        class="w-full px-3 py-1.5 text-left text-red-600 hover:bg-red-500 hover:text-white"
-        @click="onContextDelete(contextMenu.item)"
-      >
-        {{ isWin ? '删除记录 (Ctrl+Backspace)' : '删除记录 (⌘⌫)' }}
-      </button>
+        <button
+          type="button"
+          data-testid="context-paste-multi-plaintext"
+          class="w-full px-3 py-1.5 text-left hover:bg-blue-500 hover:text-white"
+          @click="onContextPasteSelection('plaintext')"
+        >
+          纯文本粘贴已选 {{ state.selectedCount.value }} 项 ({{ plainPasteHintLabel }})
+        </button>
+        <button
+          v-if="state.isFiltered.value"
+          type="button"
+          data-testid="context-locate-item"
+          class="w-full px-3 py-1.5 text-left hover:bg-blue-500 hover:text-white"
+          @click="onLocateCard(contextMenu.item)"
+        >
+          定位此条所在位置
+        </button>
+        <button
+          type="button"
+          data-testid="context-clear-multiselection"
+          class="w-full px-3 py-1.5 text-left hover:bg-blue-500 hover:text-white"
+          @click="closeContextMenu(); state.clearMultiSelection()"
+        >
+          取消多选 (Esc)
+        </button>
+        <div class="border-t border-black/8 dark:border-white/10 my-1" />
+        <button
+          type="button"
+          data-testid="context-delete-multi"
+          class="w-full px-3 py-1.5 text-left text-red-600 hover:bg-red-500 hover:text-white"
+          @click="onContextDeleteSelection()"
+        >
+          {{
+            isWin
+              ? `删除已选 ${state.selectedCount.value} 条 (Ctrl+Backspace)`
+              : `删除已选 ${state.selectedCount.value} 条 (⌘⌫)`
+          }}
+        </button>
+      </template>
+      <template v-else>
+        <button
+          type="button"
+          class="w-full px-3 py-1.5 text-left hover:bg-blue-500 hover:text-white"
+          @click="onContextPaste(contextMenu.item.id, 'original')"
+        >
+          {{ isWin ? '原格式粘贴 (Enter)' : '原格式粘贴 (↩)' }}
+        </button>
+        <button
+          type="button"
+          class="w-full px-3 py-1.5 text-left hover:bg-blue-500 hover:text-white"
+          @click="onContextPaste(contextMenu.item.id, 'plaintext')"
+        >
+          纯文本粘贴 ({{ plainPasteHintLabel }})
+        </button>
+        <button
+          type="button"
+          class="w-full px-3 py-1.5 text-left hover:bg-blue-500 hover:text-white"
+          @click="onContextPreview(contextMenu.item)"
+        >
+          预览 / 编辑 (Space)
+        </button>
+        <button
+          v-if="state.isFiltered.value"
+          type="button"
+          data-testid="context-locate-item"
+          class="w-full px-3 py-1.5 text-left hover:bg-blue-500 hover:text-white"
+          @click="onLocateCard(contextMenu.item)"
+        >
+          定位到所在位置
+        </button>
+        <button
+          v-if="canSaveAsItem(contextMenu.item)"
+          type="button"
+          data-testid="context-save-as"
+          class="w-full px-3 py-1.5 text-left hover:bg-blue-500 hover:text-white"
+          @click="onContextSaveAs(contextMenu.item.id)"
+        >
+          {{ isWin ? '另存为... (Ctrl+S)' : '另存为... (⌘S)' }}
+        </button>
+        <button
+          type="button"
+          class="w-full px-3 py-1.5 text-left hover:bg-blue-500 hover:text-white"
+          @click="onContextTogglePin(contextMenu.item)"
+        >
+          {{ contextMenu.item.isPinned ? '取消置顶' : '置顶固定 📌' }}
+        </button>
+        <button
+          v-if="canSaveToPhraseItem(contextMenu.item) && props.api.saveClipItemToPhraseSlot"
+          type="button"
+          data-testid="context-save-phrase"
+          class="w-full px-3 py-1.5 text-left hover:bg-blue-500 hover:text-white"
+          @click="onContextSaveToPhrase(contextMenu.item)"
+        >
+          存入快捷短语... ⚡
+        </button>
+        <div v-if="state.collections.value.length" class="border-t border-black/8 dark:border-white/10 my-1 pt-1">
+          <div class="px-3 py-0.5 text-[10px] text-neutral-400">收藏分组</div>
+          <button
+            v-for="col in state.collections.value"
+            :key="col.id"
+            type="button"
+            class="w-full px-3 py-1 text-left flex justify-between hover:bg-blue-500 hover:text-white"
+            @click="toggleItemInCollection(contextMenu.item, col.id)"
+          >
+            <span class="truncate">{{ col.name }}</span>
+            <span v-if="contextMenu.item.collectionIds.includes(col.id)">✓</span>
+          </button>
+        </div>
+        <div class="border-t border-black/8 dark:border-white/10 my-1" />
+        <button
+          type="button"
+          class="w-full px-3 py-1.5 text-left text-red-600 hover:bg-red-500 hover:text-white"
+          @click="onContextDelete(contextMenu.item)"
+        >
+          {{ isWin ? '删除记录 (Ctrl+Backspace)' : '删除记录 (⌘⌫)' }}
+        </button>
+      </template>
     </div>
 
     <QuickPreviewModal

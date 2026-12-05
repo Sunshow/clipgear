@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
 import {
   measureElement as defaultMeasureElement,
   observeElementRect as defaultObserveElementRect,
@@ -13,12 +13,20 @@ const DEFAULT_RECT = { width: 420, height: 640 }
 const props = defineProps<{
   items: ClipItemSummary[]
   selectedIndex: number
+  selectedOrderMap?: Map<string, number>
+  showLocate?: boolean
+  locatedItemId?: string
+  locateSeq?: number
+  hasPrev?: boolean
 }>()
 
 const emit = defineEmits<{
   (e: 'select', index: number): void
+  (e: 'cardClick', payload: { index: number; event: MouseEvent }): void
   (e: 'paste', index: number): void
+  (e: 'locate', item: ClipItemSummary): void
   (e: 'contextMenu', payload: { item: ClipItemSummary; x: number; y: number }): void
+  (e: 'reachTop'): void
   (e: 'reachBottom'): void
 }>()
 
@@ -43,12 +51,54 @@ const virtualizerOptions = computed(() => ({
 
 const rowVirtualizer = useVirtualizer(virtualizerOptions)
 
+let suppressAutoScrollOnce = false
+
+watch(
+  () => props.items,
+  (newItems, oldItems) => {
+    const prevFirstId = oldItems?.[0]?.id
+    if (!prevFirstId || !newItems.length || newItems[0]?.id === prevFirstId) {
+      return
+    }
+    const shiftedBy = newItems.findIndex((i) => i.id === prevFirstId)
+    if (shiftedBy > 0) {
+      suppressAutoScrollOnce = true
+      const prevTotal = rowVirtualizer.value.getTotalSize()
+      void nextTick(() => {
+        suppressAutoScrollOnce = false
+        if (isUnmounted || !parentRef.value) return
+        const nextTotal = rowVirtualizer.value.getTotalSize()
+        const delta = nextTotal > prevTotal ? nextTotal - prevTotal : shiftedBy * 74
+        parentRef.value.scrollTop += delta
+      })
+    }
+  },
+  { flush: 'pre' },
+)
+
 watch(
   () => props.selectedIndex,
   (idx) => {
+    if (suppressAutoScrollOnce) {
+      return
+    }
     if (idx >= 0 && idx < props.items.length) {
       rowVirtualizer.value.scrollToIndex(idx, { align: 'auto' })
     }
+  },
+)
+
+watch(
+  () => props.locateSeq,
+  (seq) => {
+    if (!seq) return
+    void nextTick(() => {
+      if (isUnmounted) return
+      const idx = props.selectedIndex
+      if (idx >= 0 && idx < props.items.length) {
+        rowVirtualizer.value.scrollToIndex(idx, { align: 'center' })
+      }
+    })
   },
 )
 
@@ -78,6 +128,9 @@ onUnmounted(() => {
 
 function onScroll(ev: Event) {
   const el = ev.target as HTMLElement
+  if (el.scrollTop < 180) {
+    emit('reachTop')
+  }
   if (el.scrollHeight - el.scrollTop - el.clientHeight < 180) {
     emit('reachBottom')
   }
@@ -85,7 +138,7 @@ function onScroll(ev: Event) {
 </script>
 
 <template>
-  <div ref="parentRef" class="flex-1 overflow-y-auto px-2.5 py-2" @scroll="onScroll">
+  <div ref="parentRef" class="flex-1 overflow-y-auto px-2.5 py-2 select-none" @scroll="onScroll">
     <div v-if="items.length === 0" class="flex items-center justify-center h-full text-xs text-neutral-400">
       暂无匹配的剪贴板记录
     </div>
@@ -111,8 +164,19 @@ function onScroll(ev: Event) {
             :item="items[vRow.index]"
             :index="vRow.index"
             :selected="vRow.index === selectedIndex"
-            @click="emit('select', vRow.index)"
-            @dblclick="emit('paste', vRow.index)"
+            :selection-order="selectedOrderMap?.get(items[vRow.index].id)"
+            :show-quick-index="!hasPrev && vRow.index < 9"
+            :show-locate="Boolean(showLocate)"
+            :located-highlight="locatedItemId === items[vRow.index].id"
+            @click="
+              emit('select', vRow.index);
+              emit('cardClick', { index: vRow.index, event: $event })
+            "
+            @dblclick="
+              !($event.metaKey || $event.ctrlKey || $event.shiftKey || $event.altKey) &&
+                emit('paste', vRow.index)
+            "
+            @locate="emit('locate', items[vRow.index])"
             @contextmenu.prevent="
               emit('contextMenu', { item: items[vRow.index], x: $event.clientX, y: $event.clientY })
             "

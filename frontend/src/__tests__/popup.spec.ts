@@ -795,6 +795,225 @@ describe('PopupView keyboard interactions', () => {
 
     wrapper.unmount()
   })
+
+  it('locates a searched or filtered item in full timeline via card icon button or context menu, clearing search/filter and supporting upward beforeCursor scroll', async () => {
+    vi.useFakeTimers()
+    try {
+      const timelineItems: ClipItemSummary[] = Array.from({ length: 6 }, (_, i) => ({
+        id: `tl-${i + 1}`,
+        primaryType: i === 3 ? 'link' : 'text',
+        snippet: i === 3 ? 'https://target.example.com/secret' : `neighbor clip #${i + 1}`,
+        truncated: false,
+        charCount: 20,
+        byteSize: 20,
+        previewMeta: '{}',
+        sourceAppId: 'com.google.Chrome',
+        sourceAppName: 'Chrome',
+        isPinned: i === 3,
+        collectionIds: [],
+        copyCount: 1,
+        lastCopiedAt: 5000 - i * 100,
+      }))
+
+      const newerTopItem: ClipItemSummary = {
+        id: 'tl-0',
+        primaryType: 'text',
+        snippet: 'newest top neighbor #0',
+        truncated: false,
+        charCount: 22,
+        byteSize: 22,
+        previewMeta: '{}',
+        sourceAppId: 'com.apple.Terminal',
+        sourceAppName: 'Terminal',
+        isPinned: false,
+        collectionIds: [],
+        copyCount: 1,
+        lastCopiedAt: 5200,
+      }
+
+      const api = createMockAPI(timelineItems)
+      api.listItems = vi.fn(async (q) => {
+        if (q.beforeCursor) {
+          return {
+            items: [newerTopItem],
+            prevCursor: '',
+            hasPrev: false,
+            nextCursor: '',
+            hasMore: false,
+            totalCount: -1,
+          }
+        }
+        let filtered = timelineItems
+        if (q.filter === 'pinned') {
+          filtered = filtered.filter((i) => i.isPinned)
+        }
+        if (q.keyword) {
+          filtered = filtered.filter((i) =>
+            i.snippet.toLowerCase().includes(q.keyword!.toLowerCase()),
+          )
+        }
+        return {
+          items: filtered,
+          nextCursor: '',
+          hasMore: false,
+          totalCount: filtered.length,
+        }
+      })
+      api.locateItem = vi.fn(async (id: string) => {
+        const idx = timelineItems.findIndex((i) => i.id === id)
+        return {
+          items: timelineItems,
+          targetIndex: idx,
+          prevCursor: '5000:tl-1',
+          hasPrev: true,
+          nextCursor: '',
+          hasMore: false,
+          totalCount: 7,
+        }
+      })
+
+      const wrapper = mount(PopupView, { props: { api }, attachTo: document.body })
+      await flushPromises()
+
+      // 默认「全部」无搜索词状态下不显示定位按钮
+      expect(wrapper.find('[data-testid="card-locate-btn"]').exists()).toBe(false)
+
+      // 切到「📌」标签并输入搜索词 target
+      const pinnedTab = wrapper.findAll('button').find((b) => b.text() === '📌')!
+      await pinnedTab.trigger('click')
+      await flushPromises()
+
+      const searchInput = wrapper.find('input[type="text"]')
+      await searchInput.setValue('target')
+      vi.advanceTimersByTime(150)
+      await flushPromises()
+
+      expect(wrapper.findAll('[data-index]')).toHaveLength(1)
+      const locateBtn = wrapper.find('[data-testid="card-locate-btn"]')
+      expect(locateBtn.exists()).toBe(true)
+
+      // 点击卡片上的定位图标按钮：清空关键词、重置回「全部」标签、加载上下文记录并选中目标项
+      await locateBtn.trigger('click')
+      await flushPromises()
+
+      expect(api.locateItem).toHaveBeenCalledWith('tl-4')
+      expect((searchInput.element as HTMLInputElement).value).toBe('')
+      expect(wrapper.text()).toContain('neighbor clip #3')
+      expect(wrapper.text()).toContain('neighbor clip #5')
+      expect(wrapper.find('[data-testid="card-locate-btn"]').exists()).toBe(false)
+      // hasPrev=true（处于时间轴中段）时不展示顶部专用的 ⌘1~⌘9 角标
+      expect(wrapper.text()).not.toContain('⌘1')
+
+      // 按 Enter 验证当前选中的正是被定位的 tl-4
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }))
+      await flushPromises()
+      expect(api.pasteItem).toHaveBeenLastCalledWith('tl-4', 'original')
+
+      // 连续按 ArrowUp 移至当前窗口第 0 项后继续按 ArrowUp，触发 beforeCursor 向上翻页加载 tl-0
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp' }))
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp' }))
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp' }))
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp' }))
+      await flushPromises()
+
+      expect(api.listItems).toHaveBeenCalledWith(
+        expect.objectContaining({ beforeCursor: '5000:tl-1' }),
+      )
+      expect(wrapper.text()).toContain('newest top neighbor #0')
+
+      // 右键菜单同样支持「定位到所在位置」
+      await pinnedTab.trigger('click')
+      await flushPromises()
+      const pinnedCard = wrapper.findAll('[data-index]')[0]
+      await pinnedCard.find('.group').trigger('contextmenu', { clientX: 80, clientY: 120 })
+      const ctxLocateBtn = wrapper.find('[data-testid="context-locate-item"]')
+      expect(ctxLocateBtn.exists()).toBe(true)
+      await ctxLocateBtn.trigger('click')
+      await flushPromises()
+      expect(api.locateItem).toHaveBeenCalledTimes(2)
+
+      wrapper.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('supports Cmd+click multi-select, directional Shift+click / Shift+Arrow range select, Escape clear, and batch paste/delete', async () => {
+    const fourItems: ClipItemSummary[] = [1, 2, 3, 4].map((n) => ({
+      id: `m-${n}`,
+      primaryType: 'text',
+      snippet: `multi snippet ${n}`,
+      truncated: false,
+      charCount: 15,
+      byteSize: 15,
+      previewMeta: '{}',
+      sourceAppId: 'com.apple.Notes',
+      sourceAppName: 'Notes',
+      isPinned: false,
+      collectionIds: [],
+      copyCount: 1,
+      lastCopiedAt: 4000 - n * 100,
+    }))
+
+    const api = createMockAPI(fourItems)
+    api.pasteItems = vi.fn(async () => {})
+    api.deleteItems = vi.fn(async () => {})
+
+    const wrapper = mount(PopupView, { props: { api }, attachTo: document.body })
+    await flushPromises()
+
+    const getCardGroups = () => wrapper.findAll('[data-index] .group')
+
+    // 1. 默认选中 m-1，按住 ⌘ 点击第 3 张卡片 (m-3) 形成离散多选 [m-1, m-3]
+    await getCardGroups()[2].trigger('click', { metaKey: true })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="popup-multiselection-badge"]').text()).toContain('已选 2 项')
+    const orderBadges = wrapper.findAll('[data-testid="card-selection-order"]')
+    expect(orderBadges.map((b) => b.text())).toEqual(['1', '2'])
+
+    // 按 Enter 原格式合并粘贴 [m-1, m-3]
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }))
+    await flushPromises()
+    expect(api.pasteItems).toHaveBeenLastCalledWith(['m-1', 'm-3'], 'original')
+
+    // 按 ⇧↩ 纯文本合并粘贴 [m-1, m-3]
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', shiftKey: true }))
+    await flushPromises()
+    expect(api.pasteItems).toHaveBeenLastCalledWith(['m-1', 'm-3'], 'plaintext')
+
+    // 2. 按 Esc 第一步仅退出多选状态，不关闭弹窗
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+    await flushPromises()
+    expect(wrapper.find('[data-testid="popup-multiselection-badge"]').exists()).toBe(false)
+    expect(api.hidePopup).not.toHaveBeenCalled()
+
+    // 3. 反向连选：先普通点击第 4 张 (m-4)，再按住 Shift 点击第 2 张 (m-2)，粘贴顺序为 [m-4, m-3, m-2]
+    await getCardGroups()[3].trigger('click')
+    await getCardGroups()[1].trigger('click', { shiftKey: true })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="popup-multiselection-badge"]').text()).toContain('已选 3 项')
+
+    // 在已选中的卡片上右键保留多选并展示批量菜单
+    await getCardGroups()[2].trigger('contextmenu', { clientX: 90, clientY: 140 })
+    expect(wrapper.find('[data-testid="context-paste-multi-original"]').text()).toContain(
+      '合并粘贴已选 3 项',
+    )
+    await wrapper.find('[data-testid="context-paste-multi-original"]').trigger('click')
+    await flushPromises()
+    expect(api.pasteItems).toHaveBeenLastCalledWith(['m-4', 'm-3', 'm-2'], 'original')
+
+    // 4. 键盘 Shift+ArrowDown 连选并使用 ⌘Backspace 批量删除
+    await getCardGroups()[0].trigger('click')
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', shiftKey: true }))
+    await flushPromises()
+    expect(wrapper.find('[data-testid="popup-multiselection-badge"]').text()).toContain('已选 2 项')
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Backspace', metaKey: true }))
+    await flushPromises()
+    expect(api.deleteItems).toHaveBeenCalledWith(['m-1', 'm-2'])
+
+    wrapper.unmount()
+  })
 })
 
 describe('QuickPreviewModal specialized types', () => {

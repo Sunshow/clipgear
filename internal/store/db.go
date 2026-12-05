@@ -126,6 +126,7 @@ type Store interface {
 	UpdateThumbReady(ctx context.Context, itemID string, previewMetaJSON string) error
 	MarkRemoteThumbReady(ctx context.Context, itemID string) error
 	ListItems(ctx context.Context, q model.ListQuery, todayStartMs int64) (*model.ListResult, error)
+	LocateItem(ctx context.Context, id string, windowSize int) (*model.LocateResult, error)
 	GetItemByID(ctx context.Context, id string) (*model.ClipItemDetail, []FormatRecord, error)
 	UpdateItemText(ctx context.Context, id string, newText string, newHash string, newType model.PrimaryType, newMeta string, newFormat FormatRecord, nowMs int64) (survivingID string, err error)
 	SetPinned(ctx context.Context, id string, pinned bool, nowMs int64) error

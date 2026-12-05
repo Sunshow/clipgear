@@ -61,6 +61,7 @@ type ListQuery struct {
 	CollectionID string    `json:"collectionId,omitempty"`
 	Keyword      string    `json:"keyword,omitempty"`
 	Cursor       string    `json:"cursor,omitempty"`
+	BeforeCursor string    `json:"beforeCursor,omitempty"`
 	Limit        int       `json:"limit"`
 	IncludeTotal bool      `json:"includeTotal,omitempty"`
 }
@@ -83,9 +84,21 @@ type ClipItemSummary struct {
 
 type ListResult struct {
 	Items      []ClipItemSummary `json:"items"`
+	PrevCursor string            `json:"prevCursor,omitempty"`
+	HasPrev    bool              `json:"hasPrev,omitempty"`
 	NextCursor string            `json:"nextCursor"`
 	HasMore    bool              `json:"hasMore"`
 	TotalCount int64             `json:"totalCount"`
+}
+
+type LocateResult struct {
+	Items       []ClipItemSummary `json:"items"`
+	TargetIndex int               `json:"targetIndex"`
+	PrevCursor  string            `json:"prevCursor"`
+	HasPrev     bool              `json:"hasPrev"`
+	NextCursor  string            `json:"nextCursor"`
+	HasMore     bool              `json:"hasMore"`
+	TotalCount  int64             `json:"totalCount"`
 }
 
 type SyncedFileMeta struct {

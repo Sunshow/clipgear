@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -95,6 +96,43 @@ func (s *SQLiteStore) ListItems(ctx context.Context, q model.ListQuery, todaySta
 		limit = 100
 	}
 	kw := strings.TrimSpace(q.Keyword)
+
+	// 路由 0：无关键词且按 beforeCursor 向上翻页（用于定位到时间轴中部后向上滚动加载更新记录）
+	if kw == "" && q.BeforeCursor != "" {
+		if ok, beforeTs, beforeID := parseCursor(q.BeforeCursor); ok {
+			baseClauses, baseArgs := buildFilterClauses(q, todayStartMs, false)
+			pageClauses := append([]string{}, baseClauses...)
+			pageArgs := append([]any{}, baseArgs...)
+			pageClauses = append(pageClauses, "(i.last_copied_at > ? OR (i.last_copied_at = ? AND i.id > ?))")
+			pageArgs = append(pageArgs, beforeTs, beforeTs, beforeID, limit+1)
+
+			querySQL := fmt.Sprintf(`
+				SELECT i.id, i.primary_type, SUBSTR(i.plain_text, 1, 301), i.char_count, i.byte_size,
+				       i.preview_meta, i.source_app_id, i.source_app_name, i.is_pinned, i.copy_count, i.last_copied_at
+				FROM clip_items i
+				WHERE %s
+				ORDER BY i.last_copied_at ASC, i.id ASC
+				LIMIT ?`,
+				strings.Join(pageClauses, " AND "),
+			)
+			itemsAsc, hasPrev, _, err := s.scanSummaryPage(ctx, querySQL, pageArgs, limit)
+			if err != nil {
+				return nil, err
+			}
+			slices.Reverse(itemsAsc)
+			prevCursor := ""
+			if hasPrev && len(itemsAsc) > 0 {
+				first := itemsAsc[0]
+				prevCursor = formatCursor(first.LastCopiedAt, first.ID)
+			}
+			return &model.ListResult{
+				Items:      itemsAsc,
+				PrevCursor: prevCursor,
+				HasPrev:    hasPrev,
+				TotalCount: -1,
+			}, nil
+		}
+	}
 
 	// 路由 1：短关键词（任一词 < 3 字符）采用索引流式扫描 Limit+1 条即停
 	if kw != "" && !canUseTrigramFTS(kw) {
@@ -267,4 +305,87 @@ func (s *SQLiteStore) populateCollectionIDs(ctx context.Context, items []model.C
 		}
 	}
 	return rows.Err()
+}
+
+func (s *SQLiteStore) LocateItem(ctx context.Context, id string, windowSize int) (*model.LocateResult, error) {
+	if windowSize <= 0 {
+		windowSize = 100
+	}
+	if windowSize < 10 {
+		windowSize = 10
+	}
+	if windowSize > 200 {
+		windowSize = 200
+	}
+	half := windowSize / 2
+
+	var targetTs int64
+	if err := s.readDB.QueryRowContext(ctx,
+		`SELECT last_copied_at FROM clip_items WHERE id = ? AND deleted_at IS NULL`,
+		id,
+	).Scan(&targetTs); err != nil {
+		return nil, err
+	}
+
+	newerSQL := `
+		SELECT i.id, i.primary_type, SUBSTR(i.plain_text, 1, 301), i.char_count, i.byte_size,
+		       i.preview_meta, i.source_app_id, i.source_app_name, i.is_pinned, i.copy_count, i.last_copied_at
+		FROM clip_items i
+		WHERE i.deleted_at IS NULL
+		  AND (i.last_copied_at > ? OR (i.last_copied_at = ? AND i.id > ?))
+		ORDER BY i.last_copied_at ASC, i.id ASC
+		LIMIT ?`
+	newerAsc, hasPrev, _, err := s.scanSummaryPage(ctx, newerSQL, []any{targetTs, targetTs, id, half + 1}, half)
+	if err != nil {
+		return nil, err
+	}
+	slices.Reverse(newerAsc)
+	prevCursor := ""
+	if hasPrev && len(newerAsc) > 0 {
+		first := newerAsc[0]
+		prevCursor = formatCursor(first.LastCopiedAt, first.ID)
+	}
+
+	olderLimit := half + 1
+	olderSQL := `
+		SELECT i.id, i.primary_type, SUBSTR(i.plain_text, 1, 301), i.char_count, i.byte_size,
+		       i.preview_meta, i.source_app_id, i.source_app_name, i.is_pinned, i.copy_count, i.last_copied_at
+		FROM clip_items i
+		WHERE i.deleted_at IS NULL
+		  AND (i.last_copied_at < ? OR (i.last_copied_at = ? AND i.id <= ?))
+		ORDER BY i.last_copied_at DESC, i.id DESC
+		LIMIT ?`
+	olderDesc, hasMore, nextCursor, err := s.scanSummaryPage(ctx, olderSQL, []any{targetTs, targetTs, id, olderLimit + 1}, olderLimit)
+	if err != nil {
+		return nil, err
+	}
+
+	var totalCount int64
+	if err := s.readDB.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM clip_items WHERE deleted_at IS NULL`,
+	).Scan(&totalCount); err != nil {
+		return nil, err
+	}
+
+	items := make([]model.ClipItemSummary, 0, len(newerAsc)+len(olderDesc))
+	items = append(items, newerAsc...)
+	items = append(items, olderDesc...)
+
+	targetIdx := 0
+	for i, it := range items {
+		if it.ID == id {
+			targetIdx = i
+			break
+		}
+	}
+
+	return &model.LocateResult{
+		Items:       items,
+		TargetIndex: targetIdx,
+		PrevCursor:  prevCursor,
+		HasPrev:     hasPrev,
+		NextCursor:  nextCursor,
+		HasMore:     hasMore,
+		TotalCount:  totalCount,
+	}, nil
 }

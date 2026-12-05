@@ -9,6 +9,7 @@ import type {
   KeepAwakeStatus,
   ListQuery,
   ListResult,
+  LocateResult,
   PasteMode,
   PhraseGroup,
   PhraseSlot,
@@ -27,12 +28,15 @@ const BINDING_PREFIX = 'clipgear/internal/app.ClipGearBinding.'
 
 export interface BackendAPI {
   listItems(q: ListQuery): Promise<ListResult>
+  locateItem?(id: string): Promise<LocateResult>
   getItemDetail(id: string): Promise<ClipItemDetail>
   updateItemText(id: string, newText: string): Promise<ClipItemDetail>
   pasteItem(id: string, mode: PasteMode): Promise<void>
+  pasteItems?(ids: string[], mode: PasteMode): Promise<void>
   saveItemAs?(id: string): Promise<string>
   setPinned(id: string, pinned: boolean): Promise<void>
   deleteItem(id: string): Promise<void>
+  deleteItems?(ids: string[]): Promise<void>
   clearUnprotectedHistory(): Promise<number>
   listCollections(): Promise<Collection[]>
   createCollection(name: string): Promise<Collection>
@@ -116,12 +120,15 @@ export interface BackendAPI {
 
 export const defaultBackendAPI: BackendAPI = {
   listItems: (q) => Call.ByName(BINDING_PREFIX + 'ListItems', q),
+  locateItem: (id) => Call.ByName(BINDING_PREFIX + 'LocateItem', id),
   getItemDetail: (id) => Call.ByName(BINDING_PREFIX + 'GetItemDetail', id),
   updateItemText: (id, newText) => Call.ByName(BINDING_PREFIX + 'UpdateItemText', id, newText),
   pasteItem: (id, mode) => Call.ByName(BINDING_PREFIX + 'PasteItem', id, mode),
+  pasteItems: (ids, mode) => Call.ByName(BINDING_PREFIX + 'PasteItems', ids, mode),
   saveItemAs: (id) => Call.ByName(BINDING_PREFIX + 'SaveItemAs', id),
   setPinned: (id, pinned) => Call.ByName(BINDING_PREFIX + 'SetPinned', id, pinned),
   deleteItem: (id) => Call.ByName(BINDING_PREFIX + 'DeleteItem', id),
+  deleteItems: (ids) => Call.ByName(BINDING_PREFIX + 'DeleteItems', ids),
   clearUnprotectedHistory: () => Call.ByName(BINDING_PREFIX + 'ClearUnprotectedHistory'),
   listCollections: () => Call.ByName(BINDING_PREFIX + 'ListCollections'),
   createCollection: (name) => Call.ByName(BINDING_PREFIX + 'CreateCollection', name),

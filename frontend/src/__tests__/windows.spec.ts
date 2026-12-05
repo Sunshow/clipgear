@@ -292,6 +292,24 @@ describe('Windows platform UI and shortcut adaptation', () => {
     expect(api.openSettingsWindow).toHaveBeenCalledTimes(1)
     expect(api.quitApp).toHaveBeenCalledTimes(1)
 
+    // Ctrl+click multi-select + Ctrl+Enter batch plaintext paste + Ctrl+Delete batch delete on Windows
+    api.pasteItems = vi.fn(async () => {})
+    api.deleteItems = vi.fn(async () => {})
+    await cards[0].find('.group').trigger('click')
+    await cards[1].find('.group').trigger('click', { ctrlKey: true })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="popup-multiselection-badge"]').text()).toContain('已选 2 项')
+
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', ctrlKey: true }),
+    )
+    await flushPromises()
+    expect(api.pasteItems).toHaveBeenCalledWith(['w-1', 'w-2'], 'plaintext')
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Delete', ctrlKey: true }))
+    await flushPromises()
+    expect(api.deleteItems).toHaveBeenCalledWith(['w-1', 'w-2'])
+
     wrapper.unmount()
   })
 
