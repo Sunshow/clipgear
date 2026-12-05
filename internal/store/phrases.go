@@ -17,6 +17,31 @@ var (
 	ErrPhraseGroupMissing = errors.New("phrase group not found")
 )
 
+func (s *SQLiteStore) HasActivePhraseContent(ctx context.Context, content string) (bool, error) {
+	if strings.TrimSpace(content) == "" {
+		return false, nil
+	}
+	norm := strings.ReplaceAll(content, "\r\n", "\n")
+	var dummy int
+	err := s.readDB.QueryRowContext(ctx, `
+		SELECT 1
+		FROM phrase_slots ps
+		JOIN phrase_groups pg ON pg.id = ps.group_id
+		WHERE ps.deleted_at IS NULL
+		  AND pg.deleted_at IS NULL
+		  AND (ps.content = ? OR REPLACE(ps.content, char(13), '') = ?)
+		LIMIT 1`,
+		content, norm,
+	).Scan(&dummy)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func buildEmptyPhraseSlots(groupID string) []model.PhraseSlot {
 	slots := make([]model.PhraseSlot, model.PhraseSlotCount)
 	for i := 0; i < model.PhraseSlotCount; i++ {

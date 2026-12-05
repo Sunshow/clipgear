@@ -122,7 +122,7 @@ func NewService(
 		appDetect:          appDetect,
 		win:                win,
 		events:             events,
-		phraseRestoreDelay: 1200 * time.Millisecond,
+		phraseRestoreDelay: 220 * time.Millisecond,
 		pendingPhraseSeq:   -1,
 		thumbCh:            make(chan thumbJob, 64),
 	}
@@ -451,6 +451,12 @@ func (s *DefaultService) Ingest(ctx context.Context, p capture.IngestPayload) er
 			transientRecordKeys = append(transientRecordKeys, "transient:"+contentHash)
 
 		default:
+			if matcher, ok := s.store.(store.ActivePhraseMatcher); ok && plainText != "" {
+				if matched, mErr := matcher.HasActivePhraseContent(ctx, plainText); mErr == nil && matched {
+					suppressedEcho = true
+					return nil
+				}
+			}
 			contentHash = model.HashText(plainText)
 			echoCheckKeys = append(echoCheckKeys, "relay:"+contentHash)
 			if echoSup != nil && echoSup.ShouldSuppressClipboardEcho(echoCheckKeys) {
@@ -947,19 +953,20 @@ func (s *DefaultService) PasteItem(ctx context.Context, id string, mode model.Pa
 	if echoSup, ok := s.store.(store.ClipboardEchoSuppressor); ok {
 		var keys []string
 		if detail.ContentHash != "" {
-			keys = append(keys, "transient:"+detail.ContentHash)
+			keys = append(keys, "relay:"+detail.ContentHash, "transient:"+detail.ContentHash)
 		}
 		if detail.PreviewMeta != "" {
 			var metaMap map[string]any
 			if json.Unmarshal([]byte(detail.PreviewMeta), &metaMap) == nil {
 				if bh, _ := metaMap["blobHash"].(string); bh != "" {
-					keys = append(keys, "transient:blob:"+bh)
+					keys = append(keys, "relay:blob:"+bh, "transient:blob:"+bh)
 				}
 			}
 			if syncedFiles, _, hasSynced := model.ParseSyncedFilesMeta(detail.PreviewMeta); hasSynced {
 				for _, sf := range syncedFiles {
 					if sf.SHA256 != "" {
-						keys = append(keys, "transient:file-sha256:"+strings.ToLower(sf.SHA256))
+						low := strings.ToLower(sf.SHA256)
+						keys = append(keys, "relay:file-sha256:"+low, "transient:file-sha256:"+low)
 					}
 				}
 			}

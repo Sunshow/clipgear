@@ -186,6 +186,12 @@ type ClipboardEchoSuppressor interface {
 	ShouldSuppressClipboardEcho(keys []string) bool
 }
 
+// ActivePhraseMatcher 查询指定文本是否已作为活跃快捷短语存于任一未删除分组槽位中，
+// 用于防止快捷短语经跨端远控剪贴板（剥离自写与瞬态标记）回写后污染剪贴板历史。
+type ActivePhraseMatcher interface {
+	HasActivePhraseContent(ctx context.Context, content string) (bool, error)
+}
+
 type SQLiteStore struct {
 	dbPath      string
 	writeDB     *sql.DB
