@@ -3,12 +3,11 @@ import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import { defaultBackendAPI, type BackendAPI } from '../api/bridge'
 import { useTheme } from '../composables/useTheme'
 import {
-  extractDigitSlotNum,
-  isOptionOnlyModifier,
   isPrimaryModifierOnly,
   isWindowsPlatform,
   matchesPhraseGroupSwitch,
   matchesShortcut,
+  resolvePhraseSlotKeyAction,
   withDefaultShortcuts,
 } from '../utils/shortcuts'
 import type { AppConfig, PhraseGroup, PhraseSlot } from '../types/models'
@@ -44,6 +43,7 @@ const renameGroupDraft = ref('')
 const renameGroupInputEl = ref<HTMLInputElement | null>(null)
 
 let toastTimer: ReturnType<typeof setTimeout> | null = null
+let sendingInFlight = false
 let unmounted = false
 
 const themeMode = computed(() => config.value?.theme ?? 'system')
@@ -207,6 +207,7 @@ async function clearCurrentEditingSlot() {
 }
 
 async function triggerSend(slotNum: number, autoSubmit: boolean) {
+  if (sendingInFlight) return
   const grp = activeGroup.value
   const slot = normalizedSlots.value[slotNum - 1]
   if (!grp || !slot) return
@@ -219,10 +220,13 @@ async function triggerSend(slotNum: number, autoSubmit: boolean) {
   }
   previewSlotNum.value = null
   editingSlotNum.value = null
+  sendingInFlight = true
   try {
     await props.api.pastePhrase?.(grp.id, slotNum, autoSubmit)
   } catch (err) {
     reportError(err)
+  } finally {
+    sendingInFlight = false
   }
 }
 
@@ -395,7 +399,7 @@ function onGlobalKeyDown(e: KeyboardEvent) {
     return
   }
 
-  // 方案 A：按住主修饰键或唤起修饰键 + 1~9 直接切换分组
+  // 按住 Control + 1~9 直接切换分组（与 ⇧⌘K / Alt+Shift+K 唤起修饰键及 macOS ⇧⌘3/4/5 截图键零冲突）
   const groupNum = matchesPhraseGroupSwitch(
     e,
     effectiveShortcuts.value.quickPhraseShortcut,
@@ -410,7 +414,7 @@ function onGlobalKeyDown(e: KeyboardEvent) {
     return
   }
 
-  // Tab / Shift+Tab / 左右方向键 / 配置标签切换键：循环切分组
+  // Tab / Shift+Tab / [ ] / 左右方向键 / 配置标签切换键：循环切分组
   if (
     (e.key === 'Tab' && !e.metaKey && !e.ctrlKey && !e.altKey) ||
     matchesShortcut(e, effectiveShortcuts.value.prevTabShortcut) ||
@@ -427,12 +431,24 @@ function onGlobalKeyDown(e: KeyboardEvent) {
     return
   }
 
-  if (e.key === 'ArrowLeft' && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) {
+  if (
+    (e.key === 'ArrowLeft' || e.code === 'BracketLeft') &&
+    !e.metaKey &&
+    !e.ctrlKey &&
+    !e.altKey &&
+    !e.shiftKey
+  ) {
     e.preventDefault()
     cycleGroup(-1)
     return
   }
-  if (e.key === 'ArrowRight' && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) {
+  if (
+    (e.key === 'ArrowRight' || e.code === 'BracketRight') &&
+    !e.metaKey &&
+    !e.ctrlKey &&
+    !e.altKey &&
+    !e.shiftKey
+  ) {
     e.preventDefault()
     cycleGroup(1)
     return
@@ -468,27 +484,30 @@ function onGlobalKeyDown(e: KeyboardEvent) {
     return
   }
 
-  // Enter / Option+Enter 触发当前选中行
-  if (e.key === 'Enter' && !e.metaKey && !e.ctrlKey && !e.shiftKey) {
+  // Enter / Option+Enter 触发当前选中行（忽略长按自动重复）
+  if (e.key === 'Enter' && !e.ctrlKey) {
     e.preventDefault()
+    if (e.repeat) return
     const cur = selectedSlot.value
     if (cur && !cur.content.trim()) {
       openSlotEditor(cur.slotNum)
       return
     }
-    void triggerSend(selectedSlotNum.value, !e.altKey)
+    const onlyOption = Boolean(e.altKey) && !e.metaKey && !e.shiftKey
+    void triggerSend(selectedSlotNum.value, !onlyOption)
     return
   }
 
-  // 单按 1~0：粘贴 + 自动回车提交；Option(Alt) + 1~0：仅粘贴不回车
-  const digitSlot = extractDigitSlotNum(e)
-  if (digitSlot !== null) {
-    const isBareDigit = !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey
-    const isOptionDigit = isOptionOnlyModifier(e)
-    if (isBareDigit || isOptionDigit) {
-      e.preventDefault()
-      void triggerSend(digitSlot, isBareDigit)
-    }
+  // 数字 1~0：默认粘贴 + 自动回车（兼容未松开 ⌘/⇧ 等唤起修饰键）；单按 Option(Alt) + 1~0：仅粘贴不回车
+  const slotAction = resolvePhraseSlotKeyAction(
+    e,
+    effectiveShortcuts.value.quickPhraseShortcut,
+    isWin,
+  )
+  if (slotAction !== null) {
+    e.preventDefault()
+    if (e.repeat) return
+    void triggerSend(slotAction.slotNum, slotAction.autoSubmit)
   }
 }
 
@@ -505,6 +524,7 @@ onMounted(async () => {
   unsubs.push(
     props.api.onEvent('phrases:shown', (data: any) => {
       if (unmounted) return
+      sendingInFlight = false
       groupMenu.value = null
       previewSlotNum.value = null
       editingSlotNum.value = null
@@ -601,7 +621,7 @@ onUnmounted(() => {
             @contextmenu.prevent.stop="openGroupContextMenu(grp, $event)"
           >
             <span v-if="gIdx < 9" class="text-[10px] opacity-60 font-mono">
-              {{ isWin ? `^${gIdx + 1}` : `⌘${gIdx + 1}` }}
+              {{ isWin ? `^${gIdx + 1}` : `⌃${gIdx + 1}` }}
             </span>
             <span>{{ grp.name }}</span>
           </button>
@@ -764,8 +784,8 @@ onUnmounted(() => {
       <span class="truncate">
         {{
           isWin
-            ? '1-0 发送 · Alt+数字 仅粘贴 · Ctrl+1-9/Tab 切组 · Space 预览'
-            : '1-0 发送 · ⌥+数字 仅粘贴 · ⌘1-9/Tab 切组 · Space 预览'
+            ? '1-0 发送 · Alt+数字 仅粘贴 · Tab/[ ]/Ctrl+1-9 切组 · Space 预览'
+            : '1-0 发送 · ⌥+数字 仅粘贴 · Tab/[ ]/⌃1-9 切组 · Space 预览'
         }}
       </span>
       <button

@@ -258,7 +258,7 @@ describe('Quick Phrases HUD, Settings Panel, and Popup Integration', () => {
     setPlatformOverrideForTest(null)
   })
 
-  it('renders 10 fixed slots (1~9 and 0) with empty placeholders, fires Paste+Enter on 1~0, Paste-only on Option+1~0, and switches groups with ⌘2 / ⇧⌘1', async () => {
+  it('renders 10 fixed slots (1~9 and 0), tolerates un-released ⌘/⇧ on 1~0 send, supports Option+1~0 paste-only, and switches groups with ⌃2 / [ / ]', async () => {
     const { api } = createPhrasesMockEnv()
     const wrapper = mount(PhrasesView, { props: { api } })
     await flushPromises()
@@ -281,6 +281,32 @@ describe('Quick Phrases HUD, Settings Panel, and Popup Integration', () => {
     await flushPromises()
     expect(api.pastePhrase).toHaveBeenLastCalledWith('grp-1', 10, true)
 
+    // 2b. 唤起 ⇧⌘K 后手指尚未完全松开 ⇧⌘ / ⌘ / ⇧ 时直接按 1 或 0：依然无冲突触发当前组槽位发送（绝不吞键或误切组）
+    vi.mocked(api.pastePhrase!).mockClear()
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', { key: '!', code: 'Digit1', metaKey: true, shiftKey: true }),
+    )
+    await flushPromises()
+    expect(api.pastePhrase).toHaveBeenLastCalledWith('grp-1', 1, true)
+
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', { key: ')', code: 'Digit0', shiftKey: true }),
+    )
+    await flushPromises()
+    expect(api.pastePhrase).toHaveBeenLastCalledWith('grp-1', 10, true)
+
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', { key: '1', code: 'Digit1', metaKey: true }),
+    )
+    await flushPromises()
+    expect(api.pastePhrase).toHaveBeenLastCalledWith('grp-1', 1, true)
+
+    // 长按自动重复事件 (repeat=true) 不重复触发发送
+    const callsBeforeRepeat = vi.mocked(api.pastePhrase!).mock.calls.length
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: '1', code: 'Digit1', repeat: true }))
+    await flushPromises()
+    expect(api.pastePhrase).toHaveBeenCalledTimes(callsBeforeRepeat)
+
     // 3. macOS 按住 Option + 1（e.key 变为特殊字符 '¡'，依靠 e.code='Digit1' 识别）-> autoSubmit = false（仅粘贴不回车）
     window.dispatchEvent(
       new KeyboardEvent('keydown', { key: '¡', code: 'Digit1', altKey: true }),
@@ -288,13 +314,12 @@ describe('Quick Phrases HUD, Settings Panel, and Popup Integration', () => {
     await flushPromises()
     expect(api.pastePhrase).toHaveBeenLastCalledWith('grp-1', 1, false)
 
-    // 4. 方案 A 连招切组：按住 ⇧⌘ + 2（或 ⌘2）切到第 2 组，随后松手按 3 直接发送第 2 组槽位 3
+    // 4. 零冲突切组：按 ⌃2（Control+2）或 ] 切到第 2 组，随后按 3 直接发送第 2 组槽位 3
     window.dispatchEvent(
       new KeyboardEvent('keydown', {
-        key: '@',
+        key: '2',
         code: 'Digit2',
-        metaKey: true,
-        shiftKey: true,
+        ctrlKey: true,
       }),
     )
     await flushPromises()
@@ -303,6 +328,14 @@ describe('Quick Phrases HUD, Settings Panel, and Popup Integration', () => {
     window.dispatchEvent(new KeyboardEvent('keydown', { key: '3', code: 'Digit3' }))
     await flushPromises()
     expect(api.pastePhrase).toHaveBeenLastCalledWith('grp-2', 3, true)
+
+    // 方括号 [ / ] 循环切回第 1 组再切到第 2 组
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: '[', code: 'BracketLeft' }))
+    await flushPromises()
+    expect(wrapper.find('[data-testid="phrase-slot-1"]').text()).toContain('继续执行')
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: ']', code: 'BracketRight' }))
+    await flushPromises()
+    expect(wrapper.find('[data-testid="phrase-slot-3"]').text()).toContain('并发检查')
 
     // 5. 点击空槽位弹出就地编辑器并保存
     await wrapper.find('[data-testid="phrase-slot-2"]').trigger('click')

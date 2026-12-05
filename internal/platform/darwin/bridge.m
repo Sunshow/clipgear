@@ -289,6 +289,21 @@ void cg_activate_app_foreground(void) {
     });
 }
 
+static NSView *find_first_wkwebview_in_view(NSView *root) {
+    if (!root) return nil;
+    for (NSView *sub in [root subviews]) {
+        NSString *clsName = NSStringFromClass([sub class]);
+        if (clsName && [clsName containsString:@"WKWebView"]) {
+            return sub;
+        }
+        NSView *nested = find_first_wkwebview_in_view(sub);
+        if (nested != nil) {
+            return nested;
+        }
+    }
+    return nil;
+}
+
 static void make_subview_webviews_transparent(NSView *root) {
     if (!root) return;
     NSColor *clear = [NSColor clearColor];
@@ -358,6 +373,22 @@ void cg_configure_floating_panel(uintptr_t ns_window_ptr) {
                     }
                 }
                 make_subview_webviews_transparent(cv);
+                NSView *wv = nil;
+                if ([win respondsToSelector:@selector(webView)]) {
+                    id candidate = [win performSelector:@selector(webView)];
+                    if ([candidate isKindOfClass:[NSView class]]) {
+                        wv = (NSView *)candidate;
+                    }
+                }
+                if (wv == nil) {
+                    wv = find_first_wkwebview_in_view(cv);
+                }
+                if (wv != nil) {
+                    [win setInitialFirstResponder:wv];
+                    if ([win firstResponder] == nil || [win firstResponder] == win) {
+                        [win makeFirstResponder:wv];
+                    }
+                }
             }
         }
     });
@@ -1046,6 +1077,22 @@ int cg_is_control_pressed(void) {
     return (flags & kCGEventFlagMaskControl) != 0 ? 1 : 0;
 }
 
+static void wait_for_physical_modifiers_released(int max_wait_ms) {
+    const CGEventFlags mask =
+        kCGEventFlagMaskShift |
+        kCGEventFlagMaskControl |
+        kCGEventFlagMaskAlternate |
+        kCGEventFlagMaskCommand;
+    int steps = max_wait_ms / 10;
+    for (int i = 0; i < steps; i++) {
+        CGEventFlags cur = CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState);
+        if ((cur & mask) == 0) {
+            return;
+        }
+        usleep(10 * 1000);
+    }
+}
+
 static void post_cmd_v(void) {
     // 使用 Private 事件源隔离用户当前物理修饰键（例如按 ⇧↩ 时手指尚未松开 Shift，防止合成出 ⇧⌘V 重新触发全局唤起快捷键）
     CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStatePrivate);
@@ -1073,8 +1120,94 @@ static void post_return_key(void) {
     if (src) CFRelease(src);
 }
 
+static void execute_restore_focus_and_paste(NSRunningApplication *target, int pasteToSettings, int simulate_cmd_v, int auto_submit) {
+    @autoreleasepool {
+        if (pasteToSettings) {
+            __block BOOL settingsReady = NO;
+            run_on_main_sync(^{
+                @autoreleasepool {
+                    if (gSettingsWindowOpen && gSettingsWindow != nil && [gSettingsWindow isVisible]) {
+                        if (NSApp != nil) {
+                            [NSApp activateIgnoringOtherApps:YES];
+                        }
+                        if ([gSettingsWindow isMiniaturized]) {
+                            [gSettingsWindow deminiaturize:nil];
+                        }
+                        [gSettingsWindow makeKeyAndOrderFront:nil];
+                        [gSettingsWindow makeKeyWindow];
+                        if ([gSettingsWindow respondsToSelector:@selector(webView)]) {
+                            id wv = [gSettingsWindow performSelector:@selector(webView)];
+                            if ([wv isKindOfClass:[NSView class]] &&
+                                ([gSettingsWindow firstResponder] == nil || [gSettingsWindow firstResponder] == gSettingsWindow)) {
+                                [gSettingsWindow makeFirstResponder:(NSView *)wv];
+                            }
+                        }
+                        settingsReady = YES;
+                    }
+                }
+            });
+            if (settingsReady) {
+                usleep(45 * 1000); // 等待设置窗口与 WKWebView 恢复第一响应者焦点
+                run_on_main_sync(^{
+                    @autoreleasepool {
+                        if (NSApp != nil && gSettingsWindowOpen && gSettingsWindow != nil && [gSettingsWindow isKeyWindow]) {
+                            // 应用内自有设置窗口直接沿 Cocoa Responder Chain 发送 paste:，
+                            // 无需辅助功能权限且绝不会切走焦点到外部应用
+                            [NSApp sendAction:@selector(paste:) to:nil from:nil];
+                        }
+                    }
+                });
+                if (simulate_cmd_v && auto_submit) {
+                    wait_for_physical_modifiers_released(350);
+                    usleep(60 * 1000);
+                    post_return_key();
+                }
+            }
+            return;
+        }
+
+        if (target && ![target isTerminated]) {
+            run_on_main_sync(^{
+                @autoreleasepool {
+                    if (@available(macOS 14.0, *)) {
+                        if (NSApp != nil) {
+                            [NSApp yieldActivationToApplication:target];
+                        }
+                    }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                    [target activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+#pragma clang diagnostic pop
+                }
+            });
+        }
+        if (simulate_cmd_v) {
+            usleep(65 * 1000); // 65ms 等待原窗口接收键盘焦点
+            // 等待用户物理释放 Cmd / Shift / Option / Ctrl（避免手指未完全松开时合成出 ⇧⌘V 重新唤起剪贴板弹窗或合成出 ⇧↩ 换行）
+            wait_for_physical_modifiers_released(350);
+            post_cmd_v();
+            if (auto_submit) {
+                usleep(85 * 1000); // 85ms 等待 Electron / WebView 等目标输入框完成异步粘贴落盘后再触发回车提交
+                wait_for_physical_modifiers_released(150);
+                post_return_key();
+            }
+        }
+    }
+}
+
 void cg_restore_focus_and_paste(int simulate_cmd_v) {
-    cg_restore_focus_and_paste_ex(simulate_cmd_v, 0);
+    NSRunningApplication *target = nil;
+    int pasteToSettings = 0;
+    @synchronized ([NSWorkspace sharedWorkspace]) {
+        pasteToSettings = gPasteTargetIsSettings;
+        if (!pasteToSettings) {
+            target = [gPreviousExternalApp retain];
+        }
+    }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+        execute_restore_focus_and_paste(target, pasteToSettings, simulate_cmd_v, 0);
+        [target release];
+    });
 }
 
 void cg_restore_focus_and_paste_ex(int simulate_cmd_v, int auto_submit) {
@@ -1086,77 +1219,16 @@ void cg_restore_focus_and_paste_ex(int simulate_cmd_v, int auto_submit) {
             target = [gPreviousExternalApp retain];
         }
     }
-
-    if (pasteToSettings) {
+    if ([NSThread isMainThread]) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
-            @autoreleasepool {
-                __block BOOL settingsReady = NO;
-                run_on_main_sync(^{
-                    @autoreleasepool {
-                        if (gSettingsWindowOpen && gSettingsWindow != nil && [gSettingsWindow isVisible]) {
-                            if (NSApp != nil) {
-                                [NSApp activateIgnoringOtherApps:YES];
-                            }
-                            if ([gSettingsWindow isMiniaturized]) {
-                                [gSettingsWindow deminiaturize:nil];
-                            }
-                            [gSettingsWindow makeKeyAndOrderFront:nil];
-                            [gSettingsWindow makeKeyWindow];
-                            if ([gSettingsWindow respondsToSelector:@selector(webView)]) {
-                                id wv = [gSettingsWindow performSelector:@selector(webView)];
-                                if ([wv isKindOfClass:[NSView class]] &&
-                                    ([gSettingsWindow firstResponder] == nil || [gSettingsWindow firstResponder] == gSettingsWindow)) {
-                                    [gSettingsWindow makeFirstResponder:(NSView *)wv];
-                                }
-                            }
-                            settingsReady = YES;
-                        }
-                    }
-                });
-                if (settingsReady) {
-                    usleep(45 * 1000); // 等待设置窗口与 WKWebView 恢复第一响应者焦点
-                    run_on_main_sync(^{
-                        @autoreleasepool {
-                            if (NSApp != nil && gSettingsWindowOpen && gSettingsWindow != nil && [gSettingsWindow isKeyWindow]) {
-                                // 应用内自有设置窗口直接沿 Cocoa Responder Chain 发送 paste:，
-                                // 无需辅助功能权限且绝不会切走焦点到外部应用
-                                [NSApp sendAction:@selector(paste:) to:nil from:nil];
-                            }
-                        }
-                    });
-                }
-            }
+            execute_restore_focus_and_paste(target, pasteToSettings, simulate_cmd_v, auto_submit);
+            [target release];
         });
         return;
     }
-
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
-        @autoreleasepool {
-            if (target && ![target isTerminated]) {
-                run_on_main_sync(^{
-                    @autoreleasepool {
-                        if (@available(macOS 14.0, *)) {
-                            if (NSApp != nil) {
-                                [NSApp yieldActivationToApplication:target];
-                            }
-                        }
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-                        [target activateWithOptions:NSApplicationActivateIgnoringOtherApps];
-#pragma clang diagnostic pop
-                    }
-                });
-            }
-            if (simulate_cmd_v) {
-                usleep(60 * 1000); // 60ms 等待原窗口接收键盘焦点
-                post_cmd_v();
-                if (auto_submit) {
-                    usleep(45 * 1000); // 45ms 等待目标输入框完成粘贴上屏后再触发回车提交
-                    post_return_key();
-                }
-            }
-        }
-    });
+    // 在后台 Go 工作协程中同步等待焦点激活与 ⌘V / Return 发送完毕后再返回，
+    // 确保上层剪贴板还原计时器绝不会在目标应用读取剪贴板之前抢先覆盖回旧内容
+    execute_restore_focus_and_paste(target, pasteToSettings, simulate_cmd_v, auto_submit);
     [target release];
 }
 

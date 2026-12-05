@@ -83,6 +83,13 @@ type DefaultService struct {
 	win                platform.WindowIntegration
 	events             EventEmitter
 	phraseRestoreDelay time.Duration
+	phraseSendMu       sync.Mutex
+	phraseRestoreMu    sync.Mutex
+	phraseRestoreGen   uint64
+	pendingPhraseSeq   int64
+	hasPendingOrig     bool
+	pendingOrigFormats []platform.FormatData
+	pendingOrigFiles   []string
 	blobMu             sync.RWMutex
 	bgWg               sync.WaitGroup
 	thumbCh            chan thumbJob
@@ -106,7 +113,8 @@ func NewService(
 		appDetect:          appDetect,
 		win:                win,
 		events:             events,
-		phraseRestoreDelay: 260 * time.Millisecond,
+		phraseRestoreDelay: 1200 * time.Millisecond,
+		pendingPhraseSeq:   -1,
 		thumbCh:            make(chan thumbJob, 64),
 	}
 }

@@ -302,7 +302,6 @@ func (b *ClipGearBinding) SaveClipItemToPhraseSlot(itemID string, groupID string
 func (b *ClipGearBinding) PastePhrase(groupID string, slotNum int, autoSubmit bool) error {
 	if b.winCtrl != nil {
 		b.winCtrl.HidePhrasesPopup()
-		b.winCtrl.HidePopup()
 	}
 	err := b.svc.PastePhrase(context.Background(), groupID, slotNum, autoSubmit)
 	if err != nil && b.emitter != nil {

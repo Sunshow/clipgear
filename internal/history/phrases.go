@@ -136,19 +136,35 @@ func (s *DefaultService) PastePhrase(ctx context.Context, groupID string, slotNu
 		return errors.New("当前槽位为空，无法发送")
 	}
 
-	// 1. 暂存写入前的系统剪贴板快照（仅对非敏感且非空内容启用自动还原）
+	s.phraseSendMu.Lock()
+	defer s.phraseSendMu.Unlock()
+
+	// 1. 暂存写入前的系统剪贴板快照（若上一次短语尚未到达还原时间点且无外部新复制，则继承最初的用户剪贴板内容如图片/代码）
+	s.phraseRestoreMu.Lock()
+	s.phraseRestoreGen++
+	myGen := s.phraseRestoreGen
 	var (
 		restoreFormats []platform.FormatData
 		restoreFiles   []string
 		canRestore     bool
 	)
-	if prevSnap, rErr := s.clipboard.ReadCurrent(); rErr == nil && prevSnap != nil && !prevSnap.IsSensitive {
-		if len(prevSnap.Formats) > 0 || len(prevSnap.FileURLs) > 0 {
+	if prevSnap, rErr := s.clipboard.ReadCurrent(); rErr == nil && prevSnap != nil {
+		if s.hasPendingOrig && s.pendingPhraseSeq >= 0 && prevSnap.ChangeCount == s.pendingPhraseSeq {
+			restoreFormats = cloneFormatsForRestore(s.pendingOrigFormats)
+			restoreFiles = slices.Clone(s.pendingOrigFiles)
+			canRestore = true
+		} else if !prevSnap.IsSensitive && (len(prevSnap.Formats) > 0 || len(prevSnap.FileURLs) > 0) {
 			restoreFormats = cloneFormatsForRestore(prevSnap.Formats)
 			restoreFiles = slices.Clone(prevSnap.FileURLs)
 			canRestore = true
+		} else {
+			s.hasPendingOrig = false
+			s.pendingOrigFormats = nil
+			s.pendingOrigFiles = nil
+			s.pendingPhraseSeq = -1
 		}
 	}
+	s.phraseRestoreMu.Unlock()
 
 	// 2. 携带 markSelfWrite=true 写入短语纯文本，绝不污染剪贴板历史
 	if err := s.clipboard.WriteFormats([]platform.FormatData{
@@ -165,7 +181,21 @@ func (s *DefaultService) PastePhrase(ctx context.Context, groupID string, slotNu
 		afterWriteSeq = afterSnap.ChangeCount
 	}
 
-	// 3. 恢复原窗口焦点并触发粘贴（及可选自动回车提交）
+	s.phraseRestoreMu.Lock()
+	if canRestore && afterWriteSeq >= 0 {
+		s.hasPendingOrig = true
+		s.pendingOrigFormats = cloneFormatsForRestore(restoreFormats)
+		s.pendingOrigFiles = slices.Clone(restoreFiles)
+		s.pendingPhraseSeq = afterWriteSeq
+	} else {
+		s.hasPendingOrig = false
+		s.pendingOrigFormats = nil
+		s.pendingOrigFiles = nil
+		s.pendingPhraseSeq = -1
+	}
+	s.phraseRestoreMu.Unlock()
+
+	// 3. 同步等待恢复原窗口焦点并完成 ⌘V（及可选自动回车提交）投递
 	trusted := s.win.IsAccessibilityTrusted(false)
 	var pasteErr error
 	if submitter, ok := s.win.(platform.PasteSubmitter); ok {
@@ -180,19 +210,35 @@ func (s *DefaultService) PastePhrase(ctx context.Context, groupID string, slotNu
 		return pasteErr
 	}
 
-	// 4. 仅在辅助功能已开启（已完成自动粘贴）且有前序内容时，延迟校验 ChangeCount 未变化后静默恢复原系统剪贴板
+	// 4. 在 ⌘V / Return 已投递完毕之后再开始延迟计时，校验代数与 ChangeCount 未变化后静默恢复原系统剪贴板
 	if trusted && canRestore && afterWriteSeq >= 0 && s.phraseRestoreDelay > 0 {
 		delay := s.phraseRestoreDelay
 		s.bgWg.Add(1)
-		go func() {
+		go func(gen uint64, expectedSeq int64, fmts []platform.FormatData, files []string) {
 			defer s.bgWg.Done()
 			time.Sleep(delay)
-			curSnap, cErr := s.clipboard.ReadCurrent()
-			if cErr != nil || curSnap == nil || curSnap.ChangeCount != afterWriteSeq {
+
+			s.phraseRestoreMu.Lock()
+			if s.phraseRestoreGen != gen {
+				s.phraseRestoreMu.Unlock()
 				return
 			}
-			_ = s.clipboard.WriteFormats(restoreFormats, restoreFiles, true)
-		}()
+			curSnap, cErr := s.clipboard.ReadCurrent()
+			if cErr != nil || curSnap == nil || curSnap.ChangeCount != expectedSeq {
+				s.hasPendingOrig = false
+				s.pendingOrigFormats = nil
+				s.pendingOrigFiles = nil
+				s.pendingPhraseSeq = -1
+				s.phraseRestoreMu.Unlock()
+				return
+			}
+			_ = s.clipboard.WriteFormats(fmts, files, true)
+			s.hasPendingOrig = false
+			s.pendingOrigFormats = nil
+			s.pendingOrigFiles = nil
+			s.pendingPhraseSeq = -1
+			s.phraseRestoreMu.Unlock()
+		}(myGen, afterWriteSeq, restoreFormats, restoreFiles)
 	}
 
 	return nil

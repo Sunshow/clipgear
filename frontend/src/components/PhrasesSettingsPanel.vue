@@ -304,7 +304,7 @@ onUnmounted(() => {
         <div v-else class="text-neutral-500">
           当前分组：<span class="font-medium text-neutral-800 dark:text-neutral-200">{{ activeGroup.name }}</span>
           <span v-if="activeGroupIndex < 9" class="ml-1.5 font-mono opacity-75">
-            （面板内 {{ isWin ? `Ctrl+${activeGroupIndex + 1}` : `⌘${activeGroupIndex + 1}` }} 直达）
+            （面板内 {{ isWin ? `Ctrl+${activeGroupIndex + 1}` : `⌃${activeGroupIndex + 1}` }} 或 Tab 直达）
           </span>
         </div>
 

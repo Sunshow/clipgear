@@ -99,7 +99,47 @@ func TestPastePhrase_AutoSubmit_OptionPasteOnly_AndClipboardRestore(t *testing.T
 		t.Fatalf("expected newer user clipboard preserved, got %+v", afterNewCopy)
 	}
 
-	// 4. 从剪贴板历史一键存入快捷短语槽位
+	// 4. 模拟系统剪贴板原本存有一张图片 + 慢速窗口激活粘贴（耗时大于还原延迟）：
+	//    验证粘贴时刻绝不会被抢先覆盖回图片，且连续快速发送 1 号位、2 号位均准确发出对应短语，最终仍能还原原图片
+	if _, err := svc.UpsertPhraseSlot(ctx, grpID, 2, "先出方案", "请先输出实施方案，不要直接改代码"); err != nil {
+		t.Fatalf("UpsertPhraseSlot(2): %v", err)
+	}
+	pngStub := []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a}
+	mockPlat.PushSnapshot(platform.RawSnapshot{
+		ChangeCount: 1500,
+		Formats: []platform.FormatData{
+			{UTI: "public.png", Bytes: pngStub},
+		},
+	})
+	mockPlat.PastedSnapshots = nil
+	mockPlat.SimulatedPasteDelay = 45 * time.Millisecond
+	svc.SetPhraseRestoreDelayForTest(25 * time.Millisecond)
+
+	if err := svc.PastePhrase(ctx, grpID, 1, true); err != nil {
+		t.Fatalf("PastePhrase(slot 1 over image): %v", err)
+	}
+	// 在 25ms 还原计时器尚未到期前立即发送 2 号位短语
+	if err := svc.PastePhrase(ctx, grpID, 2, true); err != nil {
+		t.Fatalf("PastePhrase(slot 2 back-to-back): %v", err)
+	}
+	svc.Wait()
+	mockPlat.SimulatedPasteDelay = 0
+
+	if len(mockPlat.PastedSnapshots) != 2 {
+		t.Fatalf("expected 2 pasted snapshots, got %d", len(mockPlat.PastedSnapshots))
+	}
+	if got1 := string(mockPlat.PastedSnapshots[0].Formats[0].Bytes); got1 != "继续并跑单测" {
+		t.Fatalf("slot 1 pasted %q, want 继续并跑单测", got1)
+	}
+	if got2 := string(mockPlat.PastedSnapshots[1].Formats[0].Bytes); got2 != "请先输出实施方案，不要直接改代码" {
+		t.Fatalf("slot 2 pasted %q, want 请先输出实施方案，不要直接改代码", got2)
+	}
+	finalImgSnap, _ := mockPlat.ReadCurrent()
+	if len(finalImgSnap.Formats) != 1 || finalImgSnap.Formats[0].UTI != "public.png" {
+		t.Fatalf("expected original PNG image restored after back-to-back phrase sends, got %+v", finalImgSnap)
+	}
+
+	// 5. 从剪贴板历史一键存入快捷短语槽位
 	if err := svc.Ingest(ctx, capture.IngestPayload{
 		PrimaryType: model.TypeText,
 		PlainText:   "请帮我全面审查当前分支的改动",

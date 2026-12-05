@@ -364,11 +364,11 @@ func forceForegroundWindow(targetHwnd uintptr) {
 }
 
 func sendSyntheticCtrlV() {
-	// Wait briefly if the user still physically holds Shift / Alt / Win (e.g. Shift+Enter or Alt+Shift+V)
+	// Wait briefly if the user still physically holds Shift / Alt / Win / Ctrl (e.g. Alt+Shift+K -> 1)
 	// so synthetic Ctrl+V isn't polluted into Ctrl+Shift+V or Ctrl+Alt+V.
-	deadline := time.Now().Add(120 * time.Millisecond)
+	deadline := time.Now().Add(350 * time.Millisecond)
 	for time.Now().Before(deadline) {
-		if !isKeyDown(vkShift) && !isKeyDown(vkMenu) && !isKeyDown(vkLWin) && !isKeyDown(vkRWin) {
+		if !isKeyDown(vkShift) && !isKeyDown(vkMenu) && !isKeyDown(vkLWin) && !isKeyDown(vkRWin) && !isKeyDown(vkControl) {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -386,6 +386,8 @@ func sendSyntheticCtrlV() {
 		{vkRMenu, vkRMenu},
 		{vkLWin, vkLWin},
 		{vkRWin, vkRWin},
+		{vkLControl, vkLControl},
+		{vkRControl, vkRControl},
 	} {
 		if isKeyDown(modVK.check) {
 			seq = append(seq, makeKeyInput(modVK.vk, true))
@@ -407,6 +409,13 @@ func sendSyntheticCtrlV() {
 }
 
 func sendSyntheticReturn() {
+	deadline := time.Now().Add(150 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if !isKeyDown(vkShift) && !isKeyDown(vkMenu) && !isKeyDown(vkLWin) && !isKeyDown(vkRWin) && !isKeyDown(vkControl) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	seq := []keyboardInputRecord{
 		makeKeyInput(vkReturn, false),
 		makeKeyInput(vkReturn, true),
@@ -418,8 +427,39 @@ func sendSyntheticReturn() {
 	)
 }
 
+func executeWindowsRestoreFocusAndPaste(pasteToSettings bool, settingsHwnd uintptr, targetHwnd uintptr, simulatePaste bool, autoSubmit bool) {
+	if pasteToSettings {
+		forceForegroundWindow(settingsHwnd)
+		time.Sleep(45 * time.Millisecond)
+		sendSyntheticCtrlV()
+		if simulatePaste && autoSubmit {
+			time.Sleep(60 * time.Millisecond)
+			sendSyntheticReturn()
+		}
+		return
+	}
+	if targetHwnd != 0 {
+		forceForegroundWindow(targetHwnd)
+	}
+	if simulatePaste {
+		time.Sleep(60 * time.Millisecond)
+		sendSyntheticCtrlV()
+		if autoSubmit {
+			time.Sleep(85 * time.Millisecond)
+			sendSyntheticReturn()
+		}
+	}
+}
+
 func (a *Adapter) RestoreFocusAndPaste(simulatePaste bool) error {
-	return a.RestoreFocusAndPasteWithOptions(simulatePaste, false)
+	a.focusMu.Lock()
+	pasteToSettings := a.pasteTargetIsSettings && a.settingsOpen && a.settingsHwnd != 0
+	settingsHwnd := a.settingsHwnd
+	targetHwnd := a.previousExternalHwnd
+	a.focusMu.Unlock()
+
+	go executeWindowsRestoreFocusAndPaste(pasteToSettings, settingsHwnd, targetHwnd, simulatePaste, false)
+	return nil
 }
 
 func (a *Adapter) RestoreFocusAndPasteWithOptions(simulatePaste bool, autoSubmit bool) error {
@@ -429,24 +469,6 @@ func (a *Adapter) RestoreFocusAndPasteWithOptions(simulatePaste bool, autoSubmit
 	targetHwnd := a.previousExternalHwnd
 	a.focusMu.Unlock()
 
-	go func() {
-		if pasteToSettings {
-			forceForegroundWindow(settingsHwnd)
-			time.Sleep(45 * time.Millisecond)
-			sendSyntheticCtrlV()
-			return
-		}
-		if targetHwnd != 0 {
-			forceForegroundWindow(targetHwnd)
-		}
-		if simulatePaste {
-			time.Sleep(55 * time.Millisecond)
-			sendSyntheticCtrlV()
-			if autoSubmit {
-				time.Sleep(45 * time.Millisecond)
-				sendSyntheticReturn()
-			}
-		}
-	}()
+	executeWindowsRestoreFocusAndPaste(pasteToSettings, settingsHwnd, targetHwnd, simulatePaste, autoSubmit)
 	return nil
 }

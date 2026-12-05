@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"clipgear/pkg/model"
 )
@@ -33,6 +34,8 @@ type MockPlatform struct {
 	PasteCalls                 int
 	SimulatedCmdV              bool
 	AutoSubmitted              bool
+	SimulatedPasteDelay        time.Duration
+	PastedSnapshots            []RawSnapshot
 	SettingsWindowOpen         bool
 	ScreenCaptureStatusChecks  int
 	ScreenCaptureRequestCalls  int
@@ -202,10 +205,19 @@ func (m *MockPlatform) RestoreFocusAndPaste(simulateCmdV bool) error {
 
 func (m *MockPlatform) RestoreFocusAndPasteWithOptions(simulateCmdV bool, autoSubmit bool) error {
 	m.mu.Lock()
+	delay := m.SimulatedPasteDelay
+	m.mu.Unlock()
+	if delay > 0 {
+		time.Sleep(delay)
+	}
+	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.PasteCalls++
 	m.SimulatedCmdV = simulateCmdV
 	m.AutoSubmitted = simulateCmdV && autoSubmit
+	if simulateCmdV {
+		m.PastedSnapshots = append(m.PastedSnapshots, cloneSnapshot(m.current))
+	}
 	return nil
 }
 

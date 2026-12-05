@@ -476,28 +476,63 @@ export function isOptionOnlyModifier(e: KeyboardEvent): boolean {
 export function matchesPhraseGroupSwitch(
   e: KeyboardEvent,
   quickPhraseShortcut: string | undefined | null,
-  isWin: boolean = isWindowsPlatform(),
+  _isWin: boolean = isWindowsPlatform(),
 ): number | null {
   const slotNum = extractDigitSlotNum(e)
   if (slotNum === null || slotNum < 1 || slotNum > 9) {
     return null
   }
-  // 单纯按住 Option/Alt + 数字 固定保留给「仅粘贴不回车」
-  if (isOptionOnlyModifier(e)) {
+  const isCtrlOnly = Boolean(e.ctrlKey) && !e.metaKey && !e.altKey && !e.shiftKey
+  if (!isCtrlOnly) {
     return null
   }
-  if (isPrimaryModifierOnly(e, isWin)) {
-    return slotNum
+  // 若用户将唤起热键本身设为了单修饰键 Ctrl+<Key>，则让位给未松手连按发送，避免切组冲突
+  const parsed = parseShortcut(quickPhraseShortcut)
+  if (parsed && parsed.ctrl && !parsed.alt && !parsed.shift && !parsed.superKey) {
+    return null
   }
+  return slotNum
+}
+
+export interface PhraseSlotKeyAction {
+  slotNum: number
+  autoSubmit: boolean
+}
+
+export function resolvePhraseSlotKeyAction(
+  e: KeyboardEvent,
+  quickPhraseShortcut: string | undefined | null,
+  isWin: boolean = isWindowsPlatform(),
+): PhraseSlotKeyAction | null {
+  const slotNum = extractDigitSlotNum(e)
+  if (slotNum === null) {
+    return null
+  }
+  if (matchesPhraseGroupSwitch(e, quickPhraseShortcut, isWin) !== null) {
+    return null
+  }
+  // 单纯按住 Option/Alt + 数字 固定为「仅粘贴不回车」
+  if (isOptionOnlyModifier(e)) {
+    return { slotNum, autoSubmit: false }
+  }
+  // 裸按数字 1~0 或仅残留 Shift + 数字 1~0：粘贴 + 自动回车
+  if (!e.metaKey && !e.ctrlKey && !e.altKey) {
+    return { slotNum, autoSubmit: true }
+  }
+  // macOS 上按 ⌘ + 1~0 与主剪贴板面板肌肉记忆一致，直接触发对应槽位发送
+  if (!isWin && isPrimaryModifierOnly(e, false)) {
+    return { slotNum, autoSubmit: true }
+  }
+  // 兼容用户按下唤起热键（如 ⇧⌘K 或 Alt+Shift+K）后手指尚未完全松开修饰键就立即按 1~0 的连贯操作
   const parsed = parseShortcut(quickPhraseShortcut)
   if (parsed && (parsed.ctrl || parsed.alt || parsed.shift || parsed.superKey)) {
-    const sameMods =
-      Boolean(e.ctrlKey) === parsed.ctrl &&
-      Boolean(e.altKey) === parsed.alt &&
-      Boolean(e.shiftKey) === parsed.shift &&
-      Boolean(e.metaKey) === parsed.superKey
-    if (sameMods) {
-      return slotNum
+    const withinInvocationMods =
+      (!e.ctrlKey || parsed.ctrl) &&
+      (!e.altKey || parsed.alt) &&
+      (!e.shiftKey || parsed.shift) &&
+      (!e.metaKey || parsed.superKey)
+    if (withinInvocationMods) {
+      return { slotNum, autoSubmit: true }
     }
   }
   return null
