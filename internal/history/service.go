@@ -1,12 +1,17 @@
 package history
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	_ "image/gif"
+	_ "image/jpeg"
+	_ "image/png"
 	"io"
 	"io/fs"
 	"os"
@@ -16,6 +21,10 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	_ "golang.org/x/image/bmp"
+	_ "golang.org/x/image/tiff"
+	_ "golang.org/x/image/webp"
 
 	"clipgear/internal/blob"
 	"clipgear/internal/capture"
@@ -173,6 +182,37 @@ func (s *DefaultService) readFormatBytes(ctx context.Context, f store.FormatReco
 	return f.InlineData, nil
 }
 
+func hasRasterImageMagic(b []byte) bool {
+	if len(b) >= 8 && bytes.Equal(b[:8], []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}) {
+		return true
+	}
+	if len(b) >= 3 && b[0] == 0xff && b[1] == 0xd8 && b[2] == 0xff {
+		return true
+	}
+	if len(b) >= 6 && (bytes.Equal(b[:6], []byte("GIF87a")) || bytes.Equal(b[:6], []byte("GIF89a"))) {
+		return true
+	}
+	if len(b) >= 12 && bytes.Equal(b[:4], []byte("RIFF")) && bytes.Equal(b[8:12], []byte("WEBP")) {
+		return true
+	}
+	if len(b) >= 14 && b[0] == 'B' && b[1] == 'M' {
+		return true
+	}
+	if len(b) >= 4 && ((b[0] == 'I' && b[1] == 'I' && b[2] == 0x2a && b[3] == 0x00) ||
+		(b[0] == 'M' && b[1] == 'M' && b[2] == 0x00 && b[3] == 0x2a)) {
+		return true
+	}
+	return false
+}
+
+func isValidRasterImageBytes(b []byte) bool {
+	if !hasRasterImageMagic(b) {
+		return false
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(b))
+	return err == nil && cfg.Width > 0 && cfg.Height > 0
+}
+
 func (s *DefaultService) Ingest(ctx context.Context, p capture.IngestPayload) error {
 	id, err := model.NewID()
 	if err != nil {
@@ -193,6 +233,9 @@ func (s *DefaultService) Ingest(ctx context.Context, p capture.IngestPayload) er
 	var fileStatInfos []fileStatInfo
 	var statTotalBytes int64
 	var readSyncedFilesOK bool
+	var wasPromotedFromTempImage bool
+	var isTransientGeneratedSingleFile bool
+	var singleFileRawSHA256 string
 
 	if p.PrimaryType == model.TypeFile {
 		filtered := make([]string, 0, len(p.FileURLs))
@@ -218,6 +261,36 @@ func (s *DefaultService) Ingest(ctx context.Context, p capture.IngestPayload) er
 		}
 		statWg.Wait()
 
+		// 非文件管理器下复制单个位于临时缓存目录（或命中自动生成临时命名如 `<微秒时间戳>_<UUID>`）的文件时：
+		// 若文件头与图像解码确认为有效栅格图片（例如远控软件、通用剪贴板或聊天工具把截图落盘中转为临时文件），
+		// 自动归一升级为 TypeImage，避免误当成普通文件重复上传云端。
+		if len(normFiles) == 1 &&
+			!model.IsFileManagerApp(p.SourceApp.BundleID, p.SourceApp.Name) &&
+			model.IsTemporaryClipboardFilePath(normFiles[0]) &&
+			fileStatInfos[0].exists && !fileStatInfos[0].isDir && fileStatInfos[0].isRegular && fileStatInfos[0].size > 0 {
+			isTransientGeneratedSingleFile = model.IsTransientGeneratedFileName(normFiles[0])
+			maxImgBytes := int64(cfg.MaxBlobSizeMB) * 1024 * 1024
+			if maxImgBytes <= 0 {
+				maxImgBytes = 50 * 1024 * 1024
+			}
+			if fileStatInfos[0].size <= maxImgBytes {
+				if candList, _, okRead := readRegularFilesWithinLimit(normFiles[:1], maxImgBytes); okRead && len(candList) == 1 {
+					if isValidRasterImageBytes(candList[0]) {
+						p.PrimaryType = model.TypeImage
+						p.RawImageBytes = candList[0]
+						plainText = ""
+						metaMap = map[string]any{}
+						wasPromotedFromTempImage = true
+					} else if isTransientGeneratedSingleFile {
+						sum := sha256.Sum256(candList[0])
+						singleFileRawSHA256 = hex.EncodeToString(sum[:])
+					}
+				}
+			}
+		}
+	}
+
+	if p.PrimaryType == model.TypeFile {
 		if plainText == "" {
 			plainText = strings.Join(normFiles, "\n")
 		}
@@ -262,6 +335,8 @@ func (s *DefaultService) Ingest(ctx context.Context, p capture.IngestPayload) er
 	var savedID string
 	needsThumb := false
 	storeFailed := false
+	suppressedEcho := false
+	echoSup, _ := s.store.(store.ClipboardEchoSuppressor)
 
 	err = func() error {
 		s.blobMu.RLock()
@@ -270,6 +345,8 @@ func (s *DefaultService) Ingest(ctx context.Context, p capture.IngestPayload) er
 		var contentHash string
 		var byteSize int64
 		var formats []store.FormatRecord
+		var echoCheckKeys []string
+		var transientRecordKeys []string
 
 		switch p.PrimaryType {
 		case model.TypeImage:
@@ -277,6 +354,16 @@ func (s *DefaultService) Ingest(ctx context.Context, p capture.IngestPayload) er
 			if imgErr != nil {
 				return fmt.Errorf("normalize image: %w", imgErr)
 			}
+			echoCheckKeys = append(echoCheckKeys, "relay:"+imgMeta.ContentHash, "relay:blob:"+imgMeta.BlobHash)
+			if wasPromotedFromTempImage {
+				echoCheckKeys = append(echoCheckKeys, "transient:"+imgMeta.ContentHash, "transient:blob:"+imgMeta.BlobHash)
+			}
+			if echoSup != nil && echoSup.ShouldSuppressClipboardEcho(echoCheckKeys) {
+				suppressedEcho = true
+				return nil
+			}
+			transientRecordKeys = append(transientRecordKeys, "transient:"+imgMeta.ContentHash, "transient:blob:"+imgMeta.BlobHash)
+
 			thumbHash, thumbErr := hashFileSHA256(s.blobs.ThumbPath(imgMeta.BlobHash))
 			thumbExists := thumbErr == nil
 			needsThumb = !thumbExists
@@ -316,6 +403,12 @@ func (s *DefaultService) Ingest(ctx context.Context, p capture.IngestPayload) er
 				for i, data := range fileDataList {
 					sum := sha256.Sum256(data)
 					shaHex := hex.EncodeToString(sum[:])
+					echoCheckKeys = append(echoCheckKeys, "relay:file-sha256:"+shaHex)
+					if isTransientGeneratedSingleFile {
+						echoCheckKeys = append(echoCheckKeys, "transient:file-sha256:"+shaHex)
+					}
+					transientRecordKeys = append(transientRecordKeys, "transient:file-sha256:"+shaHex)
+
 					uti := model.FormatSyncedFileUTI(i)
 					fRec, recErr := s.makeFormatRecord(uti, data)
 					if recErr != nil {
@@ -338,15 +431,34 @@ func (s *DefaultService) Ingest(ctx context.Context, p capture.IngestPayload) er
 				byteSize = actualTotal
 			} else {
 				contentHash = model.HashFiles(normFiles)
+				if singleFileRawSHA256 != "" {
+					echoCheckKeys = append(echoCheckKeys, "relay:file-sha256:"+singleFileRawSHA256, "transient:file-sha256:"+singleFileRawSHA256)
+				}
 				byteSize = statTotalBytes
 				if byteSize <= 0 {
 					byteSize = urlRec.ByteSize
 				}
 				formats = []store.FormatRecord{urlRec}
 			}
+			echoCheckKeys = append(echoCheckKeys, "relay:"+contentHash)
+			if isTransientGeneratedSingleFile {
+				echoCheckKeys = append(echoCheckKeys, "transient:"+contentHash)
+			}
+			if echoSup != nil && echoSup.ShouldSuppressClipboardEcho(echoCheckKeys) {
+				suppressedEcho = true
+				return nil
+			}
+			transientRecordKeys = append(transientRecordKeys, "transient:"+contentHash)
 
 		default:
 			contentHash = model.HashText(plainText)
+			echoCheckKeys = append(echoCheckKeys, "relay:"+contentHash)
+			if echoSup != nil && echoSup.ShouldSuppressClipboardEcho(echoCheckKeys) {
+				suppressedEcho = true
+				return nil
+			}
+			transientRecordKeys = append(transientRecordKeys, "transient:"+contentHash)
+
 			plainRec, fmtErr := s.makeFormatRecord("public.utf8-plain-text", []byte(plainText))
 			if fmtErr != nil {
 				return fmtErr
@@ -382,6 +494,9 @@ func (s *DefaultService) Ingest(ctx context.Context, p capture.IngestPayload) er
 			storeFailed = true
 			return upsertErr
 		}
+		if echoSup != nil && len(transientRecordKeys) > 0 {
+			echoSup.RecordClipboardEcho(transientRecordKeys, 15*time.Second)
+		}
 		return nil
 	}()
 	if err != nil {
@@ -389,6 +504,9 @@ func (s *DefaultService) Ingest(ctx context.Context, p capture.IngestPayload) er
 			s.events.Emit("app:toast", map[string]any{"level": "error", "message": "写入剪贴板历史失败: " + err.Error()})
 		}
 		return err
+	}
+	if suppressedEcho {
+		return nil
 	}
 
 	if ctx.Err() == nil && p.SourceApp.BundleID != "" && s.appDetect != nil && !s.blobs.HasAppIcon(p.SourceApp.BundleID) {
@@ -824,6 +942,29 @@ func (s *DefaultService) PasteItem(ctx context.Context, id string, mode model.Pa
 			s.events.Emit("app:toast", map[string]any{"level": "error", "message": "写入系统剪贴板失败: " + err.Error()})
 		}
 		return err
+	}
+
+	if echoSup, ok := s.store.(store.ClipboardEchoSuppressor); ok {
+		var keys []string
+		if detail.ContentHash != "" {
+			keys = append(keys, "transient:"+detail.ContentHash)
+		}
+		if detail.PreviewMeta != "" {
+			var metaMap map[string]any
+			if json.Unmarshal([]byte(detail.PreviewMeta), &metaMap) == nil {
+				if bh, _ := metaMap["blobHash"].(string); bh != "" {
+					keys = append(keys, "transient:blob:"+bh)
+				}
+			}
+			if syncedFiles, _, hasSynced := model.ParseSyncedFilesMeta(detail.PreviewMeta); hasSynced {
+				for _, sf := range syncedFiles {
+					if sf.SHA256 != "" {
+						keys = append(keys, "transient:file-sha256:"+strings.ToLower(sf.SHA256))
+					}
+				}
+			}
+		}
+		echoSup.RecordClipboardEcho(keys, 10*time.Second)
 	}
 
 	if s.cfgMgr.Get().MoveToTopOnPaste {

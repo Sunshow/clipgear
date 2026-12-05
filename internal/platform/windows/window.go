@@ -449,7 +449,7 @@ func executeWindowsRestoreFocusAndPaste(pasteToSettings bool, settingsHwnd uintp
 		restoreTargetWindowFast(settingsHwnd)
 		sendSyntheticCtrlV()
 		if simulatePaste && autoSubmit {
-			time.Sleep(35 * time.Millisecond)
+			time.Sleep(55 * time.Millisecond)
 			sendSyntheticReturn()
 		}
 		return
@@ -458,7 +458,7 @@ func executeWindowsRestoreFocusAndPaste(pasteToSettings bool, settingsHwnd uintp
 	if simulatePaste {
 		sendSyntheticCtrlV()
 		if autoSubmit {
-			time.Sleep(38 * time.Millisecond)
+			time.Sleep(65 * time.Millisecond)
 			sendSyntheticReturn()
 		}
 	}
@@ -488,7 +488,7 @@ func (a *Adapter) RestoreFocusAndTypePhrase(text string, autoSubmit bool) error 
 	if len(units) == 0 {
 		return nil
 	}
-	seq := make([]keyboardInputRecord, 0, len(units)*2+12)
+	seq := make([]keyboardInputRecord, 0, len(units)*2+10)
 	seq = appendModifierReleaseInputs(seq)
 	for _, u := range units {
 		seq = append(seq,
@@ -496,17 +496,16 @@ func (a *Adapter) RestoreFocusAndTypePhrase(text string, autoSubmit bool) error 
 			makeUnicodeCharInput(u, true),
 		)
 	}
-	if autoSubmit {
-		seq = append(seq,
-			makeKeyInput(vkReturn, false),
-			makeKeyInput(vkReturn, true),
-		)
-	}
 	procSendInput.Call(
 		uintptr(len(seq)),
 		uintptr(unsafe.Pointer(&seq[0])),
 		unsafe.Sizeof(seq[0]),
 	)
+	if autoSubmit {
+		// 留 30ms 让 Electron / WebView 控制型输入框刷出 WM_CHAR 文本状态后再发送回车提交
+		time.Sleep(30 * time.Millisecond)
+		sendSyntheticReturn()
+	}
 	return nil
 }
 

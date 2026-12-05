@@ -87,7 +87,7 @@ func (c *Coordinator) handleSnapshot(ctx context.Context, snap platform.RawSnaps
 
 	maxBlob := int64(cfg.MaxBlobSizeMB) * 1024 * 1024
 	maxText := int64(cfg.MaxTextSizeMB) * 1024 * 1024
-	payload, ok, droppedOversize := ClassifySnapshot(snap, maxBlob, maxText)
+	payload, ok, droppedOversize := ClassifySnapshotWithSource(snap, srcApp, maxBlob, maxText)
 	if !ok {
 		if droppedOversize {
 			slog.Warn("clipboard snapshot skipped due to exceeding size limits",

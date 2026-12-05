@@ -7,6 +7,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sync"
+	"time"
 
 	_ "modernc.org/sqlite"
 
@@ -177,10 +179,19 @@ type Store interface {
 	Close() error
 }
 
+// ClipboardEchoSuppressor 记录近期由自动接力（AutoRelay）、主动粘贴或跨端同步落地的内容指纹，
+// 用于拦截第三方远控/跨端剪贴板软件（不识别私有 self-write 标记）改名回写引起的乒乓回环。
+type ClipboardEchoSuppressor interface {
+	RecordClipboardEcho(keys []string, ttl time.Duration)
+	ShouldSuppressClipboardEcho(keys []string) bool
+}
+
 type SQLiteStore struct {
-	dbPath  string
-	writeDB *sql.DB
-	readDB  *sql.DB
+	dbPath      string
+	writeDB     *sql.DB
+	readDB      *sql.DB
+	echoMu      sync.Mutex
+	echoExpires map[string]int64
 }
 
 func buildDSN(dbPath string, queryOnly bool) string {
@@ -259,4 +270,60 @@ func (s *SQLiteStore) Close() error {
 		return err1
 	}
 	return err2
+}
+
+func (s *SQLiteStore) RecordClipboardEcho(keys []string, ttl time.Duration) {
+	if len(keys) == 0 || ttl <= 0 {
+		return
+	}
+	nowMs := time.Now().UnixMilli()
+	expMs := nowMs + ttl.Milliseconds()
+
+	s.echoMu.Lock()
+	defer s.echoMu.Unlock()
+	if s.echoExpires == nil {
+		s.echoExpires = make(map[string]int64, len(keys)*2)
+	}
+	for k, until := range s.echoExpires {
+		if until <= nowMs {
+			delete(s.echoExpires, k)
+		}
+	}
+	for _, k := range keys {
+		if k == "" {
+			continue
+		}
+		if prev, ok := s.echoExpires[k]; !ok || expMs > prev {
+			s.echoExpires[k] = expMs
+		}
+	}
+}
+
+func (s *SQLiteStore) ShouldSuppressClipboardEcho(keys []string) bool {
+	if len(keys) == 0 {
+		return false
+	}
+	nowMs := time.Now().UnixMilli()
+
+	s.echoMu.Lock()
+	defer s.echoMu.Unlock()
+	if len(s.echoExpires) == 0 {
+		return false
+	}
+	matched := false
+	for k, until := range s.echoExpires {
+		if until <= nowMs {
+			delete(s.echoExpires, k)
+		}
+	}
+	for _, k := range keys {
+		if k == "" {
+			continue
+		}
+		if until, ok := s.echoExpires[k]; ok && until > nowMs {
+			matched = true
+			break
+		}
+	}
+	return matched
 }

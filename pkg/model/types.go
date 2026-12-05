@@ -108,9 +108,10 @@ type FileEntryStatus struct {
 
 type ClipItemDetail struct {
 	ClipItemSummary
-	PlainText string            `json:"plainText"`
-	Files     []FileEntryStatus `json:"files,omitempty"`
-	CreatedAt int64             `json:"createdAt"`
+	ContentHash string            `json:"contentHash,omitempty"`
+	PlainText   string            `json:"plainText"`
+	Files       []FileEntryStatus `json:"files,omitempty"`
+	CreatedAt   int64             `json:"createdAt"`
 }
 
 type Collection struct {

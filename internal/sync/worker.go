@@ -955,6 +955,19 @@ func (e *Engine) maybeRelayClipboard(
 		if latestLocal, lErr := e.store.MaxLocalDeviceCopiedAt(ctx, sess.deviceID); lErr == nil && relay.RemoteCopiedAt <= latestLocal {
 			return
 		}
+		if echoSup, ok := e.store.(store.ClipboardEchoSuppressor); ok {
+			keys := make([]string, 0, len(syncedFiles)*2+2)
+			if detail.ContentHash != "" {
+				keys = append(keys, "relay:"+detail.ContentHash, "transient:"+detail.ContentHash)
+			}
+			for _, sf := range syncedFiles {
+				if sf.SHA256 != "" {
+					low := strings.ToLower(sf.SHA256)
+					keys = append(keys, "relay:file-sha256:"+low, "transient:file-sha256:"+low)
+				}
+			}
+			echoSup.RecordClipboardEcho(keys, 12*time.Second)
+		}
 		_ = e.clipboard.WriteFormats(nil, stagedPaths, true)
 		return
 	}
@@ -986,7 +999,22 @@ func (e *Engine) maybeRelayClipboard(
 		return
 	}
 
-	// 条件 5: 强制携带 markSelfWrite = true 防止本机监听循环回采
+	// 条件 5: 强制携带 markSelfWrite = true 防止本机监听循环回采，并登记接力指纹抑制第三方远控软件回写乒乓
+	if echoSup, ok := e.store.(store.ClipboardEchoSuppressor); ok {
+		keys := make([]string, 0, 4)
+		if detail.ContentHash != "" {
+			keys = append(keys, "relay:"+detail.ContentHash, "transient:"+detail.ContentHash)
+		}
+		if detail.PreviewMeta != "" {
+			var metaMap map[string]any
+			if json.Unmarshal([]byte(detail.PreviewMeta), &metaMap) == nil {
+				if bh, _ := metaMap["blobHash"].(string); bh != "" {
+					keys = append(keys, "relay:blob:"+bh, "transient:blob:"+bh)
+				}
+			}
+		}
+		echoSup.RecordClipboardEcho(keys, 12*time.Second)
+	}
 	_ = e.clipboard.WriteFormats(outFormats, nil, true)
 }
 

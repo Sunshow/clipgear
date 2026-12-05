@@ -375,3 +375,40 @@ func TestClassifySnapshot_DropsUURemoteVirtualPlaceholderFiles(t *testing.T) {
 		t.Fatalf("expected only real file retained, got ok=%v res=%+v", ok, res)
 	}
 }
+
+func TestClassifySnapshotWithSource_DistinguishesImageCopyWithTempFileFromFinderCopy(t *testing.T) {
+	// 1. 聊天/Electron/远控软件复制单张图片时同时附带临时文件路径与原生 PNG（无纯文本文件名） -> 识别为 TypeImage
+	chatImgSnap := platform.RawSnapshot{
+		FileURLs: []string{`C:\Users\demo\Documents\WeChat Files\wxid_1\FileStorage\MsgAttach\a\Image\2026-12\pic.jpg`},
+		Formats: []platform.FormatData{
+			{UTI: "public.png", Bytes: []byte("raw-png-payload")},
+		},
+	}
+	resChat, ok, _ := capture.ClassifySnapshotWithSource(
+		chatImgSnap,
+		platform.AppInfo{BundleID: "exe:C:\\Program Files\\Tencent\\WeChat\\WeChat.exe", Name: "WeChat"},
+		50*1024*1024,
+		5*1024*1024,
+	)
+	if !ok || resChat.PrimaryType != model.TypeImage || string(resChat.RawImageBytes) != "raw-png-payload" {
+		t.Fatalf("expected chat image copy with file path classified as TypeImage, got ok=%v %+v", ok, resChat)
+	}
+
+	// 2. Finder 中显式复制图片文件（带 Finder BundleID、文件名纯文本与图标 TIFF） -> 严格保留为 TypeFile
+	finderImgSnap := platform.RawSnapshot{
+		FileURLs: []string{"/Users/demo/Desktop/banner.png"},
+		Formats: []platform.FormatData{
+			{UTI: "public.utf8-plain-text", Bytes: []byte("banner.png")},
+			{UTI: "public.tiff", Bytes: []byte("finder-file-icon-tiff")},
+		},
+	}
+	resFinder, ok, _ := capture.ClassifySnapshotWithSource(
+		finderImgSnap,
+		platform.AppInfo{BundleID: "com.apple.finder", Name: "Finder"},
+		50*1024*1024,
+		5*1024*1024,
+	)
+	if !ok || resFinder.PrimaryType != model.TypeFile || resFinder.PreviewMeta["firstName"] != "banner.png" {
+		t.Fatalf("expected Finder file copy to remain TypeFile, got ok=%v %+v", ok, resFinder)
+	}
+}

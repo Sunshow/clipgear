@@ -1,6 +1,11 @@
 package model_test
 
 import (
+	"bytes"
+	"image"
+	"image/color"
+	"image/gif"
+	"image/png"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -159,5 +164,73 @@ func TestVirtualPlaceholderAndSafeFileHelpers(t *testing.T) {
 	})
 	if ha != hb || ha == model.HashFiles([]string{"/tmp/a.txt", "/tmp/b.txt"}) {
 		t.Fatalf("expected deterministic isolated synced-file hash, got %q vs %q", ha, hb)
+	}
+}
+
+func TestTemporaryClipboardFileAndPixelHashHelpers(t *testing.T) {
+	// 1. 文件管理器识别 vs 普通应用
+	if !model.IsFileManagerApp("com.apple.finder", "Finder") ||
+		!model.IsFileManagerApp(`exe:C:\Windows\explorer.exe`, "Windows Explorer") {
+		t.Fatal("expected Finder and Windows Explorer recognized as file managers")
+	}
+	if model.IsFileManagerApp("com.google.antigravity", "Antigravity") ||
+		model.IsFileManagerApp("com.tencent.xinWeChat", "WeChat") {
+		t.Fatal("expected Antigravity and WeChat NOT treated as file managers")
+	}
+
+	// 2. 临时剪贴板路径与 `<微秒时间戳>_<UUID>` 自动生成命名识别
+	tempPaths := []string{
+		"/Users/Netease/UURemote/Download/1796436864977000_533F88AA-1122-3344-5566-778899AABBCC",
+		"/Users/demo/custom/1796435909831000_AE84CB112233.png",
+		"/private/var/folders/9v/xx/T/shot.png",
+		`C:\Users\demo\AppData\Local\Temp\clip.png`,
+		`C:\Users\demo\Documents\WeChat Files\wxid_1\FileStorage\MessageTemp\abc.jpg`,
+		"/Users/demo/Library/Application Support/ClipGear/staged_files/item1/photo.png",
+	}
+	for _, p := range tempPaths {
+		if !model.IsTemporaryClipboardFilePath(p) {
+			t.Fatalf("expected %q recognized as temporary clipboard file path", p)
+		}
+	}
+	normalPaths := []string{
+		"/Users/demo/Desktop/IMG_20261205_101424.jpg",
+		"/Users/demo/Projects/clipgear/logo.png",
+		`D:\Assets\20261205_banner.png`,
+		`C:\Users\demo\Documents\WeChat Files\wxid_1\FileStorage\File\2026-12\design.png`,
+	}
+	for _, p := range normalPaths {
+		if model.IsTemporaryClipboardFilePath(p) {
+			t.Fatalf("expected %q NOT treated as temporary clipboard file path", p)
+		}
+	}
+
+	// 3. 同一像素图像在不同 PNG 压缩级别下生成完全一致的像素级 ContentHash
+	img := image.NewNRGBA(image.Rect(0, 0, 24, 16))
+	img.SetNRGBA(3, 4, color.NRGBA{R: 12, G: 140, B: 250, A: 255})
+	img.SetNRGBA(7, 9, color.NRGBA{R: 200, G: 80, B: 40, A: 128})
+
+	var fastBuf, bestBuf bytes.Buffer
+	_ = (&png.Encoder{CompressionLevel: png.BestSpeed}).Encode(&fastBuf, img)
+	_ = (&png.Encoder{CompressionLevel: png.BestCompression}).Encode(&bestBuf, img)
+	if bytes.Equal(fastBuf.Bytes(), bestBuf.Bytes()) {
+		t.Fatal("expected distinct compressed PNG streams for test fixture")
+	}
+	if model.HashImage(fastBuf.Bytes()) != model.HashImage(bestBuf.Bytes()) {
+		t.Fatalf("expected identical pixel ContentHash across PNG compression levels")
+	}
+
+	// 4. 多帧动图 GIF 即使首帧完全一致，也保留区分度绝不误合并
+	pal := color.Palette{color.Black, color.White, color.RGBA{R: 255, A: 255}}
+	f0 := image.NewPaletted(image.Rect(0, 0, 4, 4), pal)
+	f1a := image.NewPaletted(image.Rect(0, 0, 4, 4), pal)
+	f1a.SetColorIndex(1, 1, 1)
+	f1b := image.NewPaletted(image.Rect(0, 0, 4, 4), pal)
+	f1b.SetColorIndex(2, 2, 2)
+
+	var gifA, gifB bytes.Buffer
+	_ = gif.EncodeAll(&gifA, &gif.GIF{Image: []*image.Paletted{f0, f1a}, Delay: []int{5, 5}})
+	_ = gif.EncodeAll(&gifB, &gif.GIF{Image: []*image.Paletted{f0, f1b}, Delay: []int{5, 5}})
+	if model.HashImage(gifA.Bytes()) == model.HashImage(gifB.Bytes()) {
+		t.Fatal("expected multi-frame animated GIFs with different second frames to produce distinct hashes")
 	}
 }

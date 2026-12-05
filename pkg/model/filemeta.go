@@ -5,7 +5,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -29,6 +31,150 @@ func IsVirtualPlaceholderFilePath(p string) bool {
 		return false
 	}
 	return strings.HasPrefix(base, ".uuremote_")
+}
+
+var transientEpochHexNameRe = regexp.MustCompile(`^[12]\d{12,18}[_-]([0-9a-fA-F-]{8,})$`)
+
+// IsFileManagerApp 判断来源应用是否为桌面文件管理器（Finder / Windows Explorer 等）。
+// 用户在文件管理器中显式复制图片文件时，应保留为 TypeFile 而非转为纯图片。
+func IsFileManagerApp(bundleID, appName string) bool {
+	id := strings.ToLower(strings.TrimSpace(bundleID))
+	if strings.HasPrefix(id, "exe:") {
+		id = strings.TrimPrefix(id, "exe:")
+	}
+	switch id {
+	case "com.apple.finder",
+		"com.cocoatech.pathfinder",
+		"com.binarynights.forklift",
+		"com.binarynights.forklift-3",
+		"com.binarynights.forklift4",
+		"org.yanex.marta",
+		"com.eltima.cmd1",
+		"info.filesmanager.files",
+		"com.jinghaoshe.qspace",
+		"com.jinghaoshe.qspace.pro":
+		return true
+	}
+	exeBase := strings.ToLower(crossPlatformBaseName(id))
+	switch exeBase {
+	case "explorer.exe",
+		"totalcmd.exe",
+		"totalcmd64.exe",
+		"dopus.exe",
+		"files.exe",
+		"xyplorer.exe",
+		"onecommander.exe",
+		"everything.exe",
+		"q-dir.exe",
+		"freecommander.exe":
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(appName)) {
+	case "finder", "访达", "windows explorer", "file explorer", "文件资源管理器":
+		return true
+	}
+	return false
+}
+
+// HasImageFileExtension 判断文件路径是否带有常见栅格图片扩展名。
+func HasImageFileExtension(p string) bool {
+	base := strings.ToLower(strings.TrimSpace(crossPlatformBaseName(p)))
+	ext := filepath.Ext(base)
+	switch ext {
+	case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsTransientGeneratedFileName 识别跨端剪贴板/远控/聊天工具落盘中转自动生成的临时文件名
+//（例如 `<13~19位毫秒/微秒/纳秒时间戳>_<UUID/Hex>` 或 `clipboard-*` / `pasteboard_*`）。
+func IsTransientGeneratedFileName(p string) bool {
+	base := strings.TrimSpace(crossPlatformBaseName(p))
+	if base == "" {
+		return false
+	}
+	stem := base
+	if ext := filepath.Ext(base); ext != "" && len(ext) <= 10 {
+		stem = strings.TrimSuffix(base, ext)
+	}
+	if m := transientEpochHexNameRe.FindStringSubmatch(stem); len(m) == 2 {
+		suffix := m[1]
+		for i := 0; i < len(suffix); i++ {
+			c := suffix[i]
+			if (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || c == '-' {
+				return true
+			}
+		}
+	}
+	lowerStem := strings.ToLower(stem)
+	for _, prefix := range []string{
+		"clipboard_", "clipboard-",
+		"pasteboard_", "pasteboard-",
+		"temp_image_", "tmp_img_",
+	} {
+		if strings.HasPrefix(lowerStem, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsTemporaryClipboardFilePath 判断文件路径是否属于系统临时目录、IM/远控软件剪贴板中转缓存目录，或自动生成的临时中转文件名。
+func IsTemporaryClipboardFilePath(p string) bool {
+	trimmed := strings.TrimSpace(p)
+	if trimmed == "" {
+		return false
+	}
+	if IsTransientGeneratedFileName(trimmed) {
+		return true
+	}
+	norm := strings.ToLower(strings.ReplaceAll(trimmed, `\`, `/`))
+	if sysTmp := strings.TrimSpace(os.TempDir()); sysTmp != "" {
+		normTmp := strings.TrimRight(strings.ToLower(strings.ReplaceAll(sysTmp, `\`, `/`)), `/`)
+		if normTmp != "" && normTmp != "/" && strings.HasPrefix(norm, normTmp+"/") {
+			return true
+		}
+	}
+	for _, rootPrefix := range []string{
+		"/tmp/",
+		"/private/tmp/",
+		"/var/tmp/",
+		"/var/folders/",
+		"/private/var/folders/",
+	} {
+		if strings.HasPrefix(norm, rootPrefix) {
+			return true
+		}
+	}
+	for _, seg := range []string{
+		"/appdata/local/temp/",
+		"/windows/temp/",
+		"/messagetemp/",
+		"/imagetemp/",
+		"/nt_temp/",
+		"/filestorage/temp/",
+		"/com.apple.sharingd/",
+		"/clipgear/staged_files/",
+	} {
+		if strings.Contains(norm, seg) {
+			return true
+		}
+	}
+	for _, appKey := range []string{
+		"com.tencent.xinwechat",
+		"xwechat_files",
+		"uuremote",
+		"todesk",
+		"rustdesk",
+	} {
+		if strings.Contains(norm, appKey) &&
+			(strings.Contains(norm, "/temp/") || strings.Contains(norm, "/cache/") || strings.Contains(norm, "/caches/")) {
+			return true
+		}
+	}
+	return false
 }
 
 func isWindowsReservedStem(stem string) bool {

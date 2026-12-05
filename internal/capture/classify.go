@@ -199,41 +199,21 @@ func extractRTFColors(rtfBytes []byte) map[string]any {
 
 // ClassifySnapshot 执行纯内存分类，绝不触发任何磁盘 I/O
 func ClassifySnapshot(snap platform.RawSnapshot, maxBlobBytes int64, maxTextBytes int64) (payload IngestPayload, ok bool, droppedOversize bool) {
-	// 1. 最高优先级：Finder 文件引用（isDir 由下游 history.Service 带超时探测填充）
-	if len(snap.FileURLs) > 0 {
-		filtered := make([]string, 0, len(snap.FileURLs))
-		sawVirtualPlaceholder := false
-		for _, rawPath := range snap.FileURLs {
-			if model.IsVirtualPlaceholderFilePath(rawPath) {
-				sawVirtualPlaceholder = true
-				continue
-			}
-			filtered = append(filtered, rawPath)
-		}
-		normFiles := model.NormalizeFilePaths(filtered)
-		if len(normFiles) > 0 {
-			first := normFiles[0]
-			return IngestPayload{
-				PrimaryType: model.TypeFile,
-				PlainText:   strings.Join(normFiles, "\n"),
-				FileURLs:    normFiles,
-				PreviewMeta: map[string]any{
-					"count":     len(normFiles),
-					"firstName": filepath.Base(first),
-					"firstPath": first,
-					"isDir":     false,
-				},
-			}, true, false
-		}
-		if sawVirtualPlaceholder {
-			return IngestPayload{}, false, false
-		}
-	}
+	return ClassifySnapshotWithSource(snap, platform.AppInfo{}, maxBlobBytes, maxTextBytes)
+}
 
+// ClassifySnapshotWithSource 结合来源应用与多格式载荷执行纯内存分类，区分真实文件复制与附带临时文件路径的图片复制。
+func ClassifySnapshotWithSource(
+	snap platform.RawSnapshot,
+	srcApp platform.AppInfo,
+	maxBlobBytes int64,
+	maxTextBytes int64,
+) (payload IngestPayload, ok bool, droppedOversize bool) {
 	var plainText string
 	var hasPlain bool
 	var sawNonEmptyRawText bool
-	var imgBytes []byte
+	var pngBytes []byte
+	var tiffBytes []byte
 	var extraFormats []platform.FormatData
 	var htmlBytes, rtfBytes []byte
 	hasRich := false
@@ -256,17 +236,15 @@ func ClassifySnapshot(snap platform.RawSnapshot, maxBlobBytes int64, maxTextByte
 			}
 		case "public.png":
 			if int64(len(f.Bytes)) <= maxBlobBytes {
-				imgBytes = f.Bytes
+				pngBytes = f.Bytes
 			} else {
 				oversized = true
 			}
 		case "public.tiff":
-			if len(imgBytes) == 0 {
-				if int64(len(f.Bytes)) <= maxBlobBytes {
-					imgBytes = f.Bytes
-				} else {
-					oversized = true
-				}
+			if int64(len(f.Bytes)) <= maxBlobBytes {
+				tiffBytes = f.Bytes
+			} else {
+				oversized = true
 			}
 		case "public.html":
 			if int64(len(f.Bytes)) <= maxBlobBytes {
@@ -284,6 +262,62 @@ func ClassifySnapshot(snap platform.RawSnapshot, maxBlobBytes int64, maxTextByte
 			} else {
 				oversized = true
 			}
+		}
+	}
+
+	imgBytes := pngBytes
+	if len(imgBytes) == 0 {
+		imgBytes = tiffBytes
+	}
+
+	// 1. 文件引用判定：兼顾 Finder/资源管理器真实文件复制与微信/QQ/Electron/远控复制图片附带临时文件
+	if len(snap.FileURLs) > 0 {
+		filtered := make([]string, 0, len(snap.FileURLs))
+		sawVirtualPlaceholder := false
+		for _, rawPath := range snap.FileURLs {
+			if model.IsVirtualPlaceholderFilePath(rawPath) {
+				sawVirtualPlaceholder = true
+				continue
+			}
+			filtered = append(filtered, rawPath)
+		}
+		normFiles := model.NormalizeFilePaths(filtered)
+		if len(normFiles) > 0 {
+			first := normFiles[0]
+			// 非文件管理器下复制单张图片时，许多应用（微信/QQ/Telegram/Electron/通用剪贴板）会同时写入原生图片位图与临时文件路径，
+			// 且不会像 Finder 那样写入文件名纯文本：此时直接按纯图片采集，避免把临时缓存文件误录为 TypeFile。
+			if len(normFiles) == 1 && !sawNonEmptyRawText && !model.IsFileManagerApp(srcApp.BundleID, srcApp.Name) {
+				isTempPath := model.IsTemporaryClipboardFilePath(first)
+				if len(pngBytes) > 0 && (isTempPath || model.HasImageFileExtension(first)) {
+					return IngestPayload{
+						PrimaryType:   model.TypeImage,
+						RawImageBytes: pngBytes,
+						PreviewMeta:   map[string]any{},
+					}, true, oversized
+				}
+				if len(tiffBytes) > 0 && isTempPath {
+					return IngestPayload{
+						PrimaryType:   model.TypeImage,
+						RawImageBytes: tiffBytes,
+						PreviewMeta:   map[string]any{},
+					}, true, oversized
+				}
+			}
+
+			return IngestPayload{
+				PrimaryType: model.TypeFile,
+				PlainText:   strings.Join(normFiles, "\n"),
+				FileURLs:    normFiles,
+				PreviewMeta: map[string]any{
+					"count":     len(normFiles),
+					"firstName": filepath.Base(first),
+					"firstPath": first,
+					"isDir":     false,
+				},
+			}, true, false
+		}
+		if sawVirtualPlaceholder {
+			return IngestPayload{}, false, false
 		}
 	}
 

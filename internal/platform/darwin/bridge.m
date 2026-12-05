@@ -1112,28 +1112,40 @@ static CGEventSourceRef create_suppressed_event_source(void) {
     CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStatePrivate);
     if (src != NULL) {
         // 对齐 Maccy / Raycast：在注入合成按键的短窗口内由系统内核自动屏蔽本地物理键盘修饰键干扰，无需阻塞等待手指松开
+        CGEventFilterMask permitMask = kCGEventFilterMaskPermitLocalMouseEvents | kCGEventFilterMaskPermitSystemDefinedEvents;
         CGEventSourceSetLocalEventsFilterDuringSuppressionState(
             src,
-            kCGEventFilterMaskPermitLocalMouseEvents | kCGEventFilterMaskPermitSystemDefinedEvents,
+            permitMask,
             kCGEventSuppressionStateSuppressionInterval
         );
-        CGEventSourceSetLocalEventsSuppressionInterval(src, 0.16);
+        CGEventSourceSetLocalEventsFilterDuringSuppressionState(
+            src,
+            permitMask,
+            kCGEventSuppressionStateRemoteMouseDrag
+        );
+        CGEventSourceSetLocalEventsSuppressionInterval(src, 0.22);
     }
     return src;
 }
 
-static void clear_session_modifier_flags(CGEventSourceRef src) {
-    CGEventRef ev = CGEventCreateKeyboardEvent(src, (CGKeyCode)56, false); // 56 = kVK_Shift
+static void post_flags_changed(CGEventSourceRef src, CGKeyCode keyCode, CGEventFlags flags) {
+    CGEventRef ev = CGEventCreateKeyboardEvent(src, keyCode, flags != kCGEventFlagMaskNonCoalesced);
     if (ev != NULL) {
         CGEventSetType(ev, kCGEventFlagsChanged);
-        CGEventSetFlags(ev, kCGEventFlagMaskNonCoalesced);
+        CGEventSetFlags(ev, flags);
         CGEventPost(kCGAnnotatedSessionEventTap, ev);
         CFRelease(ev);
     }
 }
 
+static void clear_session_modifier_flags(CGEventSourceRef src) {
+    post_flags_changed(src, (CGKeyCode)55, kCGEventFlagMaskNonCoalesced); // 55 = kVK_Command up
+    post_flags_changed(src, (CGKeyCode)56, kCGEventFlagMaskNonCoalesced); // 56 = kVK_Shift up
+}
+
 static void post_cmd_v(CGEventSourceRef src) {
-    // 投递至 kCGAnnotatedSessionEventTap（已注解会话层），使 WindowServer 严格采用显式设置的 Command 标志而绝不合并残留物理 Shift/Option
+    // 投递至 kCGAnnotatedSessionEventTap（已注解会话层），显式围绕 V 按下/抬起闭合 Command 标志并在结束后立即清零修饰位
+    post_flags_changed(src, (CGKeyCode)55, kCGEventFlagMaskCommand);
     CGEventRef down = CGEventCreateKeyboardEvent(src, (CGKeyCode)9, true); // 9 = kVK_ANSI_V
     CGEventRef up = CGEventCreateKeyboardEvent(src, (CGKeyCode)9, false);
     CGEventSetFlags(down, kCGEventFlagMaskCommand);
@@ -1142,6 +1154,7 @@ static void post_cmd_v(CGEventSourceRef src) {
     CGEventPost(kCGAnnotatedSessionEventTap, up);
     if (down) CFRelease(down);
     if (up) CFRelease(up);
+    clear_session_modifier_flags(src);
 }
 
 static void post_return_key(CGEventSourceRef src) {
@@ -1193,7 +1206,7 @@ static void execute_restore_focus_and_paste(NSRunningApplication *target, int pa
                 });
                 if (simulate_cmd_v && auto_submit) {
                     CGEventSourceRef src = create_suppressed_event_source();
-                    usleep(35 * 1000);
+                    usleep(55 * 1000);
                     post_return_key(src);
                     if (src) CFRelease(src);
                 }
@@ -1223,12 +1236,13 @@ static void execute_restore_focus_and_paste(NSRunningApplication *target, int pa
         }
         if (simulate_cmd_v) {
             CGEventSourceRef src = create_suppressed_event_source();
-            // 原应用本就处于前台时，orderOut 后仅需 15ms（约 1 帧）即可归还键盘路由；若发生跨进程重激活则留 45ms
-            usleep((wasAlreadyActive ? 15 : 45) * 1000);
+            // 原应用本就处于前台时，orderOut 后留 22ms 完成 KeyWindow 焦点回落；跨进程重激活留 50ms
+            usleep((wasAlreadyActive ? 22 : 50) * 1000);
             clear_session_modifier_flags(src);
             post_cmd_v(src);
             if (auto_submit) {
-                usleep(38 * 1000);
+                // 留 75ms 让 Electron / WebView 聊天框完成异步 paste 状态提交后再发干净的 Return，避免草稿未刷出时回车被忽略
+                usleep(75 * 1000);
                 post_return_key(src);
             }
             if (src) CFRelease(src);

@@ -200,12 +200,12 @@ func (s *SQLiteStore) GetItemByID(ctx context.Context, id string) (*model.ClipIt
 	var pType string
 	var pinnedInt int
 	err := s.readDB.QueryRowContext(ctx, `
-		SELECT id, primary_type, plain_text, char_count, byte_size, preview_meta,
+		SELECT id, content_hash, primary_type, plain_text, char_count, byte_size, preview_meta,
 		       source_app_id, source_app_name, is_pinned, copy_count, last_copied_at, created_at
 		FROM clip_items
 		WHERE id = ? AND deleted_at IS NULL`, id,
 	).Scan(
-		&d.ID, &pType, &d.PlainText, &d.CharCount, &d.ByteSize, &d.PreviewMeta,
+		&d.ID, &d.ContentHash, &pType, &d.PlainText, &d.CharCount, &d.ByteSize, &d.PreviewMeta,
 		&d.SourceAppID, &d.SourceAppName, &pinnedInt, &d.CopyCount, &d.LastCopiedAt, &d.CreatedAt,
 	)
 	if err != nil {

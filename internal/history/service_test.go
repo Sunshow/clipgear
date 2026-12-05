@@ -980,3 +980,138 @@ func TestHistoryService_FileSyncIngest_StagePaste_AndSaveAs(t *testing.T) {
 		t.Fatalf("expected staged directory for deleted item pruned, stat err=%v", err)
 	}
 }
+
+func TestHistoryService_PromotesTempClipboardImages_DedupsReencodedPixels_AndSuppressesRelayEcho(t *testing.T) {
+	tmp := t.TempDir()
+	cfgMgr, err := config.NewFileManager(filepath.Join(tmp, "config.json"))
+	if err != nil {
+		t.Fatalf("NewFileManager() error = %v", err)
+	}
+	_, _ = cfgMgr.Update(func(c *config.AppConfig) error {
+		c.SyncFilesEnabled = true
+		c.MaxFileSyncSizeMB = 10
+		return nil
+	})
+	st, err := store.OpenSQLiteStore(filepath.Join(tmp, "clipgear.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLiteStore() error = %v", err)
+	}
+	defer st.Close()
+
+	blobMgr, err := blob.NewFSManager(
+		filepath.Join(tmp, "blobs"),
+		filepath.Join(tmp, "thumbs"),
+		filepath.Join(tmp, "icons"),
+	)
+	if err != nil {
+		t.Fatalf("NewFSManager() error = %v", err)
+	}
+	mockPlat := platform.NewMockPlatform()
+	svc := history.NewService(cfgMgr, st, blobMgr, mockPlat, mockPlat, mockPlat, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	svc.StartBackgroundWorkers(ctx)
+	defer func() {
+		cancel()
+		svc.Wait()
+	}()
+
+	// 构造原始截图（BestSpeed PNG）与跨端重编码后的同像素副本（BestCompression PNG）
+	img := image.NewNRGBA(image.Rect(0, 0, 32, 20))
+	img.SetNRGBA(5, 6, color.NRGBA{R: 30, G: 160, B: 240, A: 255})
+	var pngOrig, pngReencoded bytes.Buffer
+	_ = (&png.Encoder{CompressionLevel: png.BestSpeed}).Encode(&pngOrig, img)
+	_ = (&png.Encoder{CompressionLevel: png.BestCompression}).Encode(&pngReencoded, img)
+
+	antigravityApp := platform.AppInfo{BundleID: "com.google.antigravity", Name: "Antigravity"}
+
+	// 1. 先采集原始截图（TypeImage）
+	if err := svc.Ingest(ctx, capture.IngestPayload{
+		PrimaryType:   model.TypeImage,
+		RawImageBytes: pngOrig.Bytes(),
+		PreviewMeta:   map[string]any{},
+		SourceApp:     antigravityApp,
+	}); err != nil {
+		t.Fatalf("Ingest original screenshot error = %v", err)
+	}
+
+	// 2. 模拟远控软件/跨端剪贴板连续 3 次把同一张图落盘成无扩展名及带扩展名的 `<微秒时间戳>_<UUID>` 临时文件写回剪贴板
+	tempNames := []string{
+		"1796435909831000_AE84CB11-2233-4455-6677-8899AABBCCDD",
+		"1796436857668000_E69F7411-2233-4455-6677-8899AABBCCDD.png",
+		"1796436864977000_533F8811-2233-4455-6677-8899AABBCCDD.png",
+	}
+	for _, name := range tempNames {
+		fp := filepath.Join(tmp, name)
+		if err := os.WriteFile(fp, pngReencoded.Bytes(), 0o644); err != nil {
+			t.Fatalf("WriteFile(%s) error = %v", name, err)
+		}
+		if err := svc.Ingest(ctx, capture.IngestPayload{
+			PrimaryType: model.TypeFile,
+			FileURLs:    []string{fp},
+			PreviewMeta: map[string]any{"firstName": name},
+			SourceApp:   antigravityApp,
+		}); err != nil {
+			t.Fatalf("Ingest temp image file %s error = %v", name, err)
+		}
+	}
+
+	// 验证：文件列表必须为 0 条（绝不产生 [云端] 乱码临时文件），图片列表仅保留唯一 1 条且回环被静默拦截（CopyCount == 1）
+	filesRes, _ := svc.ListItems(ctx, model.ListQuery{Filter: model.FilterFile, Limit: 10})
+	if len(filesRes.Items) != 0 {
+		t.Fatalf("expected 0 TypeFile records for transient clipboard images, got %+v", filesRes.Items)
+	}
+	imgsRes, _ := svc.ListItems(ctx, model.ListQuery{Filter: model.FilterImage, Limit: 10})
+	if len(imgsRes.Items) != 1 || imgsRes.Items[0].CopyCount != 1 {
+		t.Fatalf("expected 1 deduplicated TypeImage with CopyCount=1, got %+v", imgsRes.Items)
+	}
+
+	// 3. 验证首次直接收到无扩展名的 `<微秒时间戳>_<UUID>` 临时图片文件时，也能独立识别升级为 TypeImage
+	img2 := image.NewNRGBA(image.Rect(0, 0, 20, 20))
+	img2.SetNRGBA(2, 2, color.NRGBA{R: 250, G: 90, B: 20, A: 255})
+	var png2 bytes.Buffer
+	_ = png.Encode(&png2, img2)
+	directTempImg := filepath.Join(tmp, "1796437000123000_99AABBCC11223344")
+	_ = os.WriteFile(directTempImg, png2.Bytes(), 0o644)
+	if err := svc.Ingest(ctx, capture.IngestPayload{
+		PrimaryType: model.TypeFile,
+		FileURLs:    []string{directTempImg},
+		PreviewMeta: map[string]any{},
+		SourceApp:   antigravityApp,
+	}); err != nil {
+		t.Fatalf("Ingest direct extensionless temp image error = %v", err)
+	}
+	imgsRes2, _ := svc.ListItems(ctx, model.ListQuery{Filter: model.FilterImage, Limit: 10})
+	if len(imgsRes2.Items) != 2 {
+		t.Fatalf("expected 2 TypeImage items after direct temp image promotion, got %d", len(imgsRes2.Items))
+	}
+
+	// 4. 验证在 Finder 中显式复制真实 .png 文件时，严格保留为 TypeFile 并正常支持文件云同步元数据
+	finderPNG := filepath.Join(tmp, "brand-logo.png")
+	_ = os.WriteFile(finderPNG, png2.Bytes(), 0o644)
+	if err := svc.Ingest(ctx, capture.IngestPayload{
+		PrimaryType: model.TypeFile,
+		FileURLs:    []string{finderPNG},
+		PreviewMeta: map[string]any{},
+		SourceApp:   platform.AppInfo{BundleID: "com.apple.finder", Name: "Finder"},
+	}); err != nil {
+		t.Fatalf("Ingest Finder PNG file error = %v", err)
+	}
+	filesRes2, _ := svc.ListItems(ctx, model.ListQuery{Filter: model.FilterFile, Limit: 10})
+	if len(filesRes2.Items) != 1 || !strings.Contains(filesRes2.Items[0].PreviewMeta, `"firstName":"brand-logo.png"`) {
+		t.Fatalf("expected Finder PNG copy preserved as TypeFile, got %+v", filesRes2.Items)
+	}
+
+	// 5. 验证 AutoRelay 登记 relay 指纹后，第三方远控软件剥离 self-write 回写相同内容被直接拦截
+	st.RecordClipboardEcho([]string{"relay:" + model.HashText("relayed-from-other-device")}, 5*time.Second)
+	if err := svc.Ingest(ctx, capture.IngestPayload{
+		PrimaryType: model.TypeText,
+		PlainText:   "relayed-from-other-device",
+		SourceApp:   antigravityApp,
+	}); err != nil {
+		t.Fatalf("Ingest relayed echo text error = %v", err)
+	}
+	textRes, _ := svc.ListItems(ctx, model.ListQuery{Filter: model.FilterText, Limit: 10})
+	if len(textRes.Items) != 0 {
+		t.Fatalf("expected relayed echo text suppressed, got %+v", textRes.Items)
+	}
+}

@@ -1180,6 +1180,22 @@ func (s *SQLiteStore) ApplyRemoteBatch(ctx context.Context, input RemoteBatchInp
 	}
 
 	var knownRemoteBlobIDs []string
+	var pendingTransientEchoKeys []string
+	recordRemoteTransientEcho := func(originDeviceID string, clip *syncproto.ClipItemPayload) {
+		if clip == nil || originDeviceID == "" || originDeviceID == localDeviceID {
+			return
+		}
+		if clip.ContentHash != "" {
+			pendingTransientEchoKeys = append(pendingTransientEchoKeys, "transient:"+clip.ContentHash)
+		}
+		if syncedFiles, _, ok := model.ParseSyncedFilesMeta(clip.PreviewMeta); ok {
+			for _, sf := range syncedFiles {
+				if sf.SHA256 != "" {
+					pendingTransientEchoKeys = append(pendingTransientEchoKeys, "transient:file-sha256:"+strings.ToLower(sf.SHA256))
+				}
+			}
+		}
+	}
 	seenThumbItems := make(map[string]struct{})
 	seenPrefetches := make(map[string]struct{})
 	seenSyncedFileItems := make(map[string]struct{})
@@ -1482,6 +1498,7 @@ func (s *SQLiteStore) ApplyRemoteBatch(ctx context.Context, input RemoteBatchInp
 					}
 					addBlobPrefetches(winnerID, &remoteClip)
 					recordRelayCandidate(winnerID, ent.OriginDeviceID, otherLastCopied, ent.Clip.LastCopiedAt)
+					recordRemoteTransientEcho(ent.OriginDeviceID, &remoteClip)
 					res.Changed = true
 					continue
 				}
@@ -1663,6 +1680,7 @@ func (s *SQLiteStore) ApplyRemoteBatch(ctx context.Context, input RemoteBatchInp
 
 			addBlobPrefetches(remoteClip.ID, &remoteClip)
 			recordRelayCandidate(remoteClip.ID, ent.OriginDeviceID, prevLocalCopiedAt, ent.Clip.LastCopiedAt)
+			recordRemoteTransientEcho(ent.OriginDeviceID, &remoteClip)
 			res.Changed = true
 
 		case syncproto.EntityTypeCollection:
@@ -2261,6 +2279,9 @@ func (s *SQLiteStore) ApplyRemoteBatch(ctx context.Context, input RemoteBatchInp
 
 	if err := tx.Commit(); err != nil {
 		return nil, err
+	}
+	if len(pendingTransientEchoKeys) > 0 {
+		s.RecordClipboardEcho(pendingTransientEchoKeys, 20*time.Second)
 	}
 	return res, nil
 }

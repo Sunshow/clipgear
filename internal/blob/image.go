@@ -12,6 +12,7 @@ import (
 	"os"
 
 	"golang.org/x/image/draw"
+	_ "golang.org/x/image/bmp"
 	_ "golang.org/x/image/tiff"
 	_ "golang.org/x/image/webp"
 
@@ -47,9 +48,16 @@ func (m *FSManager) SaveNormalizedImage(rawBytes []byte) (*ImageMeta, error) {
 		return nil, err
 	}
 
+	contentHash := ""
+	if format == "gif" {
+		contentHash = model.HashImage(rawBytes)
+	} else {
+		contentHash = model.HashImageFromDecoded(img)
+	}
+
 	return &ImageMeta{
 		BlobHash:    hash,
-		ContentHash: model.HashImage(pngBytes),
+		ContentHash: contentHash,
 		Width:       w,
 		Height:      h,
 		ByteSize:    int64(len(pngBytes)),
