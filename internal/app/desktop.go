@@ -1228,6 +1228,10 @@ type nativeWindowVisibilityChecker interface {
 	IsWindowVisible(nativeWindowPtr uintptr) bool
 }
 
+type floatingPanelFocuser interface {
+	FocusFloatingPanel(nativeWindowPtr uintptr)
+}
+
 func (d *DesktopApp) isPopupVisible() bool {
 	if d.popupWin == nil {
 		return false
@@ -1346,6 +1350,11 @@ func (d *DesktopApp) showPopupInternal(fromTrayClick bool) {
 		}
 		d.popupWin.Show()
 		d.popupWin.Focus()
+		if nwPtr != 0 {
+			if focuser, ok := d.winInt.(floatingPanelFocuser); ok {
+				focuser.FocusFloatingPanel(nwPtr)
+			}
+		}
 	}
 	if shouldSwitchIM && imMgr != nil {
 		if err := imMgr.SelectInputSource(nwPtr, targetInputSource); err == nil && prevInputSource != "" {
@@ -1451,6 +1460,11 @@ func (d *DesktopApp) ShowPhrasesPopup() {
 		}
 		d.phrasesWin.Show()
 		d.phrasesWin.Focus()
+		if nwPtr != 0 {
+			if focuser, ok := d.winInt.(floatingPanelFocuser); ok {
+				focuser.FocusFloatingPanel(nwPtr)
+			}
+		}
 	}
 	if shouldSwitchIM && imMgr != nil {
 		if err := imMgr.SelectInputSource(nwPtr, targetInputSource); err == nil && prevInputSource != "" {

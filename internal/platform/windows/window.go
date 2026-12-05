@@ -363,16 +363,42 @@ func forceForegroundWindow(targetHwnd uintptr) {
 	}
 }
 
-func sendSyntheticCtrlV() {
-	// Wait briefly if the user still physically holds Shift / Alt / Win / Ctrl (e.g. Alt+Shift+K -> 1)
-	// so synthetic Ctrl+V isn't polluted into Ctrl+Shift+V or Ctrl+Alt+V.
-	deadline := time.Now().Add(350 * time.Millisecond)
-	for time.Now().Before(deadline) {
-		if !isKeyDown(vkShift) && !isKeyDown(vkMenu) && !isKeyDown(vkLWin) && !isKeyDown(vkRWin) && !isKeyDown(vkControl) {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
+func areWindowsTriggerKeysDown() bool {
+	if isKeyDown(vkReturn) || isKeyDown(0x4B) { // VK_RETURN or 'K'
+		return true
 	}
+	for vk := 0x30; vk <= 0x39; vk++ { // '0'..'9'
+		if isKeyDown(vk) {
+			return true
+		}
+	}
+	for vk := 0x60; vk <= 0x69; vk++ { // VK_NUMPAD0..VK_NUMPAD9
+		if isKeyDown(vk) {
+			return true
+		}
+	}
+	return false
+}
+
+func waitWindowsPhysicalKeysSettled(maxWait time.Duration) {
+	deadline := time.Now().Add(maxWait)
+	wasHeld := false
+	for time.Now().Before(deadline) {
+		modsDown := isKeyDown(vkShift) || isKeyDown(vkMenu) || isKeyDown(vkLWin) || isKeyDown(vkRWin) || isKeyDown(vkControl)
+		keysDown := areWindowsTriggerKeysDown()
+		if !modsDown && !keysDown {
+			if wasHeld {
+				time.Sleep(40 * time.Millisecond)
+			}
+			return
+		}
+		wasHeld = true
+		time.Sleep(8 * time.Millisecond)
+	}
+}
+
+func sendSyntheticCtrlV() {
+	waitWindowsPhysicalKeysSettled(2000 * time.Millisecond)
 
 	var seq []keyboardInputRecord
 	// Explicitly release interfering modifiers if still logically pressed
@@ -409,13 +435,7 @@ func sendSyntheticCtrlV() {
 }
 
 func sendSyntheticReturn() {
-	deadline := time.Now().Add(150 * time.Millisecond)
-	for time.Now().Before(deadline) {
-		if !isKeyDown(vkShift) && !isKeyDown(vkMenu) && !isKeyDown(vkLWin) && !isKeyDown(vkRWin) && !isKeyDown(vkControl) {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	waitWindowsPhysicalKeysSettled(800 * time.Millisecond)
 	seq := []keyboardInputRecord{
 		makeKeyInput(vkReturn, false),
 		makeKeyInput(vkReturn, true),
@@ -433,7 +453,7 @@ func executeWindowsRestoreFocusAndPaste(pasteToSettings bool, settingsHwnd uintp
 		time.Sleep(45 * time.Millisecond)
 		sendSyntheticCtrlV()
 		if simulatePaste && autoSubmit {
-			time.Sleep(60 * time.Millisecond)
+			time.Sleep(120 * time.Millisecond)
 			sendSyntheticReturn()
 		}
 		return
@@ -442,10 +462,10 @@ func executeWindowsRestoreFocusAndPaste(pasteToSettings bool, settingsHwnd uintp
 		forceForegroundWindow(targetHwnd)
 	}
 	if simulatePaste {
-		time.Sleep(60 * time.Millisecond)
+		time.Sleep(95 * time.Millisecond)
 		sendSyntheticCtrlV()
 		if autoSubmit {
-			time.Sleep(85 * time.Millisecond)
+			time.Sleep(180 * time.Millisecond)
 			sendSyntheticReturn()
 		}
 	}
