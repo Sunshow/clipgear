@@ -3,6 +3,7 @@ package sync_test
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"image/color"
 	"image/png"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -443,6 +445,11 @@ type desktopTestClient struct {
 
 func newDesktopTestClient(t *testing.T, name, deviceID string, extraOpts ...gosync.EngineOption) *desktopTestClient {
 	t.Helper()
+	return setupDesktopTestClient(t, name, deviceID, true, extraOpts...)
+}
+
+func setupDesktopTestClient(t *testing.T, name, deviceID string, start bool, extraOpts ...gosync.EngineOption) *desktopTestClient {
+	t.Helper()
 
 	rootDir := filepath.Join(t.TempDir(), name)
 	cfgMgr, err := config.NewFileManager(filepath.Join(rootDir, "config.json"))
@@ -497,8 +504,10 @@ func newDesktopTestClient(t *testing.T, name, deviceID string, extraOpts ...gosy
 	bus.SetController(engine)
 
 	ctx, cancel := context.WithCancel(context.Background())
-	histSvc.StartBackgroundWorkers(ctx)
-	engine.Start(ctx)
+	if start {
+		histSvc.StartBackgroundWorkers(ctx)
+		engine.Start(ctx)
+	}
 
 	c := &desktopTestClient{
 		name:      name,
@@ -2074,7 +2083,6 @@ func TestSyncE2E_LazyBlobResetVault_And_ConcurrentShutdownWaitRace(t *testing.T)
 	}
 }
 
-
 func TestSyncE2E_LocalFSStorageDriver_ZeroS3Dependency(t *testing.T) {
 	ctx := context.Background()
 	memRepo := repo.NewMemoryRepo()
@@ -2504,5 +2512,159 @@ func TestSyncE2E_QuickPhrases_And_CrossOSSettingsSync(t *testing.T) {
 	}
 	if winPeer.cfgMgr.Get().QuickPhraseShortcut != "Alt+Shift+P" {
 		t.Fatalf("expected Win shortcut preserved as Alt+Shift+P, got %q", winPeer.cfgMgr.Get().QuickPhraseShortcut)
+	}
+}
+
+func TestSyncE2E_LegacyPhrasesAndIndependentSlotWrites(t *testing.T) {
+	ctx := context.Background()
+	srv := newSyncTestServer(t)
+	a := setupDesktopTestClient(t, "A", "dev-a", false)
+	b := setupDesktopTestClient(t, "B", "dev-b", false)
+	auth := model.SyncAuthInput{ServerURL: srv.httpSrv.URL, Username: "phrases", Password: "password-12345", DeviceName: "A"}
+	if _, err := a.engine.Register(ctx, auth); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.engine.InitVault(ctx, "test-vault"); err != nil {
+		t.Fatal(err)
+	}
+	auth.DeviceName = "B"
+	if _, err := b.engine.Login(ctx, auth); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.engine.UnlockVault(ctx, "test-vault"); err != nil {
+		t.Fatal(err)
+	}
+	syncNow := func(c *desktopTestClient) {
+		t.Helper()
+		if _, err := c.engine.TriggerSyncNow(ctx); err != nil {
+			t.Fatalf("sync %s: %v", c.name, err)
+		}
+	}
+	if err := a.hist.Ingest(ctx, capture.IngestPayload{PrimaryType: model.TypeText, PlainText: "unrelated clipboard item"}); err != nil {
+		t.Fatal(err)
+	}
+	syncNow(a)
+	syncNow(b)
+	syncNow(a)
+
+	// The workers are idle between manual cycles. Seed a pre-upgrade file and
+	// reopen it through the real migration with an already-completed binding.
+	upgrade := func(c *desktopTestClient, fixture string) {
+		t.Helper()
+		path := filepath.Join(c.rootDir, "clipgear.db")
+		db, err := sql.Open("sqlite", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		if _, err = db.Exec(fixture); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = db.Exec(`DELETE FROM sync_meta WHERE key = 'phrase_replay_after'`); err != nil {
+			t.Fatal(err)
+		}
+		migrated, err := store.OpenSQLiteStore(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer migrated.Close()
+		binding, err := migrated.GetSyncBinding(ctx)
+		if err != nil || !binding.InitialSyncDone || binding.LastPulledSeq <= 0 || binding.PhraseReplayAfter == nil {
+			t.Fatalf("expected historical phrase replay on %s: %+v %v", c.name, binding, err)
+		}
+	}
+	if _, err := a.store.ListPhraseGroups(ctx); err != nil {
+		t.Fatal(err)
+	}
+	upgrade(a, `
+		UPDATE phrase_groups SET updated_at = 100 WHERE id = 'default';
+		ALTER TABLE phrase_slots DROP COLUMN entry_id;
+		ALTER TABLE phrase_slots DROP COLUMN replaces_entry_id;
+		INSERT INTO phrase_slots(group_id, slot_num, title, content, created_at, updated_at, origin_device_id)
+		VALUES ('default', 1, 'first', 'A1', 101, 101, ''), ('default', 2, '', 'A2', 102, 102, 'dev-a'),
+		       ('default', 3, '', 'A3', 103, 103, 'dev-a');`)
+	groups, err := b.hist.ListPhraseGroups(ctx)
+	if err != nil || len(groups) != 1 {
+		t.Fatalf("B groups: %+v %v", groups, err)
+	}
+	for i, val := range []string{"B1", "B2"} {
+		empty := groups[0].Slots[i]
+		if empty.Content != "" {
+			t.Fatal("expected B to see an empty slot")
+		}
+		if _, err := b.hist.UpsertPhraseSlot(ctx, empty.GroupID, empty.SlotNum, "", val, empty); err != nil {
+			t.Fatal(err)
+		}
+	}
+	syncNow(b) // B publishes before A's legacy phrases have ever been uploaded.
+	syncNow(a)
+	syncNow(b)
+	syncNow(a)
+	contents := func(c *desktopTestClient) map[string]string {
+		t.Helper()
+		groups, err := c.hist.ListPhraseGroups(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := map[string]string{}
+		for _, g := range groups {
+			for _, slot := range g.Slots {
+				if slot.Content != "" {
+					if _, dup := out[slot.Content]; dup {
+						t.Fatalf("duplicate %s on %s", slot.Content, c.name)
+					}
+					out[slot.Content] = syncproto.MakePhraseSlotEntityID(g.ID, slot.SlotNum)
+				}
+			}
+		}
+		return out
+	}
+	want := contents(a)
+	if len(want) != 5 || want["B1"] != "default:1" || want["B2"] != "default:2" || want["A3"] != "default:3" ||
+		!strings.HasPrefix(want["A1"], "recovered-") || !strings.HasPrefix(want["A2"], "recovered-") || !maps.Equal(want, contents(b)) {
+		t.Fatalf("expected five accessible phrases on each peer: A=%v B=%v", want, contents(b))
+	}
+
+	// Simulate a receiver that advanced its shared cursor without applying
+	// phrases. Nothing local can seed the repair, including its own B1/B2.
+	upgrade(b, `DELETE FROM phrase_slots; DELETE FROM phrase_groups; DELETE FROM clip_items;`)
+	writes := b.clipboard.WriteCount()
+	syncNow(b)
+	syncNow(b)
+	items, err := b.hist.ListItems(ctx, model.ListQuery{Filter: model.FilterAll, Limit: 10})
+	if err != nil || len(items.Items) != 0 || b.clipboard.WriteCount() != writes || !maps.Equal(want, contents(b)) {
+		t.Fatalf("phrase-only replay: %v, items=%+v err=%v", contents(b), items, err)
+	}
+	binding, err := b.store.GetSyncBinding(ctx)
+	if err != nil || binding.PhraseReplayAfter != nil {
+		t.Fatalf("replay still pending: %+v %v", binding, err)
+	}
+
+	// Concurrent pushes with identical millisecond timestamps still preserve
+	// both creations. Repeated delivery must agree on the recovery address.
+	start := make(chan struct{})
+	results := make(chan error, 2)
+	for _, peer := range []*desktopTestClient{a, b} {
+		if _, err := peer.store.UpsertPhraseSlot(ctx, "default", 4, "", peer.name+"4", 400); err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			<-start
+			_, err := peer.engine.TriggerSyncNow(ctx)
+			results <- err
+		}()
+	}
+	close(start)
+	for range 2 {
+		if err := <-results; err != nil {
+			t.Fatal(err)
+		}
+	}
+	syncNow(a)
+	syncNow(b)
+	syncNow(a)
+	converged := contents(b)
+	if len(converged) != 7 || converged["B4"] != "default:4" || !strings.HasPrefix(converged["A4"], "recovered-") || !maps.Equal(converged, contents(a)) {
+		t.Fatalf("concurrent writes: A=%v B=%v", contents(a), converged)
 	}
 }

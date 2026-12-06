@@ -66,10 +66,10 @@ type Service interface {
 	RenamePhraseGroup(ctx context.Context, id, name string) error
 	ReorderPhraseGroups(ctx context.Context, orderedIDs []string) error
 	DeletePhraseGroup(ctx context.Context, id string) error
-	UpsertPhraseSlot(ctx context.Context, groupID string, slotNum int, title, content string) (*model.PhraseSlot, error)
+	UpsertPhraseSlot(ctx context.Context, groupID string, slotNum int, title, content string, observed ...model.PhraseSlot) (*model.PhraseSlot, error)
 	ClearPhraseSlot(ctx context.Context, groupID string, slotNum int) error
 	SwapPhraseSlots(ctx context.Context, groupID string, slotA, slotB int) error
-	SaveClipItemToPhraseSlot(ctx context.Context, itemID string, groupID string, slotNum int, title string) (*model.PhraseSlot, error)
+	SaveClipItemToPhraseSlot(ctx context.Context, itemID string, groupID string, slotNum int, title string, observed ...model.PhraseSlot) (*model.PhraseSlot, error)
 	PastePhrase(ctx context.Context, groupID string, slotNum int, autoSubmit bool) error
 
 	GetStorageStats(ctx context.Context) (*model.StorageStats, error)

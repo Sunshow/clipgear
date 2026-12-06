@@ -521,15 +521,18 @@ func (c *APIClient) PushEntities(ctx context.Context, gen uint64, req syncproto.
 	return &resp, nil
 }
 
-func (c *APIClient) PullChanges(ctx context.Context, gen uint64, vaultEpoch int, afterSeq int64, limit int, excludeDeviceID string) (*syncproto.PullResponse, error) {
+func (c *APIClient) PullChanges(ctx context.Context, gen uint64, vaultEpoch int, afterSeq int64, limit int, opts syncproto.PullOptions) (*syncproto.PullResponse, error) {
 	q := url.Values{}
 	q.Set("vault_epoch", strconv.Itoa(vaultEpoch))
 	q.Set("after_seq", strconv.FormatInt(afterSeq, 10))
 	if limit > 0 {
 		q.Set("limit", strconv.Itoa(limit))
 	}
-	if excludeDeviceID != "" {
-		q.Set("exclude_device_id", excludeDeviceID)
+	if opts.Snapshot != "" {
+		q.Set("snapshot", opts.Snapshot)
+	}
+	if opts.ExcludeDeviceID != "" {
+		q.Set("exclude_device_id", opts.ExcludeDeviceID)
 	}
 	var resp syncproto.PullResponse
 	if err := c.doAuthedJSON(ctx, gen, http.MethodGet, "/api/v1/sync/changes?"+q.Encode(), nil, &resp); err != nil {

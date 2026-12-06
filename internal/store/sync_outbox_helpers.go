@@ -23,6 +23,7 @@ const (
 	syncMetaLastPulledSeq      = "last_pulled_seq"
 	syncMetaLastSyncAt         = "last_sync_at"
 	syncMetaInitialSyncDone    = "initial_sync_done"
+	syncMetaPhraseReplayAfter  = "phrase_replay_after"
 )
 
 func monotonicNextTs(nowMs, prevUpdated int64) int64 {
@@ -251,6 +252,10 @@ func scanSyncBindingRows(rows *sql.Rows) (*SyncBinding, error) {
 			if n, convErr := strconv.Atoi(v); convErr == nil {
 				b.VaultEpoch = n
 			}
+		case syncMetaPhraseReplayAfter:
+			if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+				b.PhraseReplayAfter = &n
+			}
 		case syncMetaLastPulledSeq:
 			if n, convErr := strconv.ParseInt(v, 10, 64); convErr == nil {
 				b.LastPulledSeq = n
@@ -366,6 +371,7 @@ func (s *SQLiteStore) BindSyncAccount(
 	}
 
 	resetCursorMeta := [][2]string{
+		{syncMetaPhraseReplayAfter, ""},
 		{syncMetaLastPulledSeq, "0"},
 		{syncMetaLastSyncAt, "0"},
 		{syncMetaInitialSyncDone, "0"},
@@ -561,78 +567,8 @@ func enqueueAllSyncableLocalEntitiesTx(ctx context.Context, tx *sql.Tx, deviceID
 	}
 
 	// 4. 扫描所有存活且已使用/自定义的快捷短语分组与槽位
-	pgRows, err := tx.QueryContext(ctx, `
-		SELECT g.id
-		FROM phrase_groups g
-		WHERE g.deleted_at IS NULL
-		  AND (
-		      g.id != ?
-		      OR g.updated_at > 1
-		      OR EXISTS (
-		          SELECT 1 FROM phrase_slots s
-		          WHERE s.group_id = g.id AND s.deleted_at IS NULL
-		      )
-		  )
-		ORDER BY g.sort_order ASC, g.created_at ASC`,
-		model.DefaultPhraseGroupID,
-	)
-	if err != nil {
+	if err := enqueueActivePhrasesTx(ctx, tx, nil); err != nil {
 		return err
-	}
-	var pgIDs []string
-	for pgRows.Next() {
-		var gid string
-		if scanErr := pgRows.Scan(&gid); scanErr != nil {
-			_ = pgRows.Close()
-			return scanErr
-		}
-		pgIDs = append(pgIDs, gid)
-	}
-	if rowsErr := pgRows.Err(); rowsErr != nil {
-		_ = pgRows.Close()
-		return rowsErr
-	}
-	_ = pgRows.Close()
-
-	for _, gid := range pgIDs {
-		if err := enqueueOutboxTx(ctx, tx, syncproto.EntityTypePhraseGroup, gid, nowMs); err != nil {
-			return err
-		}
-	}
-
-	psRows, err := tx.QueryContext(ctx, `
-		SELECT s.group_id, s.slot_num
-		FROM phrase_slots s
-		JOIN phrase_groups g ON g.id = s.group_id AND g.deleted_at IS NULL
-		WHERE s.deleted_at IS NULL
-		ORDER BY s.group_id ASC, s.slot_num ASC`,
-	)
-	if err != nil {
-		return err
-	}
-	type slotKey struct {
-		groupID string
-		slotNum int
-	}
-	var activeSlots []slotKey
-	for psRows.Next() {
-		var sk slotKey
-		if scanErr := psRows.Scan(&sk.groupID, &sk.slotNum); scanErr != nil {
-			_ = psRows.Close()
-			return scanErr
-		}
-		activeSlots = append(activeSlots, sk)
-	}
-	if rowsErr := psRows.Err(); rowsErr != nil {
-		_ = psRows.Close()
-		return rowsErr
-	}
-	_ = psRows.Close()
-
-	for _, sk := range activeSlots {
-		if err := enqueueOutboxTx(ctx, tx, syncproto.EntityTypePhraseSlot, syncproto.MakePhraseSlotEntityID(sk.groupID, sk.slotNum), nowMs); err != nil {
-			return err
-		}
 	}
 
 	// 5. 若本地已有用户修改过的偏好设置快照（updated_at > 0），同步入队

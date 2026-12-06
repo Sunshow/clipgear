@@ -366,9 +366,13 @@ func (s *Server) handleSyncChanges(w http.ResponseWriter, r *http.Request) {
 		limit = v
 	}
 
-	excludeDeviceID := strings.TrimSpace(q.Get("exclude_device_id"))
+	opts := syncproto.PullOptions{ExcludeDeviceID: strings.TrimSpace(q.Get("exclude_device_id")), Snapshot: q.Get("snapshot")}
+	if opts.Snapshot != "" && opts.Snapshot != syncproto.SnapshotAll && opts.Snapshot != syncproto.SnapshotPhrases {
+		writeError(w, http.StatusBadRequest, syncproto.ErrCodeBadRequest, "invalid snapshot scope")
+		return
+	}
 
-	res, err := s.repo.PullChanges(r.Context(), sess.userID, vaultEpoch, afterSeq, limit, excludeDeviceID)
+	res, err := s.repo.PullChanges(r.Context(), sess.userID, vaultEpoch, afterSeq, limit, opts)
 	if err != nil {
 		if errors.Is(err, repo.ErrVaultEpochMismatch) {
 			writeError(w, http.StatusConflict, syncproto.ErrCodeVaultEpochMismatch, "vault epoch mismatch")

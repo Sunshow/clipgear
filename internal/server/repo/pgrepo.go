@@ -1664,21 +1664,25 @@ func (r *PostgresRepo) PushEntities(
 
 	// 第一遍预判胜负条数，以便一次性申请严格连续的 server_seq。
 	type simMeta struct {
+		seq       int64
 		updatedAt int64
 		deviceID  string
 	}
 	simMap := make(map[entityKey]simMeta, len(existingMap))
 	for ek, ent := range existingMap {
-		simMap[ek] = simMeta{updatedAt: ent.ClientUpdatedAt, deviceID: ent.OriginDeviceID}
+		simMap[ek] = simMeta{updatedAt: ent.ClientUpdatedAt, deviceID: ent.OriginDeviceID, seq: ent.ServerSeq}
 	}
 	winCount := 0
-	for _, it := range items {
+	accepted := make([]bool, len(items))
+	for i, it := range items {
 		ek := entityKey{entityType: it.EntityType, entityID: it.EntityID}
-		if cur, found := simMap[ek]; found && !lwwWins(it.ClientUpdatedAt, devID, cur.updatedAt, cur.deviceID) {
+		if cur, found := simMap[ek]; found && !pushWins(it, devID, cur.updatedAt, cur.deviceID, cur.seq) {
 			continue
 		}
+		accepted[i] = true
 		winCount++
-		simMap[ek] = simMeta{updatedAt: it.ClientUpdatedAt, deviceID: devID}
+		// A later conditional write in this batch cannot have observed this write.
+		simMap[ek] = simMeta{updatedAt: it.ClientUpdatedAt, deviceID: devID, seq: math.MaxInt64}
 	}
 
 	var seqs []int64
@@ -1708,11 +1712,10 @@ func (r *PostgresRepo) PushEntities(
 	var conflicts []syncproto.SyncEntity
 	seqIdx := 0
 
-	for _, it := range items {
+	for i, it := range items {
 		ek := entityKey{entityType: it.EntityType, entityID: it.EntityID}
-		existing, found := existingMap[ek]
-		if found && !lwwWins(it.ClientUpdatedAt, devID, existing.ClientUpdatedAt, existing.OriginDeviceID) {
-			conflicts = append(conflicts, cloneSyncEntity(*existing))
+		if !accepted[i] {
+			conflicts = append(conflicts, cloneSyncEntity(*existingMap[ek]))
 			continue
 		}
 
@@ -1797,7 +1800,7 @@ func (r *PostgresRepo) PullChanges(
 	vaultEpoch int,
 	afterSeq int64,
 	limit int,
-	excludeDeviceID string,
+	opts syncproto.PullOptions,
 ) (*PullResult, error) {
 	uid, ok := parseLookupUserID(userID)
 	if !ok {
@@ -1807,7 +1810,7 @@ func (r *PostgresRepo) PullChanges(
 		afterSeq = 0
 	}
 	limit = normalizePullLimit(limit)
-	excludeDev := strings.TrimSpace(excludeDeviceID)
+	excludeDev := strings.TrimSpace(opts.ExcludeDeviceID)
 
 	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{
 		IsoLevel:   pgx.RepeatableRead,
@@ -1845,7 +1848,7 @@ func (r *PostgresRepo) PullChanges(
 		return nil, fmt.Errorf("query snapshot seq bounds: %w", err)
 	}
 
-	if afterSeq > 0 && afterSeq < minRetainedSeq {
+	if opts.Snapshot == "" && afterSeq > 0 && afterSeq < minRetainedSeq {
 		_ = tx.Commit(ctx)
 		return &PullResult{
 			Items:          []syncproto.SyncEntity{},
@@ -1857,31 +1860,18 @@ func (r *PostgresRepo) PullChanges(
 		}, nil
 	}
 
-	var rows pgx.Rows
-	if afterSeq > 0 && excludeDev != "" {
-		rows, err = tx.Query(ctx, `
-			SELECT entity_type, entity_id, vault_epoch, ciphertext, blob_ids,
-			       client_updated_at, deleted_at, origin_device_id, server_seq
-			FROM sync_entities
-			WHERE user_id = $1::uuid
-			  AND server_seq > $2::bigint
-			  AND server_seq <= $3::bigint
-			  AND origin_device_id <> $4::text
-			ORDER BY server_seq ASC
-			LIMIT $5::int
-		`, uid, afterSeq, highSeq, excludeDev, limit+1)
-	} else {
-		rows, err = tx.Query(ctx, `
-			SELECT entity_type, entity_id, vault_epoch, ciphertext, blob_ids,
-			       client_updated_at, deleted_at, origin_device_id, server_seq
-			FROM sync_entities
-			WHERE user_id = $1::uuid
-			  AND server_seq > $2::bigint
-			  AND server_seq <= $3::bigint
-			ORDER BY server_seq ASC
-			LIMIT $4::int
-		`, uid, afterSeq, highSeq, limit+1)
+	if afterSeq == 0 {
+		excludeDev = ""
 	}
+	rows, err := tx.Query(ctx, `
+		SELECT entity_type, entity_id, vault_epoch, ciphertext, blob_ids,
+		       client_updated_at, deleted_at, origin_device_id, server_seq
+		FROM sync_entities
+		WHERE user_id = $1::uuid AND server_seq > $2 AND server_seq <= $3
+		  AND ($4::text = '' OR origin_device_id <> $4)
+		  AND (NOT $5::boolean OR entity_type IN ('phrase_group', 'phrase_slot'))
+		ORDER BY server_seq ASC LIMIT $6`,
+		uid, afterSeq, highSeq, excludeDev, opts.Snapshot == syncproto.SnapshotPhrases, limit+1)
 	if err != nil {
 		return nil, fmt.Errorf("query sync_entities changes: %w", err)
 	}

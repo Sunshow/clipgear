@@ -1257,7 +1257,7 @@ func (r *MemoryRepo) PushEntities(
 	for _, it := range items {
 		ek := entityKey{entityType: it.EntityType, entityID: it.EntityID}
 		existing, found := entMap[ek]
-		if found && !lwwWins(it.ClientUpdatedAt, devID, existing.ClientUpdatedAt, existing.OriginDeviceID) {
+		if found && !pushWins(it, devID, existing.ClientUpdatedAt, existing.OriginDeviceID, existing.ServerSeq) {
 			conflicts = append(conflicts, cloneSyncEntity(*existing))
 			continue
 		}
@@ -1308,7 +1308,7 @@ func (r *MemoryRepo) PullChanges(
 	vaultEpoch int,
 	afterSeq int64,
 	limit int,
-	excludeDeviceID string,
+	opts syncproto.PullOptions,
 ) (*PullResult, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -1321,7 +1321,7 @@ func (r *MemoryRepo) PullChanges(
 		afterSeq = 0
 	}
 	limit = normalizePullLimit(limit)
-	excludeDev := strings.TrimSpace(excludeDeviceID)
+	excludeDev := strings.TrimSpace(opts.ExcludeDeviceID)
 
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -1344,7 +1344,7 @@ func (r *MemoryRepo) PullChanges(
 	}
 
 	minRetained := r.minRetainedSeq
-	if afterSeq > 0 && afterSeq < minRetained {
+	if opts.Snapshot == "" && afterSeq > 0 && afterSeq < minRetained {
 		return &PullResult{
 			Items:          []syncproto.SyncEntity{},
 			ResetRequired:  true,
@@ -1359,6 +1359,9 @@ func (r *MemoryRepo) PullChanges(
 	matched := make([]syncproto.SyncEntity, 0)
 	for _, ent := range entMap {
 		if ent.ServerSeq <= afterSeq || ent.ServerSeq > highSeq {
+			continue
+		}
+		if opts.Snapshot == syncproto.SnapshotPhrases && ent.EntityType != syncproto.EntityTypePhraseGroup && ent.EntityType != syncproto.EntityTypePhraseSlot {
 			continue
 		}
 		if filterSelf && ent.OriginDeviceID == excludeDev {

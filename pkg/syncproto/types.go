@@ -162,11 +162,13 @@ type PhraseGroupPayload struct {
 
 // PhraseSlotPayload 为 entity_type = "phrase_slot" 的加密前明文 JSON 载荷。
 type PhraseSlotPayload struct {
-	GroupID   string `json:"groupId"`
-	SlotNum   int    `json:"slotNum"`
-	Title     string `json:"title"`
-	Content   string `json:"content"`
-	CreatedAt int64  `json:"createdAt"`
+	EntryID         string `json:"entryId,omitempty"`
+	ReplacesEntryID string `json:"replacesEntryID,omitempty"`
+	GroupID         string `json:"groupId"`
+	SlotNum         int    `json:"slotNum"`
+	Title           string `json:"title"`
+	Content         string `json:"content"`
+	CreatedAt       int64  `json:"createdAt"`
 }
 
 // OSSpecificSettings 描述按操作系统（darwin / windows）隔离同步的快捷键与输入法配置。
@@ -348,13 +350,27 @@ type PresignDownloadResponse struct {
 
 // PushEntityItem 为客户端推送的单条加密实体或软删除墓碑。
 type PushEntityItem struct {
-	EntityType      string   `json:"entityType"`
-	EntityID        string   `json:"entityId"`
-	Ciphertext      []byte   `json:"ciphertext,omitempty"`
-	BlobIDs         []string `json:"blobIds,omitempty"`
-	ClientUpdatedAt int64    `json:"clientUpdatedAt"`
-	DeletedAt       *int64   `json:"deletedAt,omitempty"`
+	// For a phrase slot, return any unseen server version to the client before replacing it.
+	PhraseObservedSeq *int64   `json:"phraseObservedSeq,omitempty"`
+	EntityType        string   `json:"entityType"`
+	EntityID          string   `json:"entityId"`
+	Ciphertext        []byte   `json:"ciphertext,omitempty"`
+	BlobIDs           []string `json:"blobIds,omitempty"`
+	ClientUpdatedAt   int64    `json:"clientUpdatedAt"`
+	DeletedAt         *int64   `json:"deletedAt,omitempty"`
 }
+
+// PullOptions selects an incremental feed or a paginated scan of current entities.
+// Snapshot cursors enumerate live server rows even below the tombstone retention floor.
+type PullOptions struct {
+	ExcludeDeviceID string
+	Snapshot        string
+}
+
+const (
+	SnapshotAll     = "all"
+	SnapshotPhrases = "phrases"
+)
 
 // PushRequest 为 POST /api/v1/sync/push 请求体。
 type PushRequest struct {

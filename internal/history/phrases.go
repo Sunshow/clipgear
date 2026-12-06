@@ -68,8 +68,8 @@ func (s *DefaultService) DeletePhraseGroup(ctx context.Context, id string) error
 	return nil
 }
 
-func (s *DefaultService) UpsertPhraseSlot(ctx context.Context, groupID string, slotNum int, title, content string) (*model.PhraseSlot, error) {
-	slot, err := s.store.UpsertPhraseSlot(ctx, groupID, slotNum, title, content, time.Now().UnixMilli())
+func (s *DefaultService) UpsertPhraseSlot(ctx context.Context, groupID string, slotNum int, title, content string, observed ...model.PhraseSlot) (*model.PhraseSlot, error) {
+	slot, err := s.store.UpsertPhraseSlot(ctx, groupID, slotNum, title, content, time.Now().UnixMilli(), observed...)
 	if err != nil {
 		return nil, err
 	}
@@ -93,7 +93,7 @@ func (s *DefaultService) SwapPhraseSlots(ctx context.Context, groupID string, sl
 	return nil
 }
 
-func (s *DefaultService) SaveClipItemToPhraseSlot(ctx context.Context, itemID string, groupID string, slotNum int, title string) (*model.PhraseSlot, error) {
+func (s *DefaultService) SaveClipItemToPhraseSlot(ctx context.Context, itemID string, groupID string, slotNum int, title string, observed ...model.PhraseSlot) (*model.PhraseSlot, error) {
 	detail, _, err := s.store.GetItemByID(ctx, itemID)
 	if err != nil {
 		return nil, err
@@ -102,7 +102,7 @@ func (s *DefaultService) SaveClipItemToPhraseSlot(ctx context.Context, itemID st
 	if strings.TrimSpace(text) == "" {
 		return nil, errors.New("当前记录没有可存入快捷短语的文本内容")
 	}
-	return s.UpsertPhraseSlot(ctx, groupID, slotNum, title, text)
+	return s.UpsertPhraseSlot(ctx, groupID, slotNum, title, text, observed...)
 }
 
 type phraseRestore struct {

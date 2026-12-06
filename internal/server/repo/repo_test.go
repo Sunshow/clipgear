@@ -474,7 +474,7 @@ func runRepoComplianceSuite(t *testing.T, newRepo func(t *testing.T) repo.Reposi
 		var all []syncproto.SyncEntity
 		afterSeq := int64(0)
 		for {
-			page, err := r.PullChanges(ctx, user.ID, 1, afterSeq, 40, "")
+			page, err := r.PullChanges(ctx, user.ID, 1, afterSeq, 40, syncproto.PullOptions{})
 			if err != nil {
 				t.Fatalf("PullChanges page: %v", err)
 			}
@@ -596,14 +596,14 @@ func runRepoComplianceSuite(t *testing.T, newRepo func(t *testing.T) repo.Reposi
 		}
 
 		// Uninitialized vault must reject PullChanges with ErrVaultEpochMismatch.
-		if _, err := r.PullChanges(ctx, user.ID, 1, 0, 100, ""); !errors.Is(err, repo.ErrVaultEpochMismatch) {
+		if _, err := r.PullChanges(ctx, user.ID, 1, 0, 100, syncproto.PullOptions{}); !errors.Is(err, repo.ErrVaultEpochMismatch) {
 			t.Fatalf("expected ErrVaultEpochMismatch before vault init, got %v", err)
 		}
 
 		initTestVault(t, ctx, r, user.ID, nowMs)
 
 		// Wrong vaultEpoch must return ErrVaultEpochMismatch.
-		if _, err := r.PullChanges(ctx, user.ID, 2, 0, 100, ""); !errors.Is(err, repo.ErrVaultEpochMismatch) {
+		if _, err := r.PullChanges(ctx, user.ID, 2, 0, 100, syncproto.PullOptions{}); !errors.Is(err, repo.ErrVaultEpochMismatch) {
 			t.Fatalf("expected ErrVaultEpochMismatch for wrong epoch, got %v", err)
 		}
 
@@ -617,7 +617,7 @@ func runRepoComplianceSuite(t *testing.T, newRepo func(t *testing.T) repo.Reposi
 		}
 
 		// Initial full pull (after_seq = 0) for dev-a pulls up to resB.MaxSeq.
-		pullInit, err := r.PullChanges(ctx, user.ID, 1, 0, 100, "dev-a")
+		pullInit, err := r.PullChanges(ctx, user.ID, 1, 0, 100, syncproto.PullOptions{ExcludeDeviceID: "dev-a"})
 		if err != nil {
 			t.Fatalf("initial PullChanges: %v", err)
 		}
@@ -637,7 +637,7 @@ func runRepoComplianceSuite(t *testing.T, newRepo func(t *testing.T) repo.Reposi
 
 		// Incremental pull from dev-a (after_seq = resB.MaxSeq, excludeDeviceID = "dev-a"):
 		// Must return 0 items AND still advance NextSeq to snapshot high_seq (resA.MaxSeq)!
-		pullNoEcho, err := r.PullChanges(ctx, user.ID, 1, resB.MaxSeq, 100, "dev-a")
+		pullNoEcho, err := r.PullChanges(ctx, user.ID, 1, resB.MaxSeq, 100, syncproto.PullOptions{ExcludeDeviceID: "dev-a"})
 		if err != nil {
 			t.Fatalf("incremental PullChanges no-echo: %v", err)
 		}
@@ -652,7 +652,7 @@ func runRepoComplianceSuite(t *testing.T, newRepo func(t *testing.T) repo.Reposi
 		}
 
 		// Meanwhile full snapshot pull (after_seq = 0) MUST include all 5 items even if excludeDeviceID is passed.
-		pullSnapshot, err := r.PullChanges(ctx, user.ID, 1, 0, 100, "dev-a")
+		pullSnapshot, err := r.PullChanges(ctx, user.ID, 1, 0, 100, syncproto.PullOptions{ExcludeDeviceID: "dev-a"})
 		if err != nil {
 			t.Fatalf("full snapshot PullChanges: %v", err)
 		}
@@ -684,12 +684,60 @@ func runRepoComplianceSuite(t *testing.T, newRepo func(t *testing.T) repo.Reposi
 			t.Fatalf("expected MinRetainedSeq >= %d, got %d", resTomb.MaxSeq, gcRes.MinRetainedSeq)
 		}
 
-		stalePull, err := r.PullChanges(ctx, user.ID, 1, resB.MaxSeq, 100, "dev-a")
+		stalePull, err := r.PullChanges(ctx, user.ID, 1, resB.MaxSeq, 100, syncproto.PullOptions{ExcludeDeviceID: "dev-a"})
 		if err != nil {
 			t.Fatalf("stale PullChanges: %v", err)
 		}
 		if !stalePull.ResetRequired || stalePull.MinRetainedSeq < resTomb.MaxSeq {
 			t.Fatalf("expected ResetRequired=true with MinRetainedSeq>=%d, got %+v", resTomb.MaxSeq, stalePull)
+		}
+	})
+
+	t.Run("PhrasePreconditionAndSnapshotAcrossRetentionFloor", func(t *testing.T) {
+		ctx := t.Context()
+		r := newRepo(t)
+		now := time.Now().UnixMilli()
+		u, err := r.CreateUser(ctx, repo.CreateUserParams{ID: uuid.NewString(), Username: "phrases", PasswordHash: "hash", QuotaBytes: 1 << 20, NowMs: now})
+		if err != nil {
+			t.Fatal(err)
+		}
+		initTestVault(t, ctx, r, u.ID, now)
+		first := syncproto.PushEntityItem{EntityType: syncproto.EntityTypePhraseSlot, EntityID: "default:1", ClientUpdatedAt: 1, Ciphertext: []byte("A")}
+		group := syncproto.PushEntityItem{EntityType: syncproto.EntityTypePhraseGroup, EntityID: "default", ClientUpdatedAt: 1, Ciphertext: []byte("g")}
+		if _, err := r.PushEntities(ctx, u.ID, "A", 1, []syncproto.PushEntityItem{first, group}); err != nil {
+			t.Fatal(err)
+		}
+		unseen := int64(0)
+		second := first
+		second.ClientUpdatedAt, second.Ciphertext, second.PhraseObservedSeq = 2, []byte("B"), &unseen
+		denied, err := r.PushEntities(ctx, u.ID, "B", 1, []syncproto.PushEntityItem{second})
+		if err != nil || denied.MaxSeq != 0 || len(denied.Conflicts) != 1 || string(denied.Conflicts[0].Ciphertext) != "A" {
+			t.Fatalf("unseen A was overwritten: %+v %v", denied, err)
+		}
+		second.PhraseObservedSeq = &denied.Conflicts[0].ServerSeq
+		replaced, err := r.PushEntities(ctx, u.ID, "B", 1, []syncproto.PushEntityItem{second})
+		if err != nil || replaced.MaxSeq == 0 || len(replaced.Conflicts) != 0 {
+			t.Fatalf("retry: %+v %v", replaced, err)
+		}
+
+		old := int64(1)
+		if _, err := r.PushEntities(ctx, u.ID, "A", 1, []syncproto.PushEntityItem{
+			{EntityType: syncproto.EntityTypeClipItem, EntityID: "clip", ClientUpdatedAt: 3, Ciphertext: []byte("clip")},
+			{EntityType: syncproto.EntityTypeClipItem, EntityID: "deleted", DeletedAt: &old, ClientUpdatedAt: old},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.RunGarbageCollection(ctx, repo.GCParams{NowMs: now, TombstoneRetentionDays: 1}); err != nil {
+			t.Fatal(err)
+		}
+		opts := syncproto.PullOptions{Snapshot: syncproto.SnapshotPhrases}
+		page, err := r.PullChanges(ctx, u.ID, 1, 0, 1, opts)
+		if err != nil || !page.HasMore || len(page.Items) != 1 || page.Items[0].EntityID != "default" {
+			t.Fatalf("snapshot first page: %+v %v", page, err)
+		}
+		page, err = r.PullChanges(ctx, u.ID, 1, page.NextSeq, 1, opts)
+		if err != nil || page.ResetRequired || page.HasMore || len(page.Items) != 1 || string(page.Items[0].Ciphertext) != "B" {
+			t.Fatalf("snapshot second page: %+v %v", page, err)
 		}
 	})
 
@@ -907,7 +955,7 @@ func runRepoComplianceSuite(t *testing.T, newRepo func(t *testing.T) repo.Reposi
 		}
 
 		// Verify orphan collection_item is gone on full snapshot pull while alive-item-with-b1, col-1, and deleted-item remain.
-		snap, err := r.PullChanges(ctx, user.ID, 1, 0, 100, "")
+		snap, err := r.PullChanges(ctx, user.ID, 1, 0, 100, syncproto.PullOptions{})
 		if err != nil {
 			t.Fatalf("PullChanges after GC: %v", err)
 		}
@@ -934,7 +982,7 @@ func runRepoComplianceSuite(t *testing.T, newRepo func(t *testing.T) repo.Reposi
 		if err != nil || afterResetUser.UsedBytes != 0 {
 			t.Fatalf("expected UsedBytes=0 after ResetVault, got user=%+v err=%v", afterResetUser, err)
 		}
-		snapEpoch2, err := r.PullChanges(ctx, user.ID, 2, 0, 100, "")
+		snapEpoch2, err := r.PullChanges(ctx, user.ID, 2, 0, 100, syncproto.PullOptions{})
 		if err != nil {
 			t.Fatalf("PullChanges epoch 2: %v", err)
 		}
@@ -1025,7 +1073,7 @@ func runRepoComplianceSuite(t *testing.T, newRepo func(t *testing.T) repo.Reposi
 		inCipher[0] = 'X'
 		inBlobs[0] = "tampered"
 
-		pulled1, err := r.PullChanges(ctx, user.ID, 1, 0, 10, "")
+		pulled1, err := r.PullChanges(ctx, user.ID, 1, 0, 10, syncproto.PullOptions{})
 		if err != nil || len(pulled1.Items) != 1 {
 			t.Fatalf("PullChanges iso-1: %+v err=%v", pulled1, err)
 		}
@@ -1035,7 +1083,7 @@ func runRepoComplianceSuite(t *testing.T, newRepo func(t *testing.T) repo.Reposi
 		pulled1.Items[0].Ciphertext[0] = 'Z'
 		pulled1.Items[0].BlobIDs[0] = "mutated-out"
 
-		pulled2, err := r.PullChanges(ctx, user.ID, 1, 0, 10, "")
+		pulled2, err := r.PullChanges(ctx, user.ID, 1, 0, 10, syncproto.PullOptions{})
 		if err != nil || string(pulled2.Items[0].Ciphertext) != "immutable-payload" || pulled2.Items[0].BlobIDs[0] != bExp {
 			t.Fatalf("output mutation leaked into repo: %+v err=%v", pulled2, err)
 		}
@@ -1070,7 +1118,7 @@ func runRepoComplianceSuite(t *testing.T, newRepo func(t *testing.T) repo.Reposi
 				defer wg.Done()
 				var cur int64
 				for i := 0; i < 20; i++ {
-					res, err := r.PullChanges(ctx, user.ID, 1, cur, 15, "w-0")
+					res, err := r.PullChanges(ctx, user.ID, 1, cur, 15, syncproto.PullOptions{ExcludeDeviceID: "w-0"})
 					if err != nil {
 						errCh <- err
 						return

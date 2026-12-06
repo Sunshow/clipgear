@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 )
@@ -151,6 +152,8 @@ CREATE INDEX IF NOT EXISTS idx_phrase_groups_active
     ON phrase_groups(sort_order ASC, created_at ASC) WHERE deleted_at IS NULL;
 
 CREATE TABLE IF NOT EXISTS phrase_slots (
+    entry_id         TEXT NOT NULL DEFAULT '',
+    replaces_entry_id TEXT NOT NULL DEFAULT '',
     group_id         TEXT NOT NULL,
     slot_num         INTEGER NOT NULL CHECK (slot_num BETWEEN 1 AND 10),
     title            TEXT NOT NULL DEFAULT '',
@@ -175,7 +178,18 @@ func ensureSchemaMigrations(db *sql.DB) error {
 			return fmt.Errorf("alter collections add origin_device_id: %w", err)
 		}
 	}
-	return nil
+	for _, column := range [][2]string{{"entry_id", "TEXT NOT NULL DEFAULT ''"}, {"replaces_entry_id", "TEXT NOT NULL DEFAULT ''"}} {
+		exists, err := hasTableColumn(db, "phrase_slots", column[0])
+		if err != nil {
+			return err
+		}
+		if !exists {
+			if _, err := db.Exec("ALTER TABLE phrase_slots ADD COLUMN " + column[0] + " " + column[1]); err != nil {
+				return err
+			}
+		}
+	}
+	return migratePhraseSync(context.Background(), db)
 }
 
 func hasTableColumn(db *sql.DB, table, column string) (bool, error) {

@@ -29,7 +29,7 @@ const accessibilityTrusted = ref(true)
 const toastMessage = ref('')
 
 const previewSlotNum = ref<number | null>(null)
-const editingSlotNum = ref<number | null>(null)
+const editingSlot = ref<PhraseSlot | null>(null)
 const editTitle = ref('')
 const editContent = ref('')
 const editContentEl = ref<HTMLTextAreaElement | null>(null)
@@ -150,7 +150,7 @@ function loadPopupGroups() {
 function selectGroup(id: string) {
   groupMenu.value = null
   previewSlotNum.value = null
-  editingSlotNum.value = null
+  editingSlot.value = null
   rememberGroupId(id)
 }
 
@@ -168,7 +168,7 @@ function openSlotEditor(slotNum: number) {
   selectedSlotNum.value = slotNum
   previewSlotNum.value = null
   groupMenu.value = null
-  editingSlotNum.value = slotNum
+  editingSlot.value = { ...slot }
   editTitle.value = slot.title || ''
   editContent.value = slot.content || ''
   void nextTick(() => {
@@ -177,22 +177,16 @@ function openSlotEditor(slotNum: number) {
 }
 
 function closeSlotEditor() {
-  editingSlotNum.value = null
+  editingSlot.value = null
   editTitle.value = ''
   editContent.value = ''
 }
 
 async function saveSlotEditor() {
-  const grp = activeGroup.value
-  const slotNum = editingSlotNum.value
-  if (!grp || slotNum === null) return
-  const trimmedContent = editContent.value.trim()
+  const slot = editingSlot.value
+  if (!slot || !props.api.upsertPhraseSlot) return
   try {
-    if (!trimmedContent) {
-      await props.api.clearPhraseSlot?.(grp.id, slotNum)
-    } else {
-      await props.api.upsertPhraseSlot?.(grp.id, slotNum, editTitle.value.trim(), editContent.value)
-    }
+    await props.api.upsertPhraseSlot(slot, editTitle.value.trim(), editContent.value)
     closeSlotEditor()
     await refreshGroups()
   } catch (err) {
@@ -201,11 +195,10 @@ async function saveSlotEditor() {
 }
 
 async function clearCurrentEditingSlot() {
-  const grp = activeGroup.value
-  const slotNum = editingSlotNum.value
-  if (!grp || slotNum === null) return
+  const slot = editingSlot.value
+  if (!slot || !props.api.upsertPhraseSlot) return
   try {
-    await props.api.clearPhraseSlot?.(grp.id, slotNum)
+    await props.api.upsertPhraseSlot(slot, '', '')
     closeSlotEditor()
     await refreshGroups()
   } catch (err) {
@@ -231,7 +224,7 @@ async function triggerSend(slotNum: number, autoSubmit: boolean) {
       return
     }
     previewSlotNum.value = null
-    editingSlotNum.value = null
+    editingSlot.value = null
     await props.api.pastePhrase?.(grp.id, slotNum, autoSubmit)
   } catch (err) {
     reportError(err)
@@ -341,7 +334,7 @@ function onGlobalKeyDown(e: KeyboardEvent) {
   const isEnter = e.key === 'Enter' || (composing && (e.code === 'Enter' || e.code === 'NumpadEnter'))
   const textInput = e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement
   if (composing) {
-    if (textInput || editingSlotNum.value !== null || creatingGroup.value || renamingGroupId.value) return
+    if (textInput || editingSlot.value !== null || creatingGroup.value || renamingGroupId.value) return
     if (!isEnter && extractDigitSlotNum(e) === null) return
   }
 
@@ -369,7 +362,7 @@ function onGlobalKeyDown(e: KeyboardEvent) {
   }
 
   // 编辑槽位弹窗态
-  if (editingSlotNum.value !== null) {
+  if (editingSlot.value !== null) {
     if (e.key === 'Escape') {
       e.preventDefault()
       closeSlotEditor()
@@ -547,7 +540,7 @@ onMounted(async () => {
       if (activeGroup.value) pendingSend = null
       groupMenu.value = null
       previewSlotNum.value = null
-      editingSlotNum.value = null
+      editingSlot.value = null
       selectedSlotNum.value = 1
       if (typeof data?.accessibilityTrusted === 'boolean') {
         accessibilityTrusted.value = data.accessibilityTrusted
@@ -861,17 +854,17 @@ onUnmounted(() => {
 
     <!-- 槽位就地编辑遮罩 -->
     <div
-      v-if="editingSlotNum !== null"
+      v-if="editingSlot"
       data-testid="phrase-slot-editor"
       class="absolute inset-0 z-40 flex flex-col bg-white/97 dark:bg-neutral-900/97 backdrop-blur-md p-3.5"
     >
       <div class="flex items-center justify-between pb-2 border-b border-black/10 dark:border-white/10">
         <div class="text-xs font-semibold">
-          编辑槽位 [{{ formatKeycap(editingSlotNum) }}] · {{ activeGroup?.name }}
+          编辑槽位 [{{ formatKeycap(editingSlot.slotNum) }}] · {{ groups.find(g => g.id === editingSlot?.groupId)?.name }}
         </div>
         <div class="flex items-center gap-1.5">
           <button
-            v-if="normalizedSlots[editingSlotNum - 1]?.content.trim()"
+            v-if="editingSlot.content.trim()"
             type="button"
             data-testid="phrase-editor-clear"
             class="px-2 py-0.5 text-xs rounded text-red-600 hover:bg-red-500/10"

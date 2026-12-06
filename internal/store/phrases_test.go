@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"testing"
 
@@ -210,5 +211,90 @@ func TestPhraseAndUserSettings_RemoteLWWMerge(t *testing.T) {
 	}
 	if stored.ByOS["windows"].QuickPhraseShortcut != "Alt+Shift+P" || stored.ByOS["darwin"].QuickPhraseShortcut != "Shift+Super+J" {
 		t.Fatalf("expected both windows and darwin branches preserved, got %+v", stored.ByOS)
+	}
+}
+
+func TestPhraseSlotConflictReplayAndEditor(t *testing.T) {
+	ctx := t.Context()
+	st, err := store.OpenSQLiteStore(filepath.Join(t.TempDir(), "phrases.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	groups, err := st.ListPhraseGroups(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	empty := groups[0].Slots[0]
+	if err := st.BindSyncAccount(ctx, "https://example.test", "u", "user", "B", 1, 50); err != nil {
+		t.Fatal(err)
+	}
+	local, err := st.UpsertPhraseSlot(ctx, empty.GroupID, 1, "", "B's draft", 100, empty)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote := store.RemoteDecodedEntity{
+		EntityType: syncproto.EntityTypePhraseSlot, EntityID: "default:1", ClientUpdatedAt: 100, OriginDeviceID: "A",
+		PhraseSlot: &syncproto.PhraseSlotPayload{GroupID: "default", SlotNum: 1, Content: "A's independent entry", CreatedAt: 100, EntryID: "first-A"},
+	}
+	apply := func() {
+		t.Helper()
+		_, err := st.ApplyRemoteBatch(ctx, store.RemoteBatchInput{LocalDeviceID: "B", Entities: []store.RemoteDecodedEntity{remote}})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	apply() // equal timestamp, B wins the tie
+	apply()
+	groups, err = st.ListPhraseGroups(ctx)
+	if err != nil || len(groups) != 2 || groups[0].Slots[0].Content != local.Content || groups[1].Slots[0].Content != remote.PhraseSlot.Content {
+		t.Fatalf("expected one accessible copy: %+v %v", groups, err)
+	}
+	if err := st.DeletePhraseGroup(ctx, groups[1].ID, 101); err != nil {
+		t.Fatal(err)
+	}
+	apply()
+	groups, err = st.ListPhraseGroups(ctx)
+	if err != nil || len(groups) != 1 {
+		t.Fatalf("deleted recovery group returned: %+v %v", groups, err)
+	}
+
+	// A sequential edit of the winning phrase retains its identity even when
+	// the two devices' wall clocks and the previous update timestamp match.
+	cands, err := st.ListOutboxCandidates(ctx, 20, 110)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range cands {
+		if c.EntityID == remote.EntityID && c.PhraseSlotPayload != nil {
+			remote.PhraseSlot.EntryID = c.PhraseSlotPayload.EntryID
+		}
+	}
+	if remote.PhraseSlot.EntryID == "first-A" || remote.PhraseSlot.EntryID == "" {
+		t.Fatal("missing stable slot identity")
+	}
+	remote.OriginDeviceID = "Z"
+	remote.PhraseSlot.Content = "edit of B's draft"
+	apply()
+	for _, observed := range []model.PhraseSlot{empty, *local} {
+		_, err := st.UpsertPhraseSlot(ctx, empty.GroupID, 1, "", "stale editor", 130, observed)
+		if !errors.Is(err, store.ErrPhraseSlotChanged) {
+			t.Fatalf("stale save: %v", err)
+		}
+	}
+	groups, err = st.ListPhraseGroups(ctx)
+	if err != nil || len(groups) != 1 || groups[0].Slots[0].Content != remote.PhraseSlot.Content {
+		t.Fatalf("sequential edit: %+v %v", groups, err)
+	}
+	if err := st.ClearPhraseSlot(ctx, empty.GroupID, 1, 140); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpsertPhraseSlot(ctx, empty.GroupID, 1, "", "deliberate replacement", 150, empty); err != nil {
+		t.Fatal(err)
+	}
+	apply() // re-delivery of the version explicitly cleared must not archive it
+	groups, err = st.ListPhraseGroups(ctx)
+	if err != nil || len(groups) != 1 || groups[0].Slots[0].Content != "deliberate replacement" {
+		t.Fatalf("stale replay after clear: %+v %v", groups, err)
 	}
 }

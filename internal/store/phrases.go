@@ -13,6 +13,7 @@ import (
 )
 
 var (
+	ErrPhraseSlotChanged  = errors.New("该槽位已更改。请保留草稿，重新选择槽位后再保存。")
 	ErrInvalidPhraseSlot  = errors.New("phrase slot number must be between 1 and 10")
 	ErrPhraseGroupMissing = errors.New("phrase group not found")
 )
@@ -564,47 +565,36 @@ func upsertOrClearPhraseSlotTx(
 		return &model.PhraseSlot{GroupID: groupID, SlotNum: slotNum, UpdatedAt: nextTs}, nil
 	}
 
-	var prevCreated, prevUpdated int64
+	var entryID, replacesEntryID string
+	var createdAt, prevUpdated int64
+	var deleted sql.NullInt64
 	err := tx.QueryRowContext(ctx,
-		`SELECT created_at, updated_at FROM phrase_slots WHERE group_id = ? AND slot_num = ?`,
+		`SELECT entry_id, created_at, updated_at, replaces_entry_id, deleted_at FROM phrase_slots WHERE group_id = ? AND slot_num = ?`,
 		groupID, slotNum,
-	).Scan(&prevCreated, &prevUpdated)
-
-	nextTs := nowMs
-	createdAt := nowMs
-	if err == nil {
-		nextTs = monotonicNextTs(nowMs, prevUpdated)
-		if prevCreated > 0 {
-			createdAt = prevCreated
+	).Scan(&entryID, &createdAt, &prevUpdated, &replacesEntryID, &deleted)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	nextTs := monotonicNextTs(nowMs, prevUpdated)
+	if errors.Is(err, sql.ErrNoRows) || deleted.Valid {
+		if deleted.Valid {
+			replacesEntryID = phraseEntryKey(entryID, createdAt)
 		}
-		if bound && boundDeviceID != "" {
-			if _, updErr := tx.ExecContext(ctx, `
-				UPDATE phrase_slots
-				SET title = ?, content = ?, deleted_at = NULL, updated_at = ?, origin_device_id = ?
-				WHERE group_id = ? AND slot_num = ?`,
-				trimmedTitle, content, nextTs, boundDeviceID, groupID, slotNum,
-			); updErr != nil {
-				return nil, updErr
-			}
-		} else {
-			if _, updErr := tx.ExecContext(ctx, `
-				UPDATE phrase_slots
-				SET title = ?, content = ?, deleted_at = NULL, updated_at = ?
-				WHERE group_id = ? AND slot_num = ?`,
-				trimmedTitle, content, nextTs, groupID, slotNum,
-			); updErr != nil {
-				return nil, updErr
-			}
+		entryID, err = model.NewID()
+		if err != nil {
+			return nil, err
 		}
-	} else if errors.Is(err, sql.ErrNoRows) {
-		if _, insErr := tx.ExecContext(ctx, `
-			INSERT INTO phrase_slots(group_id, slot_num, title, content, created_at, updated_at, deleted_at, origin_device_id)
-			VALUES (?, ?, ?, ?, ?, ?, NULL, ?)`,
-			groupID, slotNum, trimmedTitle, content, createdAt, nextTs, boundDeviceID,
-		); insErr != nil {
-			return nil, insErr
-		}
-	} else {
+		createdAt = nextTs
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO phrase_slots(group_id, slot_num, entry_id, replaces_entry_id, title, content, created_at, updated_at, origin_device_id)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(group_id, slot_num) DO UPDATE SET
+			entry_id = excluded.entry_id, replaces_entry_id = excluded.replaces_entry_id, title = excluded.title, content = excluded.content,
+			created_at = excluded.created_at, updated_at = excluded.updated_at, deleted_at = NULL,
+			origin_device_id = COALESCE(NULLIF(excluded.origin_device_id, ''), phrase_slots.origin_device_id)`,
+		groupID, slotNum, entryID, replacesEntryID, trimmedTitle, content, createdAt, nextTs, boundDeviceID,
+	); err != nil {
 		return nil, err
 	}
 
@@ -622,7 +612,7 @@ func upsertOrClearPhraseSlotTx(
 	}, nil
 }
 
-func (s *SQLiteStore) UpsertPhraseSlot(ctx context.Context, groupID string, slotNum int, title, content string, nowMs int64) (*model.PhraseSlot, error) {
+func (s *SQLiteStore) UpsertPhraseSlot(ctx context.Context, groupID string, slotNum int, title, content string, nowMs int64, observed ...model.PhraseSlot) (*model.PhraseSlot, error) {
 	if slotNum < 1 || slotNum > model.PhraseSlotCount {
 		return nil, ErrInvalidPhraseSlot
 	}
@@ -645,6 +635,20 @@ func (s *SQLiteStore) UpsertPhraseSlot(ctx context.Context, groupID string, slot
 			return nil, ErrPhraseGroupMissing
 		}
 		return nil, err
+	}
+
+	if len(observed) > 0 {
+		current := model.PhraseSlot{GroupID: groupID, SlotNum: slotNum}
+		err := tx.QueryRowContext(ctx, `
+			SELECT title, content, updated_at FROM phrase_slots
+			WHERE group_id = ? AND slot_num = ? AND deleted_at IS NULL`, groupID, slotNum).
+			Scan(&current.Title, &current.Content, &current.UpdatedAt)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, err
+		}
+		if current != observed[0] {
+			return nil, ErrPhraseSlotChanged
+		}
 	}
 
 	bound, boundDeviceID, err := getSyncBoundDeviceTx(ctx, tx)

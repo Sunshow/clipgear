@@ -287,7 +287,7 @@ type Repository interface {
 
 	// 增量同步游标与快照拉取
 	PushEntities(ctx context.Context, userID, originDeviceID string, vaultEpoch int, items []syncproto.PushEntityItem) (*PushResult, error)
-	PullChanges(ctx context.Context, userID string, vaultEpoch int, afterSeq int64, limit int, excludeDeviceID string) (*PullResult, error)
+	PullChanges(ctx context.Context, userID string, vaultEpoch int, afterSeq int64, limit int, opts syncproto.PullOptions) (*PullResult, error)
 
 	// 后台孤儿回收与超期墓碑清理
 	RunGarbageCollection(ctx context.Context, p GCParams) (*GCResult, error)
@@ -381,6 +381,13 @@ func buildUploadS3Key(userID string, vaultEpoch int, kind, blobID string) string
 		blobID,
 		uuid.NewString(),
 	)
+}
+
+func pushWins(item syncproto.PushEntityItem, device string, updated int64, origin string, seq int64) bool {
+	if item.EntityType == syncproto.EntityTypePhraseSlot && item.PhraseObservedSeq != nil && *item.PhraseObservedSeq != seq {
+		return false
+	}
+	return lwwWins(item.ClientUpdatedAt, device, updated, origin)
 }
 
 func lwwWins(reqUpdatedAt int64, reqDeviceID string, existUpdatedAt int64, existDeviceID string) bool {

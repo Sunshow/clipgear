@@ -293,9 +293,12 @@ let savingPhraseModal = false
 async function submitSavePhraseModal() {
   const m = savePhraseModal.value
   if (savingPhraseModal || !m || !props.api.saveClipItemToPhraseSlot) return
+  const group = m.groups.find((g) => g.id === m.groupId)
+  const slot = group?.slots.find((s) => s.slotNum === m.slotNum)
+  if (!slot) return
   savingPhraseModal = true
   try {
-    await props.api.saveClipItemToPhraseSlot(m.item.id, m.groupId, m.slotNum, m.title.trim())
+    await props.api.saveClipItemToPhraseSlot(m.item.id, slot, m.title.trim())
     savePhraseModal.value = null
   } catch (err) {
     reportError(err)

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -475,7 +476,7 @@ func (e *Engine) runWorkerLoop(ctx context.Context) {
 
 func (e *Engine) isInitialSyncDone(ctx context.Context) bool {
 	b, err := e.store.GetSyncBinding(ctx)
-	return err == nil && b != nil && b.InitialSyncDone
+	return err == nil && b != nil && b.InitialSyncDone && b.PhraseReplayAfter == nil
 }
 
 // executeSyncCycle 在已持有 cycleMu 的前提下串行执行一次「先 Pull 后 Push」同步周期。
@@ -650,6 +651,57 @@ func pickNewerRelay(a, b *store.RelayCandidate) *store.RelayCandidate {
 	return a
 }
 
+func (e *Engine) pullSnapshotPage(ctx context.Context, sess sessionSnapshot, after int64, scope string) (*syncproto.PullResponse, error) {
+	if e.currentGen() != sess.gen {
+		return nil, context.Canceled
+	}
+	page, err := e.client.PullChanges(ctx, sess.gen, sess.vaultEpoch, after, syncproto.MaxPullLimit, syncproto.PullOptions{Snapshot: scope})
+	if err != nil {
+		return nil, err
+	}
+	if page.ResetRequired {
+		return nil, errors.New("同步服务无法继续读取历史快照，请更新同步服务后重试")
+	}
+	if page.HasMore && page.NextSeq <= after {
+		return nil, errors.New("snapshot cursor did not advance")
+	}
+	e.updateQuotaMetrics(sess.gen, page.UsedBytes, page.QuotaBytes)
+	return page, nil
+}
+
+func (e *Engine) replayPhrases(ctx context.Context, sess sessionSnapshot, after int64) error {
+	for {
+		page, err := e.pullSnapshotPage(ctx, sess, after, syncproto.SnapshotPhrases)
+		if err != nil {
+			return err
+		}
+		// Servers predating snapshot scopes can include unrelated history.
+		phrases := slices.DeleteFunc(page.Items, func(ent syncproto.SyncEntity) bool {
+			return ent.EntityType != syncproto.EntityTypePhraseGroup && ent.EntityType != syncproto.EntityTypePhraseSlot
+		})
+		decoded, err := decodeSyncEntities(sess, phrases)
+		if err != nil {
+			return err
+		}
+		batch, err := e.store.ApplyRemoteBatch(ctx, store.RemoteBatchInput{
+			LocalDeviceID: sess.deviceID, VaultEpoch: sess.vaultEpoch, Entities: decoded,
+		})
+		if err != nil {
+			return err
+		}
+		if batch.PhrasesChanged && e.events != nil {
+			e.events.Emit("phrases:changed", map[string]any{"reason": "synced"})
+		}
+		if !page.HasMore {
+			return e.store.SetPhraseReplayAfter(ctx, nil)
+		}
+		after = page.NextSeq
+		if err := e.store.SetPhraseReplayAfter(ctx, &after); err != nil {
+			return err
+		}
+	}
+}
+
 // runPull 执行增量快照拉取（after_seq > 0 携带 exclude_device_id 彻底消除自推回显）及 resetRequired 过期墓碑快照对账。
 func (e *Engine) runPull(ctx context.Context, sess sessionSnapshot) error {
 	binding, err := e.store.GetSyncBinding(ctx)
@@ -659,6 +711,11 @@ func (e *Engine) runPull(ctx context.Context, sess sessionSnapshot) error {
 	wasInitialSyncDone := binding.InitialSyncDone
 	prevLastSyncAt := binding.LastSyncAt
 	afterSeq := binding.LastPulledSeq
+	if binding.PhraseReplayAfter != nil {
+		if err := e.replayPhrases(ctx, sess, *binding.PhraseReplayAfter); err != nil {
+			return err
+		}
+	}
 
 	localLastCapturedAtMs, _ := e.store.MaxLocalDeviceCopiedAt(ctx, sess.deviceID)
 
@@ -683,7 +740,7 @@ func (e *Engine) runPull(ctx context.Context, sess sessionSnapshot) error {
 			excludeDev = sess.deviceID
 		}
 
-		resp, pullErr := e.client.PullChanges(ctx, sess.gen, sess.vaultEpoch, afterSeq, syncproto.DefaultPullLimit, excludeDev)
+		resp, pullErr := e.client.PullChanges(ctx, sess.gen, sess.vaultEpoch, afterSeq, syncproto.DefaultPullLimit, syncproto.PullOptions{ExcludeDeviceID: excludeDev})
 		if pullErr != nil {
 			return pullErr
 		}
@@ -807,11 +864,10 @@ func (e *Engine) runSnapshotReconciliation(
 		if ctx.Err() != nil || e.currentGen() != sess.gen {
 			return false, false, nil, nil, nil, nil, 0, context.Canceled
 		}
-		pageResp, pullErr := e.client.PullChanges(ctx, sess.gen, sess.vaultEpoch, afterSeq, syncproto.DefaultPullLimit, "")
+		pageResp, pullErr := e.pullSnapshotPage(ctx, sess, afterSeq, syncproto.SnapshotAll)
 		if pullErr != nil {
 			return false, false, nil, nil, nil, nil, 0, pullErr
 		}
-		e.updateQuotaMetrics(sess.gen, pageResp.UsedBytes, pageResp.QuotaBytes)
 
 		for _, ent := range pageResp.Items {
 			if ent.DeletedAt != nil {
@@ -861,6 +917,8 @@ func (e *Engine) runSnapshotReconciliation(
 
 		afterSeq = pageResp.NextSeq
 		if !pageResp.HasMore {
+			// The last surviving row may precede the retained tombstone cutoff.
+			afterSeq = max(afterSeq, pageResp.MinRetainedSeq)
 			break
 		}
 	}
@@ -1058,6 +1116,7 @@ func isPermanentMissingFormatBlobError(err error) bool {
 
 // runPush 读取本地 sync_outbox 候选，先去重上传关联加密 Blob，再批量推送实体（内联消解 conflicts 并对 ERR_MISSING_BLOB 单次自愈）。
 func (e *Engine) runPush(ctx context.Context, sess sessionSnapshot) (deferredThumb bool, err error) {
+	seenPhraseConflicts := make(map[string]int64)
 	for {
 		if ctx.Err() != nil || e.currentGen() != sess.gen {
 			return false, context.Canceled
@@ -1258,6 +1317,14 @@ func (e *Engine) runPush(ctx context.Context, sess sessionSnapshot) (deferredThu
 			break
 		}
 
+		for i := range pushItems {
+			item := &pushItems[i]
+			if item.EntityType == syncproto.EntityTypePhraseSlot {
+				// A shared cursor cannot prove that this particular slot was applied.
+				observed := seenPhraseConflicts[item.EntityID]
+				item.PhraseObservedSeq = &observed
+			}
+		}
 		if err := e.blobTransfer.EnsureBlobsUploaded(ctx, sess, uploadSpecs); err != nil {
 			return false, err
 		}
@@ -1299,6 +1366,9 @@ func (e *Engine) runPush(ctx context.Context, sess sessionSnapshot) (deferredThu
 		if len(pushResp.Conflicts) > 0 {
 			for _, cf := range pushResp.Conflicts {
 				conflictSet[cf.EntityType+"|"+cf.EntityID] = struct{}{}
+				if cf.EntityType == syncproto.EntityTypePhraseSlot {
+					seenPhraseConflicts[cf.EntityID] = cf.ServerSeq
+				}
 			}
 			decodedConflicts, decErr := decodeSyncEntities(sess, pushResp.Conflicts)
 			if decErr != nil {

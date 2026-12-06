@@ -22,7 +22,7 @@ const creatingGroup = ref(false)
 const renamingGroup = ref(false)
 const renameDraft = ref('')
 
-const editingSlotNum = ref<number | null>(null)
+const editingSlot = ref<PhraseSlot | null>(null)
 const editTitle = ref('')
 const editContent = ref('')
 
@@ -78,7 +78,7 @@ async function loadGroups() {
 function selectGroup(id: string) {
   activeGroupId.value = id
   renamingGroup.value = false
-  editingSlotNum.value = null
+  editingSlot.value = null
 }
 
 async function onCreateGroup() {
@@ -141,7 +141,7 @@ async function onDeleteActiveGroup() {
   try {
     await props.api.deletePhraseGroup(grp.id)
     activeGroupId.value = ''
-    editingSlotNum.value = null
+    editingSlot.value = null
     await loadGroups()
     emit('notice', '已删除短语分组')
   } catch (err) {
@@ -150,22 +150,17 @@ async function onDeleteActiveGroup() {
 }
 
 function startEditSlot(slot: PhraseSlot) {
-  editingSlotNum.value = slot.slotNum
+  editingSlot.value = { ...slot }
   editTitle.value = slot.title || ''
   editContent.value = slot.content || ''
 }
 
 async function onSaveSlot() {
-  const grp = activeGroup.value
-  const slotNum = editingSlotNum.value
-  if (!grp || slotNum === null) return
+  const slot = editingSlot.value
+  if (!slot || !props.api.upsertPhraseSlot) return
   try {
-    if (!editContent.value.trim()) {
-      await props.api.clearPhraseSlot?.(grp.id, slotNum)
-    } else {
-      await props.api.upsertPhraseSlot?.(grp.id, slotNum, editTitle.value.trim(), editContent.value)
-    }
-    editingSlotNum.value = null
+    await props.api.upsertPhraseSlot(slot, editTitle.value.trim(), editContent.value)
+    editingSlot.value = null
     await loadGroups()
     emit('notice', '已保存快捷短语')
   } catch (err) {
@@ -173,14 +168,10 @@ async function onSaveSlot() {
   }
 }
 
-async function onClearSlot(slotNum: number) {
-  const grp = activeGroup.value
-  if (!grp || !props.api.clearPhraseSlot) return
+async function onClearSlot(slot: PhraseSlot) {
+  if (!props.api.upsertPhraseSlot) return
   try {
-    await props.api.clearPhraseSlot(grp.id, slotNum)
-    if (editingSlotNum.value === slotNum) {
-      editingSlotNum.value = null
-    }
+    await props.api.upsertPhraseSlot(slot, '', '')
     await loadGroups()
   } catch (err) {
     emit('error', err)
@@ -193,9 +184,6 @@ async function onMoveSlot(slotNum: number, delta: -1 | 1) {
   if (!grp || target < 1 || target > 10 || !props.api.swapPhraseSlots) return
   try {
     await props.api.swapPhraseSlots(grp.id, slotNum, target)
-    if (editingSlotNum.value === slotNum) {
-      editingSlotNum.value = target
-    }
     await loadGroups()
   } catch (err) {
     emit('error', err)
@@ -353,14 +341,14 @@ onUnmounted(() => {
         :data-testid="`settings-slot-card-${slot.slotNum}`"
         class="p-2.5 rounded-xl border border-black/10 dark:border-white/10 bg-white dark:bg-neutral-800/60"
       >
-        <div v-if="editingSlotNum === slot.slotNum" class="space-y-2">
+        <div v-if="editingSlot?.groupId === slot.groupId && editingSlot.slotNum === slot.slotNum" class="space-y-2">
           <div class="flex items-center justify-between">
             <span class="font-semibold">槽位 [{{ formatKeycap(slot.slotNum) }}]</span>
             <div class="flex items-center gap-1.5">
               <button
                 type="button"
                 class="px-2.5 py-1 rounded-lg bg-neutral-200 dark:bg-neutral-700"
-                @click="editingSlotNum = null"
+                @click="editingSlot = null"
               >
                 取消
               </button>
@@ -449,7 +437,7 @@ onUnmounted(() => {
               type="button"
               :data-testid="`settings-slot-clear-${slot.slotNum}`"
               class="px-2 py-1 rounded text-red-600 hover:bg-red-500/10"
-              @click="onClearSlot(slot.slotNum)"
+              @click="onClearSlot(slot)"
             >
               清空
             </button>

@@ -210,17 +210,11 @@ function createPhrasesMockEnv() {
     deletePhraseGroup: vi.fn(async (id: string) => {
       groups = groups.filter((x) => x.id !== id)
     }),
-    upsertPhraseSlot: vi.fn(async (groupId: string, slotNum: number, title: string, content: string) => {
+    upsertPhraseSlot: vi.fn(async ({ groupId, slotNum }: PhraseSlot, title: string, content: string) => {
       const g = groups.find((x) => x.id === groupId)!
       const nextSlot: PhraseSlot = { groupId, slotNum, title, content, updatedAt: Date.now() }
       g.slots[slotNum - 1] = nextSlot
       return nextSlot
-    }),
-    clearPhraseSlot: vi.fn(async (groupId: string, slotNum: number) => {
-      const g = groups.find((x) => x.id === groupId)
-      if (g) {
-        g.slots[slotNum - 1] = { groupId, slotNum, title: '', content: '', updatedAt: Date.now() }
-      }
     }),
     swapPhraseSlots: vi.fn(async (groupId: string, slotA: number, slotB: number) => {
       const g = groups.find((x) => x.id === groupId)!
@@ -229,7 +223,7 @@ function createPhrasesMockEnv() {
       g.slots[slotA - 1] = { ...b, slotNum: slotA }
       g.slots[slotB - 1] = { ...a, slotNum: slotB }
     }),
-    saveClipItemToPhraseSlot: vi.fn(async (itemId: string, groupId: string, slotNum: number, title: string) => {
+    saveClipItemToPhraseSlot: vi.fn(async (itemId: string, { groupId, slotNum }: PhraseSlot, title: string) => {
       const g = groups.find((x) => x.id === groupId)!
       const nextSlot: PhraseSlot = {
         groupId,
@@ -346,9 +340,33 @@ describe('Quick Phrases HUD, Settings Panel, and Popup Integration', () => {
     await wrapper.find('[data-testid="phrase-editor-save"]').trigger('click')
     await flushPromises()
 
-    expect(api.upsertPhraseSlot).toHaveBeenCalledWith('grp-2', 2, '架构对齐', '先给出架构图再实现')
+    expect(api.upsertPhraseSlot).toHaveBeenCalledWith(expect.objectContaining({ groupId: 'grp-2', slotNum: 2, content: '' }), '架构对齐', '先给出架构图再实现')
     expect(wrapper.find('[data-testid="phrase-slot-2"]').text()).toContain('架构对齐')
 
+    wrapper.unmount()
+  })
+
+  it('keeps the draft and the originally displayed slot when sync updates an open editor', async () => {
+    const { api } = createPhrasesMockEnv()
+    let onChanged: (() => void) | undefined
+    vi.mocked(api.onEvent).mockImplementation((name, cb) => {
+      if (name === 'phrases:changed') onChanged = () => cb({})
+      return () => {}
+    })
+    const wrapper = mount(PhrasesView, { props: { api } })
+    await flushPromises()
+    const before = (await api.listPhraseGroups!())[0].slots[1]
+    await wrapper.get('[data-testid="phrase-slot-2"]').trigger('click')
+    await wrapper.get('[data-testid="phrase-editor-content"]').setValue('本机草稿')
+    await api.upsertPhraseSlot!(before, '', '另一台设备刚保存')
+    onChanged!()
+    await flushPromises()
+    vi.mocked(api.upsertPhraseSlot!).mockRejectedValueOnce(new Error('该槽位已更改'))
+    await wrapper.get('[data-testid="phrase-editor-save"]').trigger('click')
+    await flushPromises()
+    expect(api.upsertPhraseSlot).toHaveBeenLastCalledWith(before, '', '本机草稿')
+    expect((wrapper.get('[data-testid="phrase-editor-content"]').element as HTMLTextAreaElement).value).toBe('本机草稿')
+    expect(wrapper.text()).toContain('该槽位已更改')
     wrapper.unmount()
   })
 
@@ -428,7 +446,7 @@ describe('Quick Phrases HUD, Settings Panel, and Popup Integration', () => {
     await wrapper.find('[data-testid="save-phrase-confirm-btn"]').trigger('click')
     await flushPromises()
 
-    expect(api.saveClipItemToPhraseSlot).toHaveBeenCalledWith('clip-1', 'grp-1', 2, '先出方案')
+    expect(api.saveClipItemToPhraseSlot).toHaveBeenCalledWith('clip-1', expect.objectContaining({ groupId: 'grp-1', slotNum: 2, content: '' }), '先出方案')
     wrapper.unmount()
   })
 })

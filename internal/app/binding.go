@@ -352,6 +352,14 @@ func (b *ClipGearBinding) UpsertPhraseSlot(groupID string, slotNum int, title, c
 	return b.svc.UpsertPhraseSlot(context.Background(), groupID, slotNum, title, content)
 }
 
+func (b *ClipGearBinding) SaveEditedPhraseSlot(slot model.PhraseSlot, title, content string) (*model.PhraseSlot, error) {
+	return b.svc.UpsertPhraseSlot(context.Background(), slot.GroupID, slot.SlotNum, title, content, slot)
+}
+
+func (b *ClipGearBinding) SaveClipItemToEditedPhraseSlot(itemID string, slot model.PhraseSlot, title string) (*model.PhraseSlot, error) {
+	return b.svc.SaveClipItemToPhraseSlot(context.Background(), itemID, slot.GroupID, slot.SlotNum, title, slot)
+}
+
 func (b *ClipGearBinding) ClearPhraseSlot(groupID string, slotNum int) error {
 	return b.svc.ClearPhraseSlot(context.Background(), groupID, slotNum)
 }

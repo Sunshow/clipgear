@@ -49,6 +49,7 @@ type SyncBinding struct {
 	VaultEpoch         int
 	LastPulledSeq      int64
 	LastSyncAt         int64
+	PhraseReplayAfter  *int64
 	InitialSyncDone    bool
 }
 
@@ -146,7 +147,7 @@ type Store interface {
 	RenamePhraseGroup(ctx context.Context, id, name string, nowMs int64) error
 	ReorderPhraseGroups(ctx context.Context, orderedIDs []string, nowMs int64) error
 	DeletePhraseGroup(ctx context.Context, id string, nowMs int64) error
-	UpsertPhraseSlot(ctx context.Context, groupID string, slotNum int, title, content string, nowMs int64) (*model.PhraseSlot, error)
+	UpsertPhraseSlot(ctx context.Context, groupID string, slotNum int, title, content string, nowMs int64, observed ...model.PhraseSlot) (*model.PhraseSlot, error)
 	ClearPhraseSlot(ctx context.Context, groupID string, slotNum int, nowMs int64) error
 	SwapPhraseSlots(ctx context.Context, groupID string, slotA, slotB int, nowMs int64) error
 
@@ -159,6 +160,7 @@ type Store interface {
 	ClearSyncBinding(ctx context.Context) error
 	ResetLocalDataForAccountSwitch(ctx context.Context) error
 	ResetForNewVaultEpoch(ctx context.Context, newEpoch int, nowMs int64) error
+	SetPhraseReplayAfter(ctx context.Context, after *int64) error
 	SetSyncCursor(ctx context.Context, pulledSeq int64, syncAtMs int64, initialDone bool) error
 	MaxLocalDeviceCopiedAt(ctx context.Context, localDeviceID string) (int64, error)
 	CountOutbox(ctx context.Context) (int64, error)

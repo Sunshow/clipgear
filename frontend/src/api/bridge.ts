@@ -100,18 +100,11 @@ export interface BackendAPI {
   renamePhraseGroup?(id: string, name: string): Promise<void>
   reorderPhraseGroups?(orderedIds: string[]): Promise<void>
   deletePhraseGroup?(id: string): Promise<void>
-  upsertPhraseSlot?(
-    groupId: string,
-    slotNum: number,
-    title: string,
-    content: string,
-  ): Promise<PhraseSlot>
-  clearPhraseSlot?(groupId: string, slotNum: number): Promise<void>
+  upsertPhraseSlot?(slot: PhraseSlot, title: string, content: string): Promise<PhraseSlot>
   swapPhraseSlots?(groupId: string, slotA: number, slotB: number): Promise<void>
   saveClipItemToPhraseSlot?(
     itemId: string,
-    groupId: string,
-    slotNum: number,
+    slot: PhraseSlot,
     title: string,
   ): Promise<PhraseSlot>
   pastePhrase?(groupId: string, slotNum: number, autoSubmit: boolean): Promise<void>
@@ -197,14 +190,12 @@ export const defaultBackendAPI: BackendAPI = {
   reorderPhraseGroups: (orderedIds) =>
     Call.ByName(BINDING_PREFIX + 'ReorderPhraseGroups', orderedIds),
   deletePhraseGroup: (id) => Call.ByName(BINDING_PREFIX + 'DeletePhraseGroup', id),
-  upsertPhraseSlot: (groupId, slotNum, title, content) =>
-    Call.ByName(BINDING_PREFIX + 'UpsertPhraseSlot', groupId, slotNum, title, content),
-  clearPhraseSlot: (groupId, slotNum) =>
-    Call.ByName(BINDING_PREFIX + 'ClearPhraseSlot', groupId, slotNum),
+  upsertPhraseSlot: (slot, title, content) =>
+    Call.ByName(BINDING_PREFIX + 'SaveEditedPhraseSlot', slot, title, content),
   swapPhraseSlots: (groupId, slotA, slotB) =>
     Call.ByName(BINDING_PREFIX + 'SwapPhraseSlots', groupId, slotA, slotB),
-  saveClipItemToPhraseSlot: (itemId, groupId, slotNum, title) =>
-    Call.ByName(BINDING_PREFIX + 'SaveClipItemToPhraseSlot', itemId, groupId, slotNum, title),
+  saveClipItemToPhraseSlot: (itemId, slot, title) =>
+    Call.ByName(BINDING_PREFIX + 'SaveClipItemToEditedPhraseSlot', itemId, slot, title),
   pastePhrase: (groupId, slotNum, autoSubmit) =>
     Call.ByName(BINDING_PREFIX + 'PastePhrase', groupId, slotNum, autoSubmit),
   onEvent: (name, cb) => Events.On(name, (ev: any) => cb(ev?.data ?? ev)),
