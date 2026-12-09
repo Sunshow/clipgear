@@ -49,11 +49,42 @@ func (a *Adapter) RequestScreenCapturePermission() bool {
 		}
 	}
 
-	if C.cg_request_screen_capture_permission() != 0 {
-		return true
+	return C.cg_request_screen_capture_permission() != 0
+}
+
+func (a *Adapter) ResetScreenCapturePermission() error {
+	var cID *C.char
+	var cPath *C.char
+	C.cg_current_app_bundle(&cID, &cPath)
+	if cID != nil {
+		defer C.free(unsafe.Pointer(cID))
 	}
-	C.cg_open_screen_capture_settings()
-	return false
+	if cPath != nil {
+		defer C.free(unsafe.Pointer(cPath))
+	}
+
+	bundleID := strings.TrimSpace(C.GoString(cID))
+	bundlePath := strings.TrimSpace(C.GoString(cPath))
+	if bundleID == "" || bundlePath == "" {
+		return nil
+	}
+
+	// 1. 优先将当前正在运行的 .app 包强制刷新至 LaunchServices（消除旧目录或未卸载 DMG 卷的注册干扰）
+	if _, err := os.Stat(lsregisterBin); err == nil {
+		ctxLS, cancelLS := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = exec.CommandContext(ctxLS, lsregisterBin, "-f", bundlePath).Run()
+		cancelLS()
+	}
+
+	// 2. 清理同 Bundle ID 残留的旧签名（如更换开发者证书或早期 Ad-hoc 签名版）失效 TCC 屏幕录制记录
+	ctxTCC, cancelTCC := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancelTCC()
+	err := exec.CommandContext(ctxTCC, tccutilBin, "reset", "ScreenCapture", bundleID).Run()
+	if err == nil {
+		// 留出短暂窗口让 tccd 同步移除旧 csreq 记录，随后再由 CGRequestScreenCaptureAccess 注册新签名条目
+		time.Sleep(150 * time.Millisecond)
+	}
+	return err
 }
 
 func (a *Adapter) OpenScreenCaptureSettings() error {

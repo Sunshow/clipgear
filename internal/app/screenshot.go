@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	stdsync "sync"
+	"sync/atomic"
 
 	"clipgear/internal/capture"
 	"clipgear/internal/config"
@@ -46,8 +47,13 @@ type ScreenshotManager struct {
 	clipboard platform.ClipboardProvider
 	svc       history.Service
 
-	mu     stdsync.Mutex
-	active *screenshotSession
+	mu            stdsync.Mutex
+	active        *screenshotSession
+	permResetDone atomic.Bool
+}
+
+type screenCaptureResetter interface {
+	ResetScreenCapturePermission() error
 }
 
 func NewScreenshotManager(
@@ -123,6 +129,14 @@ func (m *ScreenshotManager) RequestPermission() bool {
 	}
 	if m.capturer.IsScreenCaptureTrusted() {
 		return true
+	}
+	// macOS 屏幕录制授权勾选后需重启进程 CGPreflightScreenCaptureAccess 才会变为 true；
+	// 同一进程生命周期内仅在首次请求授权时执行一次 TCC 重置以清理旧证书残留 csreq，
+	// 避免用户勾选授权后、重启前再次触发请求时误清刚刚授予的权限。
+	if resetter, ok := m.capturer.(screenCaptureResetter); ok {
+		if m.permResetDone.CompareAndSwap(false, true) {
+			_ = resetter.ResetScreenCapturePermission()
+		}
 	}
 	if m.capturer.RequestScreenCapturePermission() {
 		return true

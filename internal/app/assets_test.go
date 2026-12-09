@@ -437,6 +437,8 @@ type launchErrPlatform struct {
 	launchErr       error
 	openedAXSetting int
 	resetAXCount    int
+	openedSCSetting int
+	resetSCCount    int
 }
 
 func (p *launchErrPlatform) SetLaunchAtLogin(_ bool) error {
@@ -450,6 +452,16 @@ func (p *launchErrPlatform) OpenAccessibilitySettings() error {
 
 func (p *launchErrPlatform) ResetAccessibilityPermission() error {
 	p.resetAXCount++
+	return nil
+}
+
+func (p *launchErrPlatform) OpenScreenCaptureSettings() error {
+	p.openedSCSetting++
+	return nil
+}
+
+func (p *launchErrPlatform) ResetScreenCapturePermission() error {
+	p.resetSCCount++
 	return nil
 }
 
@@ -616,6 +628,22 @@ func TestClipGearBinding_FacadeWorkflows_AndConfigGuards(t *testing.T) {
 	plat.SetAccessibilityTrusted(true)
 	if !binding.RequestAccessibilityPermission() || plat.resetAXCount != 1 || plat.openedAXSetting != 1 {
 		t.Fatalf("expected already-trusted RequestAccessibilityPermission to skip reset and settings, got reset=%d opened=%d", plat.resetAXCount, plat.openedAXSetting)
+	}
+
+	// 屏幕录制授权自愈：未授权时首次请求自动执行一次 TCC 重置清理旧证书残留；同一进程内重复请求不再重复重置，防止误清重启前刚勾选的授权
+	plat.SetScreenCaptureTrusted(false)
+	if binding.GetScreenCaptureStatus() {
+		t.Fatal("expected screen capture status false")
+	}
+	if binding.RequestScreenCapturePermission() || plat.resetSCCount != 1 || plat.openedSCSetting != 1 {
+		t.Fatalf("expected 1st RequestScreenCapturePermission false with resetSCCount=1 openedSCSetting=1, got reset=%d opened=%d", plat.resetSCCount, plat.openedSCSetting)
+	}
+	if binding.RequestScreenCapturePermission() || plat.resetSCCount != 1 || plat.openedSCSetting != 2 {
+		t.Fatalf("expected 2nd in-process RequestScreenCapturePermission to skip duplicate TCC reset (resetSCCount=1, openedSCSetting=2), got reset=%d opened=%d", plat.resetSCCount, plat.openedSCSetting)
+	}
+	plat.SetScreenCaptureTrusted(true)
+	if !binding.RequestScreenCapturePermission() || plat.resetSCCount != 1 || plat.openedSCSetting != 2 {
+		t.Fatalf("expected already-trusted RequestScreenCapturePermission to skip reset and settings, got reset=%d opened=%d", plat.resetSCCount, plat.openedSCSetting)
 	}
 
 	// 统计、最近来源应用、压测与清理

@@ -1319,7 +1319,7 @@ func (d *DesktopApp) StartScreenshot(fromUI bool) {
 		defer d.screenshotStarting.Store(false)
 
 		if !d.screenshotMgr.IsTrusted() {
-			msg := "请先在系统设置中授予屏幕录制权限（首次授权后需重启 ClipGear 生效）"
+			msg := "请点击「前往授权」开启屏幕录制权限（勾选后需重启 ClipGear 生效）"
 			if d.wailsApp != nil {
 				application.InvokeAsync(func() {
 					d.OpenSettingsTab("general")
@@ -1482,7 +1482,7 @@ func (d *DesktopApp) StartColorPicker(fromUI bool) {
 		defer d.colorPickerStarting.Store(false)
 
 		if !d.screenshotMgr.IsTrusted() {
-			msg := "请先在系统设置中授予屏幕录制权限（首次授权后需重启 ClipGear 生效）"
+			msg := "请点击「前往授权」开启屏幕录制权限（勾选后需重启 ClipGear 生效）"
 			if d.wailsApp != nil {
 				application.InvokeAsync(func() {
 					d.OpenSettingsTab("general")
