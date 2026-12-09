@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: '手动构建版本号（例如 0.5.7-rc.1）'
+        description: '手动构建版本号（例如 0.6.0-rc.1）'
         required: false
-        default: '0.5.7-dev'
+        default: '0.6.0-dev'
       platform:
         description: '目标构建平台（仅打 Windows 包可选 windows）'
         required: false
