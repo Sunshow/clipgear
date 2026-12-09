@@ -1014,6 +1014,145 @@ describe('PopupView keyboard interactions', () => {
 
     wrapper.unmount()
   })
+
+  it('keeps scrollTop at 0 on background copies when at top, preserves browsing position within 3-minute TTL with jump-to-latest pill, and resets to All/top after 3 minutes', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-10T07:00:00Z'))
+    try {
+      const eventHandlers = new Map<string, (data: any) => void>()
+      const makeClip = (id: string, snippet: string, isPinned = false): ClipItemSummary => ({
+        id,
+        primaryType: 'text',
+        snippet,
+        truncated: false,
+        charCount: snippet.length,
+        byteSize: snippet.length,
+        previewMeta: '{}',
+        sourceAppId: 'com.apple.Notes',
+        sourceAppName: 'Notes',
+        isPinned,
+        collectionIds: [],
+        copyCount: 1,
+        lastCopiedAt: Date.now(),
+      })
+
+      let liveItems: ClipItemSummary[] = [
+        makeClip('base-1', 'initial item 1', true),
+        makeClip('base-2', 'initial item 2', false),
+        makeClip('base-3', 'initial item 3 target', true),
+        makeClip('base-4', 'initial item 4', false),
+      ]
+
+      const api = createMockAPI(liveItems)
+      api.listItems = vi.fn(async (q) => {
+        let filtered = [...liveItems]
+        if (q.filter === 'pinned') {
+          filtered = filtered.filter((i) => i.isPinned)
+        }
+        if (q.keyword) {
+          filtered = filtered.filter((i) =>
+            i.snippet.toLowerCase().includes(q.keyword!.toLowerCase()),
+          )
+        }
+        return {
+          items: filtered,
+          nextCursor: '',
+          hasMore: false,
+          totalCount: filtered.length,
+        }
+      })
+      api.onEvent = vi.fn((name: string, cb: (data: any) => void) => {
+        eventHandlers.set(name, cb)
+        return () => eventHandlers.delete(name)
+      })
+
+      const wrapper = mount(PopupView, { props: { api }, attachTo: document.body })
+      await flushPromises()
+
+      const scroller = wrapper.find('.overflow-y-auto').element as HTMLElement
+      expect(scroller.scrollTop).toBe(0)
+
+      // 1. 默认首项顶部状态下收起弹窗，后台连续新复制 2 条记录：scrollTop 绝不向下漂移，唤出即选中最新第 1 条
+      eventHandlers.get('popup:hidden')?.(null)
+      liveItems = [makeClip('bg-1', 'background copy 1'), ...liveItems]
+      eventHandlers.get('clip:changed')?.({ reason: 'ingested', itemId: 'bg-1' })
+      await flushPromises()
+      liveItems = [makeClip('bg-2', 'background copy 2'), ...liveItems]
+      eventHandlers.get('clip:changed')?.({ reason: 'ingested', itemId: 'bg-2' })
+      await flushPromises()
+
+      expect(scroller.scrollTop).toBe(0)
+      eventHandlers.get('popup:shown')?.({ accessibilityTrusted: true })
+      await flushPromises()
+      expect(scroller.scrollTop).toBe(0)
+      expect(wrapper.find('[data-testid="popup-jump-latest-btn"]').exists()).toBe(false)
+
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }))
+      await flushPromises()
+      expect(api.pasteItem).toHaveBeenLastCalledWith('bg-2', 'original')
+
+      // 2. 用户手动下移选中 base-2 后收起，2 分钟内（< 3 分钟 TTL）外部新复制 bg-3 再唤出：
+      // 应保持选中 base-2 不跳回顶部，同时浮现「↑ 有新复制 · 回到最新」胶囊，点击一键回顶
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown' }))
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown' }))
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown' }))
+      await flushPromises()
+      eventHandlers.get('popup:hidden')?.(null)
+
+      vi.advanceTimersByTime(120_000) // 2 分钟（未满 3 分钟）
+      liveItems = [makeClip('bg-3', 'fresh external copy while browsing'), ...liveItems]
+      eventHandlers.get('clip:changed')?.({ reason: 'ingested', itemId: 'bg-3' })
+      await flushPromises()
+
+      eventHandlers.get('popup:shown')?.({ accessibilityTrusted: true })
+      await flushPromises()
+
+      // 外部头部插入 1 条后，原先选中的 base-2 索引自动顺延补偿，按 Enter 仍准确粘贴 base-2
+      const jumpBtn = wrapper.find('[data-testid="popup-jump-latest-btn"]')
+      expect(jumpBtn.exists()).toBe(true)
+      expect(jumpBtn.text()).toContain('↑ 有新复制 · 回到最新')
+
+      // 点击胶囊按钮：立即回到「全部」最新第 1 条 (bg-3)，胶囊消失
+      await jumpBtn.trigger('click')
+      await flushPromises()
+      expect(wrapper.find('[data-testid="popup-jump-latest-btn"]').exists()).toBe(false)
+      expect(scroller.scrollTop).toBe(0)
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }))
+      await flushPromises()
+      expect(api.pasteItem).toHaveBeenLastCalledWith('bg-3', 'original')
+
+      // 3. 用户切换到「📌」分类并输入搜索词 target、滚动列表后收起；超过 3 分钟再唤出时自动清空搜索词并归位到「全部」最顶部
+      const pinnedTab = wrapper.findAll('button').find((b) => b.text() === '📌')!
+      await pinnedTab.trigger('click')
+      await flushPromises()
+      const searchInput = wrapper.find('input[type="text"]')
+      await searchInput.setValue('target')
+      vi.advanceTimersByTime(150)
+      await flushPromises()
+      scroller.scrollTop = 260
+      scroller.dispatchEvent(new Event('scroll'))
+      eventHandlers.get('popup:hidden')?.(null)
+
+      // 经过 3 分 10 秒（超过 3 分钟 TTL）
+      vi.advanceTimersByTime(190_000)
+      liveItems = [makeClip('bg-4', 'newest clip after idle'), ...liveItems]
+      eventHandlers.get('popup:shown')?.({ accessibilityTrusted: true })
+      await flushPromises()
+
+      expect((searchInput.element as HTMLInputElement).value).toBe('')
+      expect(api.listItems).toHaveBeenLastCalledWith(
+        expect.objectContaining({ filter: 'all', keyword: '', collectionId: undefined }),
+      )
+      expect(scroller.scrollTop).toBe(0)
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }))
+      await flushPromises()
+      expect(api.pasteItem).toHaveBeenLastCalledWith('bg-4', 'original')
+
+      wrapper.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })
 
 describe('QuickPreviewModal specialized types', () => {

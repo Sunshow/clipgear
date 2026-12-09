@@ -55,6 +55,7 @@ type DesktopApp struct {
 	onShutdown    func()
 	unsubCfg      func()
 	quitWails     func()
+	preShowPopupFn       func()
 	emitFn               func(eventName string, payload any)
 	setPopupPosFn        func(x, y int)
 	setScratchpadPosFn   func(x, y int)
@@ -102,6 +103,7 @@ type DesktopApp struct {
 	scratchpadPosSaveTimer       *time.Timer
 	scratchpadUserDragArmed      bool
 	contextMenuOpen              atomic.Bool
+	popupShown                   atomic.Bool
 	scratchpadPinned             atomic.Bool
 	scratchpadMoving             atomic.Bool
 	suppressBlurUntil            atomic.Int64
@@ -126,6 +128,12 @@ func (d *DesktopApp) SetSyncController(ctrl sync.Controller) {
 	if binding != nil {
 		binding.SetSyncController(ctrl)
 	}
+}
+
+func (d *DesktopApp) SetPreShowPopupHook(fn func()) {
+	d.mu.Lock()
+	d.preShowPopupFn = fn
+	d.mu.Unlock()
 }
 
 func formatUpdateMenuLabel(st model.UpdateStatus) string {
@@ -1701,7 +1709,20 @@ func (d *DesktopApp) isPhrasesPopupVisible() bool {
 	return d.phrasesWin.IsVisible()
 }
 
+func (d *DesktopApp) emitPopupHiddenIfShown() {
+	if d.popupShown.Swap(false) {
+		d.Emit("popup:hidden", nil)
+	}
+}
+
 func (d *DesktopApp) showPopupInternal(fromTrayClick bool) {
+	d.mu.Lock()
+	preShow := d.preShowPopupFn
+	d.mu.Unlock()
+	if preShow != nil {
+		preShow()
+	}
+
 	d.lastBlurHideAt.Store(0)
 	d.contextMenuOpen.Store(false)
 	if d.phrasesWin != nil && d.isPhrasesPopupVisible() {
@@ -1790,6 +1811,7 @@ func (d *DesktopApp) showPopupInternal(fromTrayClick bool) {
 			d.mu.Unlock()
 		}
 	}
+	d.popupShown.Store(true)
 	d.Emit("popup:shown", map[string]any{
 		"accessibilityTrusted": d.winInt.IsAccessibilityTrusted(false),
 	})
@@ -1820,6 +1842,7 @@ func (d *DesktopApp) hidePopupOnBlur() {
 	if !d.isPhrasesPopupVisible() {
 		d.restorePopupInputSource()
 	}
+	d.emitPopupHiddenIfShown()
 }
 
 func (d *DesktopApp) HidePopup() {
@@ -1831,6 +1854,7 @@ func (d *DesktopApp) HidePopup() {
 	if !d.isPhrasesPopupVisible() {
 		d.restorePopupInputSource()
 	}
+	d.emitPopupHiddenIfShown()
 }
 
 func (d *DesktopApp) TogglePhrasesPopup() {
@@ -1850,6 +1874,7 @@ func (d *DesktopApp) ShowPhrasesPopup() {
 		d.contextMenuOpen.Store(false)
 		d.popupWin.Hide()
 		d.restorePopupInputSource()
+		d.emitPopupHiddenIfShown()
 	} else {
 		_ = d.winInt.CapturePreviousApp(model.AppBundleID)
 	}
@@ -2217,6 +2242,7 @@ func (d *DesktopApp) ShowScratchpadPopup() {
 		d.contextMenuOpen.Store(false)
 		d.popupWin.Hide()
 		d.restorePopupInputSource()
+		d.emitPopupHiddenIfShown()
 	}
 	if d.phrasesWin != nil && d.isPhrasesPopupVisible() {
 		d.suppressPhrasesBlurUntil.Store(time.Now().Add(200 * time.Millisecond).UnixMilli())

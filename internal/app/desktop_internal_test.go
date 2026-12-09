@@ -736,3 +736,42 @@ func TestDesktopApp_ScratchpadDragPinPositionPersistenceAndScreenClamp(t *testin
 		t.Fatalf("ShowScratchpadPopup() after switching to center = (%d, %d), want (526, 210)", curX, curY)
 	}
 }
+
+func TestDesktopApp_PreShowPopupHookAndIdempotentPopupHiddenEvent(t *testing.T) {
+	cfgMgr, err := config.NewFileManager(t.TempDir() + "/config.json")
+	if err != nil {
+		t.Fatalf("NewFileManager() error = %v", err)
+	}
+	mockPlat := platform.NewMockPlatform()
+
+	var eventsLog []string
+	d := &DesktopApp{
+		cfgMgr: cfgMgr,
+		winInt: mockPlat,
+		emitFn: func(eventName string, _ any) {
+			eventsLog = append(eventsLog, eventName)
+		},
+	}
+	d.SetPreShowPopupHook(func() {
+		eventsLog = append(eventsLog, "hook:pre_show_flush")
+	})
+
+	// 未曾展示过主窗口时调用 HidePopup 不误发 popup:hidden
+	d.HidePopup()
+	if len(eventsLog) != 0 {
+		t.Fatalf("expected no events on HidePopup before ShowPopup, got %v", eventsLog)
+	}
+
+	// ShowPopup 先执行 preShow 剪贴板即时冲洗钩子，再发送 popup:shown
+	d.ShowPopup()
+	if len(eventsLog) != 2 || eventsLog[0] != "hook:pre_show_flush" || eventsLog[1] != "popup:shown" {
+		t.Fatalf("unexpected ShowPopup event order: %v", eventsLog)
+	}
+
+	// HidePopup 紧跟 hidePopupOnBlur：仅广播一次 popup:hidden
+	d.HidePopup()
+	d.hidePopupOnBlur()
+	if len(eventsLog) != 3 || eventsLog[2] != "popup:hidden" {
+		t.Fatalf("expected exactly one popup:hidden after HidePopup + blur, got %v", eventsLog)
+	}
+}

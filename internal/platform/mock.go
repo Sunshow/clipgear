@@ -52,6 +52,8 @@ type MockPlatform struct {
 	SetPreventSleepErr         error
 	StartWindowDragCalls       int
 	LastDraggedWindowPtr       uintptr
+	PollClipboardNowCalls      int
+	OnPollClipboardNow         func()
 }
 
 var (
@@ -201,6 +203,16 @@ func (m *MockPlatform) StartWindowDrag(nw uintptr) error {
 	m.StartWindowDragCalls++
 	m.LastDraggedWindowPtr = nw
 	return nil
+}
+
+func (m *MockPlatform) PollClipboardNow() {
+	m.mu.Lock()
+	m.PollClipboardNowCalls++
+	hook := m.OnPollClipboardNow
+	m.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 }
 func (m *MockPlatform) SetSettingsWindowOpen(_ uintptr, open bool) error {
 	m.mu.Lock()

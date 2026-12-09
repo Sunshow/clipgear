@@ -227,7 +227,7 @@ function openContextMenu(payload: { item: ClipItemSummary; x: number; y: number 
     if (state.selectedCount.value > 1 && state.isItemSelected(payload.item.id)) {
       state.selectedIndex.value = idx
     } else {
-      state.selectSingle(idx)
+      state.selectByUser(idx)
     }
   }
   const wasOpen = Boolean(contextMenu.value)
@@ -248,7 +248,13 @@ function onCardClick(payload: { index: number; event: MouseEvent }) {
     state.toggleSelect(index)
     return
   }
-  state.selectSingle(index)
+  state.selectByUser(index)
+}
+
+function onJumpToLatestTop() {
+  closeContextMenu()
+  searchBarRef.value?.blur()
+  void state.jumpToLatestTop(true).catch(reportError)
 }
 
 async function onLocateCard(item: ClipItemSummary) {
@@ -328,6 +334,7 @@ async function onContextPaste(itemId: string, mode: PasteMode) {
   try {
     state.previewDetail.value = null
     state.isEditingPreview.value = false
+    state.recordPrePasteForIds([itemId])
     await props.api.pasteItem(itemId, mode)
   } catch (err) {
     reportError(err)
@@ -790,6 +797,20 @@ function onGlobalKeyDown(e: KeyboardEvent) {
     return
   }
 
+  if (
+    (e.key === 'Home' &&
+      !e.altKey &&
+      !e.shiftKey &&
+      (!e.metaKey || isWin) &&
+      (!e.ctrlKey || isWin) &&
+      !searchBarRef.value?.isFocused()) ||
+    (!isWin && isPrimaryModifierOnly(e, false) && e.key === 'ArrowUp')
+  ) {
+    e.preventDefault()
+    onJumpToLatestTop()
+    return
+  }
+
   if (e.key === 'ArrowDown' && !e.metaKey && !e.ctrlKey && !e.altKey) {
     e.preventDefault()
     state.moveCursor(1, e.shiftKey)
@@ -900,36 +921,30 @@ onMounted(async () => {
   window.addEventListener('click', closeContextMenu)
 
   unsubs.push(
-    props.api.onEvent('clip:changed', async () => {
+    props.api.onEvent('clip:changed', async (payload: any) => {
       if (unmounted) return
       try {
         const cols = await props.api.listCollections()
         if (unmounted) return
         state.collections.value = cols
-        await state.refreshCurrentView()
+        await state.handleClipChanged(payload)
       } catch (err) {
         reportError(err)
       }
+    }),
+    props.api.onEvent('popup:hidden', () => {
+      if (unmounted) return
+      closeContextMenu()
+      savePhraseModal.value = null
+      state.handlePopupHidden()
     }),
     props.api.onEvent('popup:shown', (data: any) => {
       if (unmounted) return
       closeContextMenu()
       savePhraseModal.value = null
+      state.handlePopupShown(data)
       if (state.keyword.value === '') {
         searchBarRef.value?.blur()
-      }
-      if (state.previewDetail.value) {
-        void state.togglePreview().catch(reportError)
-      } else {
-        state.isEditingPreview.value = false
-      }
-      const wasMidTimeline = state.hasPrev.value
-      state.selectSingle(0)
-      if (typeof data?.accessibilityTrusted === 'boolean') {
-        state.accessibilityTrusted.value = data.accessibilityTrusted
-      }
-      if (wasMidTimeline || (!state.activeCollectionId.value && state.activeFilter.value === 'today')) {
-        state.refreshFirstPageSafe()
       }
       void refreshSyncStatus()
       void refreshUpdateStatus()
@@ -1042,21 +1057,42 @@ onUnmounted(() => {
       @delete-collection="onDeleteCollection"
     />
 
-    <VirtualClipList
-      :items="state.items.value"
-      :selected-index="state.selectedIndex.value"
-      :selected-order-map="state.selectedOrderMap.value"
-      :show-locate="state.isFiltered.value"
-      :located-item-id="state.locatedItemId.value"
-      :locate-seq="state.locateTargetSeq.value"
-      :has-prev="state.hasPrev.value"
-      @card-click="onCardClick"
-      @paste="(i) => void state.triggerPaste(i, 'original').catch(reportError)"
-      @locate="onLocateCard"
-      @context-menu="openContextMenu"
-      @reach-top="() => void state.loadPrevPage().catch(reportError)"
-      @reach-bottom="() => void state.loadNextPage().catch(reportError)"
-    />
+    <div class="relative flex-1 min-h-0 flex flex-col">
+      <div
+        v-if="state.hasNewClipsNotice.value"
+        class="pointer-events-none absolute top-2 inset-x-0 z-20 flex justify-center"
+      >
+        <button
+          type="button"
+          data-testid="popup-jump-latest-btn"
+          :title="isWin ? '回到「全部」最新记录顶部 (Home)' : '回到「全部」最新记录顶部 (⌘↑ / Home)'"
+          class="pointer-events-auto inline-flex items-center gap-1 px-3 py-1 rounded-full text-[11px] font-medium bg-blue-600/95 hover:bg-blue-500 text-white shadow-md backdrop-blur-md border border-white/15 cursor-pointer transition-all"
+          @mousedown.prevent
+          @click="onJumpToLatestTop"
+        >
+          <span>↑ 有新复制 · 回到最新</span>
+        </button>
+      </div>
+
+      <VirtualClipList
+        :items="state.items.value"
+        :selected-index="state.selectedIndex.value"
+        :selected-order-map="state.selectedOrderMap.value"
+        :show-locate="state.isFiltered.value"
+        :located-item-id="state.locatedItemId.value"
+        :locate-seq="state.locateTargetSeq.value"
+        :scroll-to-top-seq="state.scrollToTopSeq.value"
+        :preserve-anchor-on-prepend="state.preserveAnchorOnPrepend.value"
+        :has-prev="state.hasPrev.value"
+        @card-click="onCardClick"
+        @paste="(i) => void state.triggerPaste(i, 'original').catch(reportError)"
+        @locate="onLocateCard"
+        @context-menu="openContextMenu"
+        @scroll-state="state.updateScrollState"
+        @reach-top="() => void state.loadPrevPage().catch(reportError)"
+        @reach-bottom="() => void state.loadNextPage().catch(reportError)"
+      />
+    </div>
 
     <div
       v-if="state.toastMessage.value"

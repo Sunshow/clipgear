@@ -179,6 +179,7 @@ func main() {
 
 	histSvc.StartBackgroundWorkers(ctx)
 	coord := capture.NewCoordinator(cfgMgr, plat, plat, histSvc, 250)
+	desktop.SetPreShowPopupHook(coord.FlushNow)
 	coordWg.Add(1)
 	go func() {
 		defer coordWg.Done()

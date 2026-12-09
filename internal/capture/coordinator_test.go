@@ -412,3 +412,37 @@ func TestClassifySnapshotWithSource_DistinguishesImageCopyWithTempFileFromFinder
 		t.Fatalf("expected Finder file copy to remain TypeFile, got ok=%v %+v", ok, resFinder)
 	}
 }
+
+func TestCoordinator_FlushNowTriggersImmediatePollAndDrainsSnapshot(t *testing.T) {
+	cfgMgr, err := config.NewFileManager(filepath.Join(t.TempDir(), "config.json"))
+	if err != nil {
+		t.Fatalf("NewFileManager() error = %v", err)
+	}
+	mockPlat := platform.NewMockPlatform()
+	mockPlat.OnPollClipboardNow = func() {
+		mockPlat.PushSnapshot(platform.RawSnapshot{
+			ChangeCount: 99,
+			Formats:     []platform.FormatData{{UTI: "public.utf8-plain-text", Bytes: []byte("just-copied-before-summon")}},
+		})
+	}
+	sink := &sliceSink{}
+	coord := capture.NewCoordinator(cfgMgr, mockPlat, mockPlat, sink, 250)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = coord.Run(ctx) }()
+
+	deadline := time.Now().Add(300 * time.Millisecond)
+	coord.FlushNow()
+	for len(sink.snapshot()) == 0 && time.Now().Before(deadline) {
+		coord.FlushNow()
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	if mockPlat.PollClipboardNowCalls == 0 {
+		t.Fatal("expected FlushNow to invoke PollClipboardNow on clipboard provider")
+	}
+	got := sink.snapshot()
+	if len(got) == 0 || got[0].PlainText != "just-copied-before-summon" {
+		t.Fatalf("expected FlushNow to drain newly polled snapshot immediately, got %+v", got)
+	}
+}

@@ -4,11 +4,17 @@ import (
 	"context"
 	"log/slog"
 	"slices"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	"clipgear/internal/config"
 	"clipgear/internal/platform"
 )
+
+type clipboardImmediatePoller interface {
+	PollClipboardNow()
+}
 
 type IngestSink interface {
 	Ingest(ctx context.Context, payload IngestPayload) error
@@ -21,6 +27,9 @@ type Coordinator struct {
 	sink      IngestSink
 	pollMs    int
 	processed atomic.Int64
+	handling  atomic.Int32
+	mu        sync.Mutex
+	watchCh   <-chan platform.RawSnapshot
 }
 
 func NewCoordinator(
@@ -47,6 +56,16 @@ func (c *Coordinator) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	c.mu.Lock()
+	c.watchCh = ch
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		if c.watchCh == ch {
+			c.watchCh = nil
+		}
+		c.mu.Unlock()
+	}()
 	for {
 		select {
 		case <-ctx.Done():
@@ -55,8 +74,32 @@ func (c *Coordinator) Run(ctx context.Context) error {
 			if !ok {
 				return nil
 			}
+			c.handling.Add(1)
 			c.handleSnapshot(ctx, snap)
+			c.handling.Add(-1)
 		}
+	}
+}
+
+// FlushNow triggers an immediate clipboard sequence check (eliminating the poll
+// interval window right after Cmd+C / Ctrl+C) and waits briefly for any queued
+// snapshot to finish ingesting before the popup queries SQLite.
+func (c *Coordinator) FlushNow() {
+	if poller, ok := c.clipboard.(clipboardImmediatePoller); ok {
+		poller.PollClipboardNow()
+	}
+	c.mu.Lock()
+	ch := c.watchCh
+	c.mu.Unlock()
+	if ch == nil && c.handling.Load() == 0 {
+		return
+	}
+	deadline := time.Now().Add(80 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if (ch == nil || len(ch) == 0) && c.handling.Load() == 0 {
+			return
+		}
+		time.Sleep(2 * time.Millisecond)
 	}
 }
 

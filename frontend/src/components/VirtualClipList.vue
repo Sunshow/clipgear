@@ -17,6 +17,8 @@ const props = defineProps<{
   showLocate?: boolean
   locatedItemId?: string
   locateSeq?: number
+  scrollToTopSeq?: number
+  preserveAnchorOnPrepend?: boolean
   hasPrev?: boolean
 }>()
 
@@ -26,6 +28,7 @@ const emit = defineEmits<{
   (e: 'paste', index: number): void
   (e: 'locate', item: ClipItemSummary): void
   (e: 'contextMenu', payload: { item: ClipItemSummary; x: number; y: number }): void
+  (e: 'scrollState', scrolledFromTop: boolean): void
   (e: 'reachTop'): void
   (e: 'reachBottom'): void
 }>()
@@ -52,10 +55,40 @@ const virtualizerOptions = computed(() => ({
 const rowVirtualizer = useVirtualizer(virtualizerOptions)
 
 let suppressAutoScrollOnce = false
+let programmaticTopReset = false
+
+function scrollToTopImmediate() {
+  programmaticTopReset = true
+  if (parentRef.value) {
+    parentRef.value.scrollTop = 0
+  }
+  rowVirtualizer.value.scrollToOffset(0)
+  emit('scrollState', false)
+  void nextTick(() => {
+    if (!isUnmounted && parentRef.value) {
+      parentRef.value.scrollTop = 0
+    }
+    programmaticTopReset = false
+  })
+}
+
+watch(
+  () => props.scrollToTopSeq,
+  (seq) => {
+    if (!seq) return
+    scrollToTopImmediate()
+  },
+)
 
 watch(
   () => props.items,
   (newItems, oldItems) => {
+    if (!props.preserveAnchorOnPrepend) {
+      if (parentRef.value && parentRef.value.scrollTop !== 0 && props.selectedIndex === 0 && !props.hasPrev) {
+        scrollToTopImmediate()
+      }
+      return
+    }
     const prevFirstId = oldItems?.[0]?.id
     if (!prevFirstId || !newItems.length || newItems[0]?.id === prevFirstId) {
       return
@@ -128,6 +161,9 @@ onUnmounted(() => {
 
 function onScroll(ev: Event) {
   const el = ev.target as HTMLElement
+  if (!programmaticTopReset) {
+    emit('scrollState', el.scrollTop > 24)
+  }
   if (el.scrollTop < 180) {
     emit('reachTop')
   }

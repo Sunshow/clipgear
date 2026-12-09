@@ -27,6 +27,8 @@ import (
 type Adapter struct {
 	clipMu          sync.Mutex
 	lastSelfWriteSq atomic.Uint32
+	pollMu          sync.Mutex
+	pollNowCh       chan chan struct{}
 
 	appPathsMu sync.RWMutex
 	appPaths   map[string]string
@@ -329,36 +331,84 @@ func (a *Adapter) WatchChanges(ctx context.Context, pollIntervalMs int) (<-chan 
 		pollIntervalMs = 250
 	}
 	ch := make(chan platform.RawSnapshot, 16)
+	pollCh := make(chan chan struct{}, 1)
+	a.pollMu.Lock()
+	a.pollNowCh = pollCh
+	a.pollMu.Unlock()
 	lastSeq := clipboardSequenceNumber()
 
 	go func() {
-		defer close(ch)
+		defer func() {
+			a.pollMu.Lock()
+			if a.pollNowCh == pollCh {
+				a.pollNowCh = nil
+			}
+			a.pollMu.Unlock()
+			close(ch)
+		}()
 		ticker := time.NewTicker(time.Duration(pollIntervalMs) * time.Millisecond)
 		defer ticker.Stop()
+
+		checkOnce := func() bool {
+			cur := clipboardSequenceNumber()
+			if cur == lastSeq {
+				return true
+			}
+			snap, err := a.ReadCurrent()
+			if err != nil || snap == nil {
+				// Keep lastSeq unchanged so a transient clipboard lock is retried on next tick.
+				return true
+			}
+			lastSeq = uint32(snap.ChangeCount)
+			select {
+			case ch <- *snap:
+			case <-ctx.Done():
+				return false
+			}
+			return true
+		}
+
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				cur := clipboardSequenceNumber()
-				if cur == lastSeq {
-					continue
+				if !checkOnce() {
+					return
 				}
-				snap, err := a.ReadCurrent()
-				if err != nil || snap == nil {
-					// Keep lastSeq unchanged so a transient clipboard lock is retried on next tick.
-					continue
+			case ack := <-pollCh:
+				ok := checkOnce()
+				if ack != nil {
+					close(ack)
 				}
-				lastSeq = uint32(snap.ChangeCount)
-				select {
-				case ch <- *snap:
-				case <-ctx.Done():
+				if !ok {
 					return
 				}
 			}
 		}
 	}()
 	return ch, nil
+}
+
+func (a *Adapter) PollClipboardNow() {
+	a.pollMu.Lock()
+	pollCh := a.pollNowCh
+	a.pollMu.Unlock()
+	if pollCh == nil {
+		return
+	}
+	ack := make(chan struct{})
+	select {
+	case pollCh <- ack:
+	default:
+		return
+	}
+	timer := time.NewTimer(80 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-ack:
+	case <-timer.C:
+	}
 }
 
 func (a *Adapter) WriteFormats(formats []platform.FormatData, fileURLs []string, markSelfWrite bool) error {

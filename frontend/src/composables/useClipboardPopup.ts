@@ -9,6 +9,8 @@ import type {
   PasteMode,
 } from '../types/models'
 
+export const BROWSE_CONTEXT_TTL_MS = 3 * 60 * 1000
+
 export const BUILTIN_TABS: { key: FilterTab; label: string }[] = [
   { key: 'all', label: '全部' },
   { key: 'pinned', label: '📌' },
@@ -39,6 +41,10 @@ export function useClipboardPopup(api: BackendAPI) {
   const loadingMore = ref(false)
   const locateTargetSeq = ref(0)
   const locatedItemId = ref('')
+  const scrollToTopSeq = ref(0)
+  const hasBrowsingContext = ref(false)
+  const isScrolledFromTop = ref(false)
+  const hasNewClipsNotice = ref(false)
 
   const previewDetail = ref<ClipItemDetail | null>(null)
   const isEditingPreview = ref(false)
@@ -50,6 +56,9 @@ export function useClipboardPopup(api: BackendAPI) {
   let locateHighlightTimer: ReturnType<typeof setTimeout> | null = null
   let querySeq = 0
   let previewSeq = 0
+  let lastHiddenAt = 0
+  let lastInteractionAt = 0
+  let pendingPasteNeighborId = ''
   let disposed = false
 
   const selectedItem = computed(() => items.value[selectedIndex.value] ?? null)
@@ -74,6 +83,33 @@ export function useClipboardPopup(api: BackendAPI) {
   })
 
   const selectedCount = computed(() => effectiveSelectedIds.value.length)
+
+  const isAtDefaultTop = computed(
+    () =>
+      !isFiltered.value &&
+      !hasPrev.value &&
+      !isScrolledFromTop.value &&
+      selectedIndex.value === 0 &&
+      effectiveSelectedIds.value.length <= 1,
+  )
+
+  const preserveAnchorOnPrepend = computed(
+    () =>
+      hasPrev.value ||
+      isScrolledFromTop.value ||
+      selectedIndex.value > 0 ||
+      effectiveSelectedIds.value.length > 1,
+  )
+
+  function syncBrowsingContextFromUserAction() {
+    lastInteractionAt = Date.now()
+    if (!isAtDefaultTop.value) {
+      hasBrowsingContext.value = true
+    } else {
+      hasBrowsingContext.value = false
+      hasNewClipsNotice.value = false
+    }
+  }
 
   const selectedOrderMap = computed<Map<string, number>>(() => {
     const map = new Map<string, number>()
@@ -139,8 +175,29 @@ export function useClipboardPopup(api: BackendAPI) {
     rangeBaseIds.value = []
   }
 
+  function selectByUser(index: number) {
+    selectSingle(index)
+    syncBrowsingContextFromUserAction()
+  }
+
   function clearMultiSelection() {
     selectSingle(selectedIndex.value)
+    if (isAtDefaultTop.value) {
+      hasBrowsingContext.value = false
+      hasNewClipsNotice.value = false
+    }
+  }
+
+  function updateScrollState(scrolledFromTop: boolean) {
+    if (isScrolledFromTop.value === scrolledFromTop) return
+    isScrolledFromTop.value = scrolledFromTop
+    if (scrolledFromTop) {
+      hasBrowsingContext.value = true
+      lastInteractionAt = Date.now()
+    } else if (isAtDefaultTop.value) {
+      hasBrowsingContext.value = false
+      hasNewClipsNotice.value = false
+    }
   }
 
   function toggleSelect(index: number) {
@@ -162,6 +219,7 @@ export function useClipboardPopup(api: BackendAPI) {
       anchorIndex.value = nextIdx
       const anchorId = items.value[nextIdx]?.id
       rangeBaseIds.value = current.filter((id) => id !== anchorId)
+      syncBrowsingContextFromUserAction()
       return
     }
     const next = [...current, target.id]
@@ -169,6 +227,7 @@ export function useClipboardPopup(api: BackendAPI) {
     selectedIndex.value = index
     anchorIndex.value = index
     rangeBaseIds.value = current
+    syncBrowsingContextFromUserAction()
   }
 
   function rangeSelect(index: number) {
@@ -192,6 +251,7 @@ export function useClipboardPopup(api: BackendAPI) {
     const combined = [...base, ...rangeIds.filter((id) => !baseSet.has(id))]
     selectedIds.value = combined
     selectedIndex.value = target
+    syncBrowsingContextFromUserAction()
   }
 
   function moveCursor(delta: 1 | -1, extendSelection = false) {
@@ -200,11 +260,22 @@ export function useClipboardPopup(api: BackendAPI) {
     if (extendSelection) {
       rangeSelect(next)
     } else {
-      selectSingle(next)
+      selectByUser(next)
     }
   }
 
-  async function refreshFirstPage() {
+  async function refreshFirstPage(opts?: {
+    preserveSelectionAnchor?: boolean
+    preferredAnchorId?: string
+    forceTop?: boolean
+  }) {
+    const preserveAnchor = Boolean(opts?.preserveSelectionAnchor) && !opts?.forceTop
+    const anchorId = preserveAnchor
+      ? opts?.preferredAnchorId || items.value[selectedIndex.value]?.id || ''
+      : ''
+    const queryLimit = preserveAnchor
+      ? Math.min(200, Math.max(50, items.value.length + 10))
+      : 50
     const seq = ++querySeq
     loadingMore.value = false
     loadingPrev.value = false
@@ -212,7 +283,7 @@ export function useClipboardPopup(api: BackendAPI) {
       filter: activeCollectionId.value ? 'all' : activeFilter.value,
       collectionId: activeCollectionId.value || undefined,
       keyword: keyword.value,
-      limit: 50,
+      limit: queryLimit,
       includeTotal: true,
     })
     if (seq !== querySeq || disposed) return
@@ -222,6 +293,22 @@ export function useClipboardPopup(api: BackendAPI) {
     nextCursor.value = res.nextCursor
     hasMore.value = res.hasMore
     totalCount.value = res.totalCount
+
+    if (opts?.forceTop) {
+      isScrolledFromTop.value = false
+      selectSingle(0)
+      ++scrollToTopSeq.value
+      return
+    }
+
+    if (preserveAnchor && anchorId && selectedIds.value.length <= 1) {
+      const foundIdx = items.value.findIndex((i) => i.id === anchorId)
+      if (foundIdx !== -1) {
+        selectSingle(foundIdx)
+        return
+      }
+    }
+
     if (selectedIndex.value >= items.value.length) {
       selectedIndex.value = Math.max(0, items.value.length - 1)
     }
@@ -233,6 +320,13 @@ export function useClipboardPopup(api: BackendAPI) {
       const kept = selectedIds.value.filter((id) => aliveSet.has(id))
       selectedIds.value = kept
       rangeBaseIds.value = rangeBaseIds.value.filter((id) => aliveSet.has(id))
+      if (preserveAnchor && anchorId) {
+        const anchorFound = items.value.findIndex((i) => i.id === anchorId)
+        if (anchorFound !== -1) {
+          selectedIndex.value = anchorFound
+          anchorIndex.value = anchorFound
+        }
+      }
       if (kept.length <= 1) {
         if (kept.length === 1) {
           const foundIdx = items.value.findIndex((i) => i.id === kept[0])
@@ -252,9 +346,13 @@ export function useClipboardPopup(api: BackendAPI) {
     }
   }
 
-  function refreshFirstPageSafe() {
+  function refreshFirstPageSafe(opts?: {
+    preserveSelectionAnchor?: boolean
+    preferredAnchorId?: string
+    forceTop?: boolean
+  }) {
     const expectedSeq = querySeq + 1
-    void refreshFirstPage().catch((err: unknown) => {
+    void refreshFirstPage(opts).catch((err: unknown) => {
       if (disposed || querySeq !== expectedSeq) return
       toastMessage.value = err instanceof Error ? err.message : String(err)
     })
@@ -365,13 +463,24 @@ export function useClipboardPopup(api: BackendAPI) {
       selectSingle(byIdIdx !== -1 ? byIdIdx : 0)
     }
 
+    hasBrowsingContext.value = true
+    hasNewClipsNotice.value = false
+    lastInteractionAt = Date.now()
     ++locateTargetSeq.value
     triggerLocatedHighlight(itemId)
   }
 
   function setKeywordDebounced(val: string) {
     keyword.value = val
+    isScrolledFromTop.value = false
     selectSingle(0)
+    ++scrollToTopSeq.value
+    lastInteractionAt = Date.now()
+    hasBrowsingContext.value =
+      val.trim() !== '' || activeFilter.value !== 'all' || activeCollectionId.value !== ''
+    if (!hasBrowsingContext.value) {
+      hasNewClipsNotice.value = false
+    }
     ++querySeq
     loadingMore.value = false
     loadingPrev.value = false
@@ -388,14 +497,29 @@ export function useClipboardPopup(api: BackendAPI) {
     clearDebounce()
     activeCollectionId.value = ''
     activeFilter.value = tab
+    isScrolledFromTop.value = false
     selectSingle(0)
+    ++scrollToTopSeq.value
+    lastInteractionAt = Date.now()
+    hasBrowsingContext.value = tab !== 'all' || keyword.value.trim() !== ''
+    if (!hasBrowsingContext.value) {
+      hasNewClipsNotice.value = false
+    }
     refreshFirstPageSafe()
   }
 
   function selectCollection(colId: string) {
     clearDebounce()
     activeCollectionId.value = colId
+    isScrolledFromTop.value = false
     selectSingle(0)
+    ++scrollToTopSeq.value
+    lastInteractionAt = Date.now()
+    hasBrowsingContext.value =
+      colId !== '' || activeFilter.value !== 'all' || keyword.value.trim() !== ''
+    if (!hasBrowsingContext.value) {
+      hasNewClipsNotice.value = false
+    }
     refreshFirstPageSafe()
   }
 
@@ -435,12 +559,30 @@ export function useClipboardPopup(api: BackendAPI) {
     isEditingPreview.value = false
   }
 
+  function recordPrePasteForIds(pastedIds: string[]) {
+    lastHiddenAt = Date.now()
+    if (!hasBrowsingContext.value || isAtDefaultTop.value) {
+      pendingPasteNeighborId = ''
+      return
+    }
+    if (config.value?.moveToTopOnPaste === false) {
+      pendingPasteNeighborId = ''
+      return
+    }
+    const pastedSet = new Set(pastedIds)
+    const nextNeighbor =
+      items.value.slice(selectedIndex.value + 1).find((i) => !pastedSet.has(i.id)) ??
+      [...items.value.slice(0, selectedIndex.value)].reverse().find((i) => !pastedSet.has(i.id))
+    pendingPasteNeighborId = nextNeighbor?.id ?? ''
+  }
+
   async function triggerPaste(index: number, mode: PasteMode) {
     const item = items.value[index]
     if (!item) return
     ++previewSeq
     previewDetail.value = null
     isEditingPreview.value = false
+    recordPrePasteForIds([item.id])
     await api.pasteItem(item.id, mode)
   }
 
@@ -450,6 +592,7 @@ export function useClipboardPopup(api: BackendAPI) {
     ++previewSeq
     previewDetail.value = null
     isEditingPreview.value = false
+    recordPrePasteForIds(ids)
     if (ids.length === 1) {
       await api.pasteItem(ids[0], mode)
       return
@@ -487,7 +630,11 @@ export function useClipboardPopup(api: BackendAPI) {
 
   async function refreshCurrentView(preferredAnchorId?: string) {
     if (!hasPrev.value || isFiltered.value || !api.locateItem) {
-      await refreshFirstPage()
+      const shouldPreserve = Boolean(hasBrowsingContext.value && !isAtDefaultTop.value)
+      await refreshFirstPage({
+        preserveSelectionAnchor: shouldPreserve,
+        preferredAnchorId: shouldPreserve ? preferredAnchorId : undefined,
+      })
       return
     }
     const anchorId =
@@ -519,6 +666,115 @@ export function useClipboardPopup(api: BackendAPI) {
     }
   }
 
+  async function handleClipChanged(payload?: any) {
+    const reason = typeof payload?.reason === 'string' ? payload.reason : ''
+    const isExternalNewClip = reason === 'ingested' || reason === 'synced'
+    const preserving = hasBrowsingContext.value && !isAtDefaultTop.value
+    const neighborOverride = pendingPasteNeighborId
+    pendingPasteNeighborId = ''
+
+    if (preserving) {
+      await refreshCurrentView(neighborOverride || undefined)
+      if (isExternalNewClip && !disposed) {
+        hasNewClipsNotice.value = true
+      }
+      return
+    }
+
+    hasNewClipsNotice.value = false
+    isScrolledFromTop.value = false
+    await refreshFirstPage({ forceTop: true })
+  }
+
+  async function jumpToLatestTop(forceRefresh = true) {
+    clearDebounce()
+    clearLocateHighlightTimer()
+    locatedItemId.value = ''
+    ++previewSeq
+    previewDetail.value = null
+    isEditingPreview.value = false
+
+    const hadFilterOrMidTimeline = isFiltered.value || hasPrev.value
+    keyword.value = ''
+    activeFilter.value = 'all'
+    activeCollectionId.value = ''
+    hasBrowsingContext.value = false
+    hasNewClipsNotice.value = false
+    isScrolledFromTop.value = false
+    pendingPasteNeighborId = ''
+
+    selectSingle(0)
+    ++scrollToTopSeq.value
+
+    if (forceRefresh || hadFilterOrMidTimeline) {
+      await refreshFirstPage({ forceTop: true })
+    }
+  }
+
+  function handlePopupHidden() {
+    lastHiddenAt = Date.now()
+  }
+
+  function handlePopupShown(data?: any): { preservedContext: boolean } {
+    if (typeof data?.accessibilityTrusted === 'boolean') {
+      accessibilityTrusted.value = data.accessibilityTrusted
+    }
+    if (previewDetail.value) {
+      ++previewSeq
+      previewDetail.value = null
+      isEditingPreview.value = false
+    } else {
+      isEditingPreview.value = false
+    }
+
+    const now = Date.now()
+    const wasHidden = lastHiddenAt > 0
+    const refTime = lastHiddenAt > 0 ? lastHiddenAt : lastInteractionAt
+    const withinTTL =
+      hasBrowsingContext.value &&
+      !isAtDefaultTop.value &&
+      refTime > 0 &&
+      now - refTime <= BROWSE_CONTEXT_TTL_MS
+    lastHiddenAt = 0
+
+    if (withinTTL) {
+      if (wasHidden || (!activeCollectionId.value && activeFilter.value === 'today')) {
+        const expectedSeq = querySeq + 1
+        void refreshCurrentView().catch((err: unknown) => {
+          if (disposed || querySeq !== expectedSeq) return
+          toastMessage.value = err instanceof Error ? err.message : String(err)
+        })
+      }
+      return { preservedContext: true }
+    }
+
+    const hadStaleContext =
+      isFiltered.value ||
+      hasPrev.value ||
+      isScrolledFromTop.value ||
+      selectedIndex.value > 0 ||
+      effectiveSelectedIds.value.length > 1 ||
+      hasBrowsingContext.value
+
+    clearDebounce()
+    clearLocateHighlightTimer()
+    locatedItemId.value = ''
+    keyword.value = ''
+    activeFilter.value = 'all'
+    activeCollectionId.value = ''
+    hasBrowsingContext.value = false
+    hasNewClipsNotice.value = false
+    isScrolledFromTop.value = false
+    pendingPasteNeighborId = ''
+    selectSingle(0)
+    ++scrollToTopSeq.value
+
+    if (wasHidden || hadStaleContext) {
+      refreshFirstPageSafe({ forceTop: true })
+    }
+    return { preservedContext: false }
+  }
+
   async function handleEscape(): Promise<void> {
     if (isEditingPreview.value) {
       isEditingPreview.value = false
@@ -536,7 +792,14 @@ export function useClipboardPopup(api: BackendAPI) {
     if (keyword.value !== '') {
       clearDebounce()
       keyword.value = ''
+      isScrolledFromTop.value = false
       selectSingle(0)
+      ++scrollToTopSeq.value
+      lastInteractionAt = Date.now()
+      hasBrowsingContext.value = activeFilter.value !== 'all' || activeCollectionId.value !== ''
+      if (!hasBrowsingContext.value) {
+        hasNewClipsNotice.value = false
+      }
       const expectedSeq = querySeq + 1
       try {
         await refreshFirstPage()
@@ -547,6 +810,7 @@ export function useClipboardPopup(api: BackendAPI) {
       }
       return
     }
+    lastHiddenAt = Date.now()
     await api.hidePopup()
   }
 
@@ -569,6 +833,11 @@ export function useClipboardPopup(api: BackendAPI) {
     hasMore,
     locateTargetSeq,
     locatedItemId,
+    scrollToTopSeq,
+    hasBrowsingContext,
+    isScrolledFromTop,
+    hasNewClipsNotice,
+    preserveAnchorOnPrepend,
     previewDetail,
     isEditingPreview,
     accessibilityTrusted,
@@ -576,13 +845,20 @@ export function useClipboardPopup(api: BackendAPI) {
     config,
     isItemSelected,
     selectSingle,
+    selectByUser,
     toggleSelect,
     rangeSelect,
     moveCursor,
     clearMultiSelection,
+    updateScrollState,
+    recordPrePasteForIds,
     refreshFirstPage,
     refreshFirstPageSafe,
     refreshCurrentView,
+    handleClipChanged,
+    jumpToLatestTop,
+    handlePopupHidden,
+    handlePopupShown,
     loadPrevPage,
     loadNextPage,
     locateItem,

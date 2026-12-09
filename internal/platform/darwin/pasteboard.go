@@ -14,6 +14,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -21,7 +22,10 @@ import (
 	"clipgear/pkg/model"
 )
 
-type Adapter struct{}
+type Adapter struct {
+	pollMu    sync.Mutex
+	pollNowCh chan chan struct{}
+}
 
 var (
 	_ platform.ClipboardProvider  = (*Adapter)(nil)
@@ -79,34 +83,82 @@ func (a *Adapter) WatchChanges(ctx context.Context, pollIntervalMs int) (<-chan 
 		pollIntervalMs = 250
 	}
 	ch := make(chan platform.RawSnapshot, 16)
+	pollCh := make(chan chan struct{}, 1)
+	a.pollMu.Lock()
+	a.pollNowCh = pollCh
+	a.pollMu.Unlock()
 	lastCount := int64(C.cg_pasteboard_change_count())
 
 	go func() {
-		defer close(ch)
+		defer func() {
+			a.pollMu.Lock()
+			if a.pollNowCh == pollCh {
+				a.pollNowCh = nil
+			}
+			a.pollMu.Unlock()
+			close(ch)
+		}()
 		ticker := time.NewTicker(time.Duration(pollIntervalMs) * time.Millisecond)
 		defer ticker.Stop()
+
+		checkOnce := func() bool {
+			cur := int64(C.cg_pasteboard_change_count())
+			if cur == lastCount {
+				return true
+			}
+			lastCount = cur
+			if snap, err := a.ReadCurrent(); err == nil && snap != nil {
+				lastCount = snap.ChangeCount
+				select {
+				case ch <- *snap:
+				case <-ctx.Done():
+					return false
+				}
+			}
+			return true
+		}
+
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				cur := int64(C.cg_pasteboard_change_count())
-				if cur == lastCount {
-					continue
+				if !checkOnce() {
+					return
 				}
-				lastCount = cur
-				if snap, err := a.ReadCurrent(); err == nil && snap != nil {
-					lastCount = snap.ChangeCount
-					select {
-					case ch <- *snap:
-					case <-ctx.Done():
-						return
-					}
+			case ack := <-pollCh:
+				ok := checkOnce()
+				if ack != nil {
+					close(ack)
+				}
+				if !ok {
+					return
 				}
 			}
 		}
 	}()
 	return ch, nil
+}
+
+func (a *Adapter) PollClipboardNow() {
+	a.pollMu.Lock()
+	pollCh := a.pollNowCh
+	a.pollMu.Unlock()
+	if pollCh == nil {
+		return
+	}
+	ack := make(chan struct{})
+	select {
+	case pollCh <- ack:
+	default:
+		return
+	}
+	timer := time.NewTimer(80 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-ack:
+	case <-timer.C:
+	}
 }
 
 func (a *Adapter) WriteFormats(formats []platform.FormatData, fileURLs []string, markSelfWrite bool) error {
