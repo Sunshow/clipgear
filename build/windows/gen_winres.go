@@ -627,7 +627,7 @@ func main() {
 	zipExe := flag.String("zip-exe", "", "path to ClipGear.exe when -zip is specified")
 	printQuad := flag.Bool("print-quad-version", false, "print normalized A.B.C.D version to stdout")
 	arch := flag.String("arch", "amd64", "target Windows architecture (amd64 or arm64)")
-	version := flag.String("version", "0.6.0", "application version string for RT_VERSION")
+	version := flag.String("version", "0.6.1", "application version string for RT_VERSION")
 	flag.Parse()
 
 	if *printQuad {

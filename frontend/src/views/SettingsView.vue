@@ -122,7 +122,7 @@ const BUILTIN_SHORTCUT_HINTS: Array<{ keys: string; label: string }> = isWin
       { keys: 'Esc', label: '退出编辑 / 预览 / 清空搜索 / 收起' },
     ]
 
-const appVersion = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.6.0'
+const appVersion = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.6.1'
 
 const activeTab = ref<SettingsTab>('general')
 const cfg = ref<AppConfig | null>(null)
@@ -1010,7 +1010,7 @@ onUnmounted(() => {
                 {{
                   scTrusted
                     ? '已支持全屏、区域框选及无遮挡独立窗体图层捕获'
-                    : 'macOS 首次勾选「屏幕录制」授权后，需重启 ClipGear 方可生效'
+                    : '请点击右侧「前往授权」跳转勾选（覆盖升级后点击可自动刷新旧授权记录），勾选后重启生效'
                 }}
               </div>
             </div>
@@ -1089,7 +1089,7 @@ onUnmounted(() => {
                 {{
                   scTrusted
                     ? '已支持读取屏幕像素色值与放大镜实时预览'
-                    : 'macOS 首次勾选「屏幕录制」授权后，需重启 ClipGear 方可生效'
+                    : '请点击右侧「前往授权」跳转勾选（覆盖升级后点击可自动刷新旧授权记录），勾选后重启生效'
                 }}
               </div>
             </div>
