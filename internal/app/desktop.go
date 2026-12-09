@@ -32,12 +32,14 @@ import (
 )
 
 const (
-	PopupWidth         = 420
-	PopupHeight        = 760
-	PhrasesPopupWidth  = 420
-	PhrasesPopupHeight = 500
-	SettingsWidth      = 640
-	SettingsHeight     = 480
+	PopupWidth            = 420
+	PopupHeight           = 760
+	PhrasesPopupWidth     = 420
+	PhrasesPopupHeight    = 500
+	ScratchpadPopupWidth  = 460
+	ScratchpadPopupHeight = 520
+	SettingsWidth         = 640
+	SettingsHeight        = 480
 )
 
 type DesktopApp struct {
@@ -59,12 +61,16 @@ type DesktopApp struct {
 	tray           *application.SystemTray
 	popupWin       *application.WebviewWindow
 	phrasesWin     *application.WebviewWindow
-	settingsWin    *application.WebviewWindow
-	screenshotWin  *application.WebviewWindow
-	showItem       *application.MenuItem
-	phrasesItem    *application.MenuItem
-	screenshotItem *application.MenuItem
-	keepAwakeItem  *application.MenuItem
+	scratchpadWin  *application.WebviewWindow
+	settingsWin     *application.WebviewWindow
+	screenshotWin   *application.WebviewWindow
+	colorPickerWin  *application.WebviewWindow
+	showItem        *application.MenuItem
+	phrasesItem     *application.MenuItem
+	scratchpadItem  *application.MenuItem
+	screenshotItem  *application.MenuItem
+	colorPickerItem *application.MenuItem
+	keepAwakeItem   *application.MenuItem
 	pauseItem      *application.MenuItem
 	updateItem     *application.MenuItem
 
@@ -72,19 +78,25 @@ type DesktopApp struct {
 	shutdownOnce                stdsync.Once
 	shuttingDown                atomic.Bool
 	quitStarted                 atomic.Bool
-	screenshotStarting          atomic.Bool
-	shortcutConflict            string
-	boundGlobalShortcut         string
-	boundQuickPhraseShortcut    string
-	boundScreenshotShortcut     string
-	boundKeepAwakeShortcut      string
-	pendingSettingsTab          string
-	savedPopupInputSource       string
-	settingsCentered            bool
-	contextMenuOpen             atomic.Bool
-	suppressBlurUntil           atomic.Int64
-	suppressPhrasesBlurUntil    atomic.Int64
-	suppressScreenshotBlurUntil atomic.Int64
+	screenshotStarting           atomic.Bool
+	colorPickerStarting          atomic.Bool
+	shortcutConflict             string
+	boundGlobalShortcut          string
+	boundQuickPhraseShortcut     string
+	boundScratchpadShortcut      string
+	boundScreenshotShortcut      string
+	boundColorPickerShortcut     string
+	boundKeepAwakeShortcut       string
+	pendingSettingsTab           string
+	savedPopupInputSource        string
+	settingsCentered             bool
+	contextMenuOpen              atomic.Bool
+	scratchpadPinned             atomic.Bool
+	suppressBlurUntil            atomic.Int64
+	suppressPhrasesBlurUntil     atomic.Int64
+	suppressScratchpadBlurUntil  atomic.Int64
+	suppressScreenshotBlurUntil  atomic.Int64
+	suppressColorPickerBlurUntil atomic.Int64
 	suppressShortcutsUntil      atomic.Int64
 	lastBlurHideAt              atomic.Int64
 }
@@ -151,7 +163,7 @@ func (d *DesktopApp) Emit(eventName string, payload any) {
 	if d.shuttingDown.Load() {
 		return
 	}
-	if eventName == "clip:changed" || eventName == "phrases:changed" {
+	if eventName == "clip:changed" || eventName == "phrases:changed" || eventName == "scratchpad:changed" {
 		d.mu.Lock()
 		ctrl := d.syncCtrl
 		d.mu.Unlock()
@@ -469,6 +481,18 @@ func formatPhrasesMenuLabel(sc string) string {
 	return formatPhrasesMenuLabelForOS(runtime.GOOS, sc)
 }
 
+func formatScratchpadMenuLabelForOS(goos, sc string) string {
+	formatted := formatShortcutForOS(goos, sc)
+	if formatted == "" {
+		return "随手记"
+	}
+	return fmt.Sprintf("随手记 (%s)", formatted)
+}
+
+func formatScratchpadMenuLabel(sc string) string {
+	return formatScratchpadMenuLabelForOS(runtime.GOOS, sc)
+}
+
 func formatScreenshotMenuLabelForOS(goos, sc string) string {
 	formatted := formatShortcutForOS(goos, sc)
 	if formatted == "" {
@@ -479,6 +503,18 @@ func formatScreenshotMenuLabelForOS(goos, sc string) string {
 
 func formatScreenshotMenuLabel(sc string) string {
 	return formatScreenshotMenuLabelForOS(runtime.GOOS, sc)
+}
+
+func formatColorPickerMenuLabelForOS(goos, sc string) string {
+	formatted := formatShortcutForOS(goos, sc)
+	if formatted == "" {
+		return "屏幕取色"
+	}
+	return fmt.Sprintf("屏幕取色 (%s)", formatted)
+}
+
+func formatColorPickerMenuLabel(sc string) string {
+	return formatColorPickerMenuLabelForOS(runtime.GOOS, sc)
 }
 
 func formatKeepAwakeMenuLabelForOS(goos, sc string) string {
@@ -655,6 +691,45 @@ func (d *DesktopApp) setupWindows() {
 		d.hidePhrasesPopupOnBlur()
 	})
 
+	d.scratchpadWin = d.wailsApp.Window.NewWithOptions(application.WebviewWindowOptions{
+		Name:             "scratchpad",
+		Title:            "ClipGear Scratchpad",
+		Width:            ScratchpadPopupWidth,
+		Height:           ScratchpadPopupHeight,
+		Frameless:        true,
+		AlwaysOnTop:      true,
+		Hidden:           true,
+		DisableResize:    true,
+		URL:              "/?view=scratchpad",
+		BackgroundType:   application.BackgroundTypeTransparent,
+		BackgroundColour: application.NewRGBA(0, 0, 0, 0),
+		Mac: application.MacWindow{
+			WindowClass: application.MacWindowClassPanel,
+			PanelPreferences: application.MacPanelPreferences{
+				FloatingPanel: true,
+				NonActivating: true,
+			},
+			Backdrop:     application.MacBackdropTransparent,
+			CornerRadius: 16,
+			WindowLevel:  application.MacWindowLevelPopUpMenu,
+			CollectionBehavior: application.MacWindowCollectionBehaviorCanJoinAllSpaces |
+				application.MacWindowCollectionBehaviorFullScreenAuxiliary |
+				application.MacWindowCollectionBehaviorTransient,
+		},
+		Windows: application.WindowsWindow{
+			DisableFramelessWindowDecorations: true,
+			HiddenOnTaskbar:                   true,
+			DisableMenu:                       true,
+		},
+	})
+
+	d.scratchpadWin.OnWindowEvent(events.Common.WindowLostFocus, func(_ *application.WindowEvent) {
+		if d.shuttingDown.Load() || d.scratchpadPinned.Load() || time.Now().UnixMilli() < d.suppressScratchpadBlurUntil.Load() {
+			return
+		}
+		d.hideScratchpadPopupOnBlur()
+	})
+
 	d.settingsWin = d.wailsApp.Window.NewWithOptions(application.WebviewWindowOptions{
 		Name:   "settings",
 		Title:  "ClipGear 偏好设置",
@@ -726,10 +801,19 @@ func (d *DesktopApp) setupTray(iconBytes []byte) {
 	d.phrasesItem.OnClick(func(_ *application.Context) {
 		d.ShowPhrasesPopup()
 	})
+	d.scratchpadItem = menu.Add(formatScratchpadMenuLabel(cfg.ScratchpadShortcut))
+	d.scratchpadItem.OnClick(func(_ *application.Context) {
+		d.ShowScratchpadPopup()
+	})
 	d.screenshotItem = menu.Add(formatScreenshotMenuLabel(cfg.ScreenshotShortcut))
 	d.screenshotItem.SetHidden(!cfg.ScreenshotEnabled)
 	d.screenshotItem.OnClick(func(_ *application.Context) {
 		_ = d.TriggerScreenshotFromUI()
+	})
+	d.colorPickerItem = menu.Add(formatColorPickerMenuLabel(cfg.ColorPickerShortcut))
+	d.colorPickerItem.SetHidden(!cfg.ColorPickerEnabled)
+	d.colorPickerItem.OnClick(func(_ *application.Context) {
+		_ = d.TriggerColorPickerFromUI()
 	})
 	d.keepAwakeItem = menu.AddCheckbox(
 		formatKeepAwakeMenuLabel(cfg.KeepAwakeShortcut),
@@ -803,9 +887,16 @@ func (d *DesktopApp) setupConfigSync() {
 		if d.phrasesItem != nil {
 			d.phrasesItem.SetLabel(formatPhrasesMenuLabel(newCfg.QuickPhraseShortcut))
 		}
+		if d.scratchpadItem != nil {
+			d.scratchpadItem.SetLabel(formatScratchpadMenuLabel(newCfg.ScratchpadShortcut))
+		}
 		if d.screenshotItem != nil {
 			d.screenshotItem.SetLabel(formatScreenshotMenuLabel(newCfg.ScreenshotShortcut))
 			d.screenshotItem.SetHidden(!newCfg.ScreenshotEnabled)
+		}
+		if d.colorPickerItem != nil {
+			d.colorPickerItem.SetLabel(formatColorPickerMenuLabel(newCfg.ColorPickerShortcut))
+			d.colorPickerItem.SetHidden(!newCfg.ColorPickerEnabled)
 		}
 		if d.keepAwakeItem != nil {
 			d.keepAwakeItem.SetLabel(formatKeepAwakeMenuLabel(newCfg.KeepAwakeShortcut))
@@ -821,6 +912,9 @@ func (d *DesktopApp) setupConfigSync() {
 			application.InvokeAsync(func() {
 				if newCfg.ScreenshotEnabled {
 					d.ensureScreenshotWindow()
+				}
+				if newCfg.ColorPickerEnabled {
+					d.ensureColorPickerWindow()
 				}
 				d.syncBoundShortcutsWithConfig(newCfg)
 			})
@@ -841,9 +935,17 @@ func (d *DesktopApp) setupInitialShortcut() {
 				_ = d.winInt.ConfigureFloatingPanel(uintptr(nw))
 			}
 		}
+		if d.scratchpadWin != nil && d.winInt != nil {
+			if nw := d.scratchpadWin.NativeWindow(); nw != nil {
+				_ = d.winInt.ConfigureFloatingPanel(uintptr(nw))
+			}
+		}
 		cfg := d.cfgMgr.Get()
 		if cfg.ScreenshotEnabled {
 			d.ensureScreenshotWindow()
+		}
+		if cfg.ColorPickerEnabled {
+			d.ensureColorPickerWindow()
 		}
 		if cfg.GlobalShortcut != "" {
 			if err := d.RebindGlobalShortcut("", cfg.GlobalShortcut); err != nil {
@@ -869,6 +971,19 @@ func (d *DesktopApp) setupInitialShortcut() {
 				})
 			}
 		}
+		if cfg.ScratchpadShortcut != "" {
+			if err := d.RebindScratchpadShortcut("", cfg.ScratchpadShortcut); err != nil {
+				d.mu.Lock()
+				if d.shortcutConflict == "" {
+					d.shortcutConflict = err.Error()
+				}
+				d.mu.Unlock()
+				d.Emit("shortcut:conflict", map[string]any{
+					"shortcut": cfg.ScratchpadShortcut,
+					"message":  err.Error(),
+				})
+			}
+		}
 		if cfg.ScreenshotEnabled && cfg.ScreenshotShortcut != "" {
 			if err := d.RebindScreenshotShortcut("", cfg.ScreenshotShortcut); err != nil {
 				d.mu.Lock()
@@ -878,6 +993,19 @@ func (d *DesktopApp) setupInitialShortcut() {
 				d.mu.Unlock()
 				d.Emit("shortcut:conflict", map[string]any{
 					"shortcut": cfg.ScreenshotShortcut,
+					"message":  err.Error(),
+				})
+			}
+		}
+		if cfg.ColorPickerEnabled && cfg.ColorPickerShortcut != "" {
+			if err := d.RebindColorPickerShortcut("", cfg.ColorPickerShortcut); err != nil {
+				d.mu.Lock()
+				if d.shortcutConflict == "" {
+					d.shortcutConflict = err.Error()
+				}
+				d.mu.Unlock()
+				d.Emit("shortcut:conflict", map[string]any{
+					"shortcut": cfg.ColorPickerShortcut,
 					"message":  err.Error(),
 				})
 			}
@@ -962,6 +1090,32 @@ func (d *DesktopApp) RebindScreenshotShortcut(oldSc, newSc string) error {
 	return nil
 }
 
+func (d *DesktopApp) RebindColorPickerShortcut(oldSc, newSc string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if oldSc != "" {
+		_ = d.wailsApp.GlobalShortcut.Unregister(normalizeWailsAccelerator(oldSc))
+	}
+	if strings.TrimSpace(newSc) == "" {
+		d.boundColorPickerShortcut = ""
+		return nil
+	}
+	acc := normalizeWailsAccelerator(newSc)
+	if err := d.wailsApp.GlobalShortcut.Register(acc, func() {
+		d.StartColorPicker(false)
+	}); err != nil {
+		if oldSc != "" {
+			_ = d.wailsApp.GlobalShortcut.Register(normalizeWailsAccelerator(oldSc), func() {
+				d.StartColorPicker(false)
+			})
+		}
+		return fmt.Errorf("屏幕取色快捷键 %s 已被占用或无效: %w", newSc, err)
+	}
+	d.boundColorPickerShortcut = newSc
+	return nil
+}
+
 func (d *DesktopApp) RebindQuickPhraseShortcut(oldSc, newSc string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -988,6 +1142,32 @@ func (d *DesktopApp) RebindQuickPhraseShortcut(oldSc, newSc string) error {
 	return nil
 }
 
+func (d *DesktopApp) RebindScratchpadShortcut(oldSc, newSc string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if oldSc != "" {
+		_ = d.wailsApp.GlobalShortcut.Unregister(normalizeWailsAccelerator(oldSc))
+	}
+	if strings.TrimSpace(newSc) == "" {
+		d.boundScratchpadShortcut = ""
+		return nil
+	}
+	acc := normalizeWailsAccelerator(newSc)
+	if err := d.wailsApp.GlobalShortcut.Register(acc, func() {
+		d.ToggleScratchpadPopup()
+	}); err != nil {
+		if oldSc != "" {
+			_ = d.wailsApp.GlobalShortcut.Register(normalizeWailsAccelerator(oldSc), func() {
+				d.ToggleScratchpadPopup()
+			})
+		}
+		return fmt.Errorf("随手记快捷键 %s 已被占用或无效: %w", newSc, err)
+	}
+	d.boundScratchpadShortcut = newSc
+	return nil
+}
+
 func (d *DesktopApp) syncBoundShortcutsWithConfig(cfg config.AppConfig) {
 	if d.shuttingDown.Load() || d.wailsApp == nil {
 		return
@@ -995,7 +1175,9 @@ func (d *DesktopApp) syncBoundShortcutsWithConfig(cfg config.AppConfig) {
 	d.mu.Lock()
 	curGlobal := d.boundGlobalShortcut
 	curPhrase := d.boundQuickPhraseShortcut
+	curScratch := d.boundScratchpadShortcut
 	curSc := d.boundScreenshotShortcut
+	curCp := d.boundColorPickerShortcut
 	curKa := d.boundKeepAwakeShortcut
 	d.mu.Unlock()
 
@@ -1009,9 +1191,20 @@ func (d *DesktopApp) syncBoundShortcutsWithConfig(cfg config.AppConfig) {
 			d.Emit("app:toast", map[string]any{"level": "warn", "message": err.Error()})
 		}
 	}
+	if cfg.ScratchpadShortcut != curScratch {
+		if err := d.RebindScratchpadShortcut(curScratch, cfg.ScratchpadShortcut); err != nil {
+			d.Emit("app:toast", map[string]any{"level": "warn", "message": err.Error()})
+		}
+	}
 	wantSc := effectiveScreenshotShortcut(cfg)
 	if wantSc != curSc {
 		if err := d.RebindScreenshotShortcut(curSc, wantSc); err != nil {
+			d.Emit("app:toast", map[string]any{"level": "warn", "message": err.Error()})
+		}
+	}
+	wantCp := effectiveColorPickerShortcut(cfg)
+	if wantCp != curCp {
+		if err := d.RebindColorPickerShortcut(curCp, wantCp); err != nil {
 			d.Emit("app:toast", map[string]any{"level": "warn", "message": err.Error()})
 		}
 	}
@@ -1115,10 +1308,11 @@ func (d *DesktopApp) StartScreenshot(fromUI bool) {
 		return
 	}
 
-	popupWasVisible := d.isPopupVisible() || d.isPhrasesPopupVisible()
+	popupWasVisible := d.isPopupVisible() || d.isPhrasesPopupVisible() || d.isScratchpadPopupVisible()
 	if fromUI || popupWasVisible {
 		d.HidePopup()
 		d.HidePhrasesPopup()
+		d.HideScratchpadPopup()
 	}
 
 	go func() {
@@ -1175,6 +1369,168 @@ func (d *DesktopApp) StartScreenshot(fromUI bool) {
 			win.Show()
 			win.Focus()
 			d.Emit("screenshot:session", info)
+		}
+
+		if d.wailsApp != nil {
+			application.InvokeAsync(showFn)
+		} else {
+			showFn()
+		}
+	}()
+}
+
+func (d *DesktopApp) ensureColorPickerWindow() *application.WebviewWindow {
+	if d.wailsApp == nil || d.shuttingDown.Load() {
+		return nil
+	}
+	d.mu.Lock()
+	if d.colorPickerWin != nil {
+		win := d.colorPickerWin
+		d.mu.Unlock()
+		return win
+	}
+	d.mu.Unlock()
+
+	win := d.wailsApp.Window.NewWithOptions(application.WebviewWindowOptions{
+		Name:             "colorpicker",
+		Title:            "ClipGear Color Picker",
+		Width:            800,
+		Height:           600,
+		Frameless:        true,
+		AlwaysOnTop:      true,
+		Hidden:           true,
+		DisableResize:    true,
+		URL:              "/?view=colorpicker",
+		BackgroundType:   application.BackgroundTypeTransparent,
+		BackgroundColour: application.NewRGBA(0, 0, 0, 0),
+		Mac: application.MacWindow{
+			WindowClass: application.MacWindowClassPanel,
+			PanelPreferences: application.MacPanelPreferences{
+				FloatingPanel: true,
+				NonActivating: true,
+			},
+			Backdrop:    application.MacBackdropTransparent,
+			CornerType:  application.MacWindowCornerTypeSquare,
+			WindowLevel: application.MacWindowLevelPopUpMenu,
+			CollectionBehavior: application.MacWindowCollectionBehaviorCanJoinAllSpaces |
+				application.MacWindowCollectionBehaviorFullScreenAuxiliary |
+				application.MacWindowCollectionBehaviorTransient,
+		},
+		Windows: application.WindowsWindow{
+			DisableFramelessWindowDecorations: true,
+			HiddenOnTaskbar:                   true,
+			DisableMenu:                       true,
+		},
+	})
+	win.RegisterHook(events.Common.WindowClosing, func(e *application.WindowEvent) {
+		d.HideColorPickerOverlay()
+		e.Cancel()
+	})
+	win.OnWindowEvent(events.Common.WindowLostFocus, func(_ *application.WindowEvent) {
+		if d.shuttingDown.Load() || time.Now().UnixMilli() < d.suppressColorPickerBlurUntil.Load() {
+			return
+		}
+		d.HideColorPickerOverlay()
+	})
+
+	d.mu.Lock()
+	d.colorPickerWin = win
+	d.mu.Unlock()
+	return win
+}
+
+func (d *DesktopApp) HideColorPickerOverlay() {
+	if d.screenshotMgr != nil {
+		d.screenshotMgr.CancelColorPickerSession("")
+	}
+	d.mu.Lock()
+	win := d.colorPickerWin
+	d.mu.Unlock()
+	if win != nil {
+		win.Hide()
+	}
+	d.Emit("colorpicker:cancelled", nil)
+}
+
+func (d *DesktopApp) TriggerColorPickerFromUI() error {
+	if d.cfgMgr != nil && !d.cfgMgr.Get().ColorPickerEnabled {
+		return errColorPickerDisabled
+	}
+	d.StartColorPicker(true)
+	return nil
+}
+
+func (d *DesktopApp) StartColorPicker(fromUI bool) {
+	if d.shuttingDown.Load() || d.screenshotMgr == nil {
+		return
+	}
+	if d.cfgMgr != nil && !d.cfgMgr.Get().ColorPickerEnabled {
+		return
+	}
+	if !d.colorPickerStarting.CompareAndSwap(false, true) {
+		return
+	}
+
+	popupWasVisible := d.isPopupVisible() || d.isPhrasesPopupVisible() || d.isScratchpadPopupVisible()
+	if fromUI || popupWasVisible {
+		d.HidePopup()
+		d.HidePhrasesPopup()
+		d.HideScratchpadPopup()
+	}
+
+	go func() {
+		defer d.colorPickerStarting.Store(false)
+
+		if !d.screenshotMgr.IsTrusted() {
+			msg := "请先在系统设置中授予屏幕录制权限（首次授权后需重启 ClipGear 生效）"
+			if d.wailsApp != nil {
+				application.InvokeAsync(func() {
+					d.OpenSettingsTab("general")
+					d.Emit("app:toast", map[string]any{"level": "warn", "message": msg})
+				})
+			} else {
+				d.OpenSettingsTab("general")
+				d.Emit("app:toast", map[string]any{"level": "warn", "message": msg})
+			}
+			return
+		}
+
+		if fromUI || popupWasVisible {
+			time.Sleep(160 * time.Millisecond)
+		}
+
+		info, disp, err := d.screenshotMgr.StartColorPickerSession()
+		if err != nil {
+			d.Emit("app:toast", map[string]any{"level": "error", "message": "屏幕取色失败: " + err.Error()})
+			return
+		}
+
+		showFn := func() {
+			if d.shuttingDown.Load() {
+				d.screenshotMgr.CancelColorPickerSession(info.SessionID)
+				return
+			}
+			win := d.ensureColorPickerWindow()
+			if win == nil {
+				d.Emit("colorpicker:session", info)
+				return
+			}
+			d.suppressColorPickerBlurUntil.Store(time.Now().Add(350 * time.Millisecond).UnixMilli())
+			configuredNatively := false
+			if d.capturer != nil {
+				if nw := win.NativeWindow(); nw != nil {
+					if err := d.capturer.ConfigureScreenshotWindow(uintptr(nw), disp); err == nil {
+						configuredNatively = true
+					}
+				}
+			}
+			if !configuredNatively {
+				win.SetPosition(disp.LogicalX, disp.LogicalY)
+				win.SetSize(disp.LogicalW, disp.LogicalH)
+			}
+			win.Show()
+			win.Focus()
+			d.Emit("colorpicker:session", info)
 		}
 
 		if d.wailsApp != nil {
@@ -1299,6 +1655,9 @@ func (d *DesktopApp) showPopupInternal(fromTrayClick bool) {
 	if d.phrasesWin != nil && d.isPhrasesPopupVisible() {
 		d.suppressPhrasesBlurUntil.Store(time.Now().Add(200 * time.Millisecond).UnixMilli())
 		d.phrasesWin.Hide()
+	} else if d.scratchpadWin != nil && d.isScratchpadPopupVisible() && !d.scratchpadPinned.Load() {
+		d.suppressScratchpadBlurUntil.Store(time.Now().Add(200 * time.Millisecond).UnixMilli())
+		d.scratchpadWin.Hide()
 	} else {
 		_ = d.winInt.CapturePreviousApp(model.AppBundleID)
 	}
@@ -1487,6 +1846,86 @@ func (d *DesktopApp) HidePhrasesPopup() {
 	if !d.isPopupVisible() {
 		d.restorePopupInputSource()
 	}
+}
+
+func (d *DesktopApp) isScratchpadPopupVisible() bool {
+	if d.scratchpadWin == nil {
+		return false
+	}
+	if visChecker, ok := d.winInt.(nativeWindowVisibilityChecker); ok {
+		if nw := d.scratchpadWin.NativeWindow(); nw != nil {
+			return visChecker.IsWindowVisible(uintptr(nw))
+		}
+	}
+	return d.scratchpadWin.IsVisible()
+}
+
+func (d *DesktopApp) SetScratchpadPinned(pinned bool) {
+	d.scratchpadPinned.Store(pinned)
+}
+
+func (d *DesktopApp) ToggleScratchpadPopup() {
+	if time.Now().UnixMilli() < d.suppressShortcutsUntil.Load() {
+		return
+	}
+	if d.isScratchpadPopupVisible() {
+		d.HideScratchpadPopup()
+		return
+	}
+	d.ShowScratchpadPopup()
+}
+
+func (d *DesktopApp) ShowScratchpadPopup() {
+	if d.popupWin != nil && d.isPopupVisible() {
+		d.suppressBlurUntil.Store(time.Now().Add(200 * time.Millisecond).UnixMilli())
+		d.contextMenuOpen.Store(false)
+		d.popupWin.Hide()
+		d.restorePopupInputSource()
+	}
+	if d.phrasesWin != nil && d.isPhrasesPopupVisible() {
+		d.suppressPhrasesBlurUntil.Store(time.Now().Add(200 * time.Millisecond).UnixMilli())
+		d.phrasesWin.Hide()
+	}
+	cfg := d.cfgMgr.Get()
+	d.suppressScratchpadBlurUntil.Store(time.Now().Add(180 * time.Millisecond).UnixMilli())
+
+	if x, y, err := d.winInt.ComputePopupOrigin(platform.PopupPosition(cfg.PopupPosition), ScratchpadPopupWidth, ScratchpadPopupHeight); err == nil {
+		if d.scratchpadWin != nil {
+			d.scratchpadWin.SetPosition(x, y)
+		}
+	}
+	var nwPtr uintptr
+	if d.scratchpadWin != nil {
+		if nw := d.scratchpadWin.NativeWindow(); nw != nil {
+			nwPtr = uintptr(nw)
+			_ = d.winInt.ConfigureFloatingPanel(nwPtr)
+		}
+		d.scratchpadWin.Show()
+		d.scratchpadWin.Focus()
+		if nwPtr != 0 {
+			if focuser, ok := d.winInt.(floatingPanelFocuser); ok {
+				focuser.FocusFloatingPanel(nwPtr)
+			}
+		}
+	}
+	d.Emit("scratchpad:shown", map[string]any{
+		"pinned": d.scratchpadPinned.Load(),
+	})
+}
+
+func (d *DesktopApp) hideScratchpadPopupOnBlur() {
+	if d.scratchpadWin != nil {
+		d.scratchpadWin.Hide()
+	}
+	d.Emit("scratchpad:hidden", nil)
+}
+
+func (d *DesktopApp) HideScratchpadPopup() {
+	d.scratchpadPinned.Store(false)
+	if d.scratchpadWin != nil {
+		d.scratchpadWin.Hide()
+	}
+	d.Emit("scratchpad:hidden", nil)
 }
 
 func (d *DesktopApp) OpenSettings() {

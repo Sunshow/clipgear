@@ -88,7 +88,17 @@ export interface PhraseGroup {
   updatedAt: number
 }
 
+export interface ScratchNote {
+  id: string
+  title: string
+  content: string
+  sortOrder: number
+  createdAt: number
+  updatedAt: number
+}
+
 export type KeepAwakeMode = 'display' | 'system'
+export type ColorFormat = 'hex' | 'rgb' | 'hsl'
 
 export interface KeepAwakeStatus {
   active: boolean
@@ -98,11 +108,15 @@ export interface KeepAwakeStatus {
 export interface AppConfig {
   globalShortcut: string
   quickPhraseShortcut?: string
+  scratchpadShortcut?: string
   prevTabShortcut: string
   nextTabShortcut: string
   plainPasteShortcut: string
   screenshotEnabled?: boolean
   screenshotShortcut?: string
+  colorPickerEnabled?: boolean
+  colorPickerFormat?: ColorFormat
+  colorPickerShortcut?: string
   keepAwakeEnabled?: boolean
   keepAwakeMode?: KeepAwakeMode
   keepAwakeShortcut?: string
@@ -263,6 +277,34 @@ export interface ScreenshotSelectionInput {
   y: number
   w: number
   h: number
+}
+
+export interface ColorPickerSessionInfo {
+  sessionId: string
+  displayUrl: string
+  pixelWidth: number
+  pixelHeight: number
+  scaleFactor: number
+  format: ColorFormat
+}
+
+export interface ColorSample {
+  x: number
+  y: number
+  r: number
+  g: number
+  b: number
+  hex: string
+  rgb: string
+  hsl: string
+  formatted?: string
+}
+
+export interface ColorPickInput {
+  sessionId: string
+  x: number
+  y: number
+  format: ColorFormat
 }
 
 export interface InputSourceInfo {

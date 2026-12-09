@@ -80,6 +80,7 @@ func (s *SQLiteStore) ResetLocalDataForAccountSwitch(ctx context.Context) error 
 		`DELETE FROM collections`,
 		`DELETE FROM phrase_slots`,
 		`DELETE FROM phrase_groups`,
+		`DELETE FROM scratch_notes`,
 		`DELETE FROM sync_outbox`,
 		`DELETE FROM synced_blobs`,
 		`DELETE FROM sync_collection_links`,
@@ -147,6 +148,12 @@ func (s *SQLiteStore) ResetForNewVaultEpoch(ctx context.Context, newEpoch int, n
 		}
 		if _, err := tx.ExecContext(ctx,
 			`UPDATE phrase_slots SET origin_device_id = ? WHERE deleted_at IS NULL AND origin_device_id = ''`,
+			prev.BoundDeviceID,
+		); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE scratch_notes SET origin_device_id = ? WHERE deleted_at IS NULL AND origin_device_id = ''`,
 			prev.BoundDeviceID,
 		); err != nil {
 			return err
@@ -363,6 +370,17 @@ func (s *SQLiteStore) ListOutboxCandidates(ctx context.Context, limit int, nowMs
 
 		case syncproto.EntityTypeUserSettings:
 			cand, stale, loadErr := s.loadUserSettingsOutboxCandidate(ctx, e.seq, e.entityID)
+			if loadErr != nil {
+				return nil, loadErr
+			}
+			if stale {
+				staleSeqs = append(staleSeqs, e.seq)
+				continue
+			}
+			candidates = append(candidates, cand)
+
+		case syncproto.EntityTypeScratchNote:
+			cand, stale, loadErr := s.loadScratchNoteOutboxCandidate(ctx, e.seq, e.entityID)
 			if loadErr != nil {
 				return nil, loadErr
 			}
@@ -1207,6 +1225,7 @@ func (s *SQLiteStore) ApplyRemoteBatch(ctx context.Context, input RemoteBatchInp
 	seenSyncedFileItems := make(map[string]struct{})
 	touchedCollections := false
 	touchedPhraseGroups := false
+	touchedScratchNotes := false
 
 	addThumbDownload := func(t PendingThumbDownload) {
 		if t.ItemID == "" || t.ImageBlobHash == "" || t.ThumbPlainSHA == "" || t.ThumbBlobID == "" {
@@ -2121,7 +2140,23 @@ func (s *SQLiteStore) ApplyRemoteBatch(ctx context.Context, input RemoteBatchInp
 			}
 			copied := mergedSettings
 			res.AppliedSettings = &copied
+
+		case syncproto.EntityTypeScratchNote:
+			changed, touched, sErr := applyRemoteScratchNoteTx(ctx, tx, ent, localDeviceID)
+			if sErr != nil {
+				return nil, sErr
+			}
+			if changed {
+				res.ScratchNotesChanged = true
+			}
+			if touched {
+				touchedScratchNotes = true
+			}
 		}
+	}
+
+	if touchedScratchNotes {
+		hideUntouchedSeedScratchNotesTx(ctx, tx)
 	}
 
 	if touchedPhraseGroups {

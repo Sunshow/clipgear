@@ -60,9 +60,19 @@ const CUSTOMIZABLE_SHORTCUTS: Array<{
     desc: '快速呼出 1~0 预设短语列表（单按数字粘贴并回车提交，按住 Option/Alt 仅粘贴）',
   },
   {
+    field: 'scratchpadShortcut',
+    label: '随手记草稿板（可选）',
+    desc: '快速呼出多页随手记悬浮面板（支持自动保存、钉住置顶与端到端加密云同步）',
+  },
+  {
     field: 'screenshotShortcut',
     label: '全局截图（可选）',
     desc: '默认留空以免与常用办公软件冲突；需先在「通用」中启用截图功能',
+  },
+  {
+    field: 'colorPickerShortcut',
+    label: '屏幕取色（可选）',
+    desc: '默认留空以免冲突；需先在「通用」中启用屏幕取色器',
   },
   {
     field: 'keepAwakeShortcut',
@@ -93,6 +103,7 @@ const BUILTIN_SHORTCUT_HINTS: Array<{ keys: string; label: string }> = isWin
       { keys: 'Enter', label: '原格式粘贴选中项' },
       { keys: 'Ctrl+1 ~ Ctrl+9', label: '直接粘贴前 1~9 项' },
       { keys: 'Space / Ctrl+Y', label: '快速预览 / 编辑文本' },
+      { keys: 'Ctrl+O', label: '直接打开链接或文件' },
       { keys: 'Tab / Shift+Tab', label: '循环切换顶部标签' },
       { keys: 'Ctrl+P', label: '置顶 / 取消置顶记录' },
       { keys: 'Ctrl+Backspace', label: '删除当前选中记录' },
@@ -103,6 +114,7 @@ const BUILTIN_SHORTCUT_HINTS: Array<{ keys: string; label: string }> = isWin
       { keys: '↩', label: '原格式粘贴选中项' },
       { keys: '⌘1 ~ ⌘9', label: '直接粘贴前 1~9 项' },
       { keys: 'Space / ⌘Y', label: '快速预览 / 编辑文本' },
+      { keys: '⌘O', label: '直接打开链接或文件' },
       { keys: 'Tab / ⇧Tab', label: '循环切换顶部标签' },
       { keys: '⌘P', label: '置顶 / 取消置顶记录' },
       { keys: '⌘⌫', label: '删除当前选中记录' },
@@ -157,6 +169,11 @@ function normalizeConfig(raw: AppConfig): AppConfig {
   return {
     ...withDefaultShortcuts(raw, isWin),
     screenshotEnabled: Boolean(raw.screenshotEnabled),
+    colorPickerEnabled: Boolean(raw.colorPickerEnabled),
+    colorPickerFormat:
+      raw.colorPickerFormat === 'rgb' || raw.colorPickerFormat === 'hsl'
+        ? raw.colorPickerFormat
+        : 'hex',
     keepAwakeEnabled: Boolean(raw.keepAwakeEnabled),
     keepAwakeMode: raw.keepAwakeMode === 'system' ? 'system' : 'display',
     forcePopupInputSource: Boolean(raw.forcePopupInputSource),
@@ -263,7 +280,11 @@ async function loadAll() {
     axTrusted.value = trusted
     inputSources.value = Array.isArray(loadedInputs) ? loadedInputs : []
   }
-  if (loadedCfg.screenshotEnabled && !isWin && props.api.getScreenCaptureStatus) {
+  if (
+    (loadedCfg.screenshotEnabled || loadedCfg.colorPickerEnabled) &&
+    !isWin &&
+    props.api.getScreenCaptureStatus
+  ) {
     const scOk = await props.api.getScreenCaptureStatus().catch(() => false)
     if (!unmounted && myLoadSeq === loadSeq) {
       scTrusted.value = scOk
@@ -414,6 +435,16 @@ async function onRequestAccessibility() {
 async function onToggleScreenshotEnabled() {
   const ok = await saveConfig()
   if (!ok || unmounted || !cfg.value?.screenshotEnabled || isWin) return
+  await ensureScreenCaptureCheckedOrRequested()
+}
+
+async function onToggleColorPickerEnabled() {
+  const ok = await saveConfig()
+  if (!ok || unmounted || !cfg.value?.colorPickerEnabled || isWin) return
+  await ensureScreenCaptureCheckedOrRequested()
+}
+
+async function ensureScreenCaptureCheckedOrRequested() {
   try {
     if (props.api.getScreenCaptureStatus) {
       const alreadyOk = await props.api.getScreenCaptureStatus()
@@ -995,6 +1026,85 @@ onUnmounted(() => {
               <button
                 type="button"
                 data-testid="restart-for-screencapture-btn"
+                class="px-2.5 py-1.5 rounded-lg border border-black/15 dark:border-white/15 bg-white dark:bg-neutral-800 hover:bg-black/5 dark:hover:bg-white/10"
+                @click="onRestartApp"
+              >
+                立即重启
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div
+          data-testid="color-picker-settings-card"
+          class="p-3 rounded-xl border border-black/10 dark:border-white/10 space-y-2.5"
+        >
+          <label class="flex items-start gap-2 cursor-pointer">
+            <input
+              v-model="cfg.colorPickerEnabled"
+              data-testid="toggle-color-picker-enabled"
+              type="checkbox"
+              class="mt-0.5"
+              @change="onToggleColorPickerEnabled"
+            />
+            <div>
+              <div class="font-medium">启用屏幕取色器</div>
+              <div class="text-neutral-500 mt-0.5">
+                开启后在主弹窗顶部与托盘右键菜单提供像素级放大镜取色入口，点击即可复制颜色并自动存入「颜色」分类
+              </div>
+            </div>
+          </label>
+
+          <div
+            v-if="cfg.colorPickerEnabled"
+            data-testid="color-picker-format-row"
+            class="pt-2 border-t border-black/8 dark:border-white/10 flex items-center justify-between gap-3"
+          >
+            <label class="text-neutral-600 dark:text-neutral-300 shrink-0">默认复制格式</label>
+            <select
+              v-model="cfg.colorPickerFormat"
+              data-testid="select-color-picker-format"
+              class="min-w-[200px] max-w-[300px] px-2.5 py-1.5 rounded-lg border border-black/15 dark:border-white/15 bg-white dark:bg-neutral-800"
+              @change="saveConfig"
+            >
+              <option value="hex">HEX (#RRGGBB)</option>
+              <option value="rgb">RGB (rgb(r, g, b))</option>
+              <option value="hsl">HSL (hsl(h, s%, l%))</option>
+            </select>
+          </div>
+
+          <div
+            v-if="cfg.colorPickerEnabled && !cfg.screenshotEnabled && !isWin"
+            data-testid="colorpicker-permission-row"
+            class="pt-2 border-t border-black/8 dark:border-white/10 flex items-center justify-between gap-3"
+          >
+            <div class="min-w-0">
+              <div
+                class="font-medium"
+                :class="scTrusted ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'"
+              >
+                {{ scTrusted ? '屏幕录制权限已就绪' : '需要屏幕录制权限' }}
+              </div>
+              <div class="text-[11px] text-neutral-500 mt-0.5">
+                {{
+                  scTrusted
+                    ? '已支持读取屏幕像素色值与放大镜实时预览'
+                    : 'macOS 首次勾选「屏幕录制」授权后，需重启 ClipGear 方可生效'
+                }}
+              </div>
+            </div>
+            <div v-if="!scTrusted" class="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                data-testid="request-colorpicker-screencapture-btn"
+                class="px-2.5 py-1.5 rounded-lg bg-blue-600 text-white"
+                @click="onRequestScreenCapture"
+              >
+                前往授权
+              </button>
+              <button
+                type="button"
+                data-testid="restart-for-colorpicker-btn"
                 class="px-2.5 py-1.5 rounded-lg border border-black/15 dark:border-white/15 bg-white dark:bg-neutral-800 hover:bg-black/5 dark:hover:bg-white/10"
                 @click="onRestartApp"
               >

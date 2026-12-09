@@ -195,6 +195,19 @@ func (s *SQLiteStore) RunRetentionAndPurge(
 		); err != nil {
 			return nil, err
 		}
+		if _, err := tx.ExecContext(ctx, `
+			DELETE FROM scratch_notes
+			WHERE deleted_at IS NOT NULL
+			  AND deleted_at < ?
+			  AND id != ?
+			  AND NOT EXISTS (
+			      SELECT 1 FROM sync_outbox o
+			      WHERE o.entity_type = ? AND o.entity_id = scratch_notes.id
+			  )`,
+			purgeCutoff, model.DefaultScratchNoteID, syncproto.EntityTypeScratchNote,
+		); err != nil {
+			return nil, err
+		}
 	}
 
 	if err := tx.Commit(); err != nil {

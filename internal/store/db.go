@@ -65,6 +65,7 @@ type OutboxCandidate struct {
 	PhraseGroupPayload *syncproto.PhraseGroupPayload
 	PhraseSlotPayload  *syncproto.PhraseSlotPayload
 	SettingsPayload    *syncproto.UserSettingsPayload
+	ScratchNotePayload *syncproto.ScratchNotePayload
 }
 
 type RemoteDecodedEntity struct {
@@ -80,6 +81,7 @@ type RemoteDecodedEntity struct {
 	PhraseGroup     *syncproto.PhraseGroupPayload
 	PhraseSlot      *syncproto.PhraseSlotPayload
 	Settings        *syncproto.UserSettingsPayload
+	ScratchNote     *syncproto.ScratchNotePayload
 }
 
 type RemoteBatchInput struct {
@@ -113,9 +115,10 @@ type RelayCandidate struct {
 }
 
 type ApplyRemoteResult struct {
-	Changed           bool
-	PhrasesChanged    bool
-	AppliedSettings   *syncproto.UserSettingsPayload
+	Changed             bool
+	PhrasesChanged      bool
+	ScratchNotesChanged bool
+	AppliedSettings     *syncproto.UserSettingsPayload
 	Thumbs            []PendingThumbDownload
 	Prefetches        []PendingBlobPrefetch
 	SyncedFileItemIDs []string
@@ -151,6 +154,12 @@ type Store interface {
 	ClearPhraseSlot(ctx context.Context, groupID string, slotNum int, nowMs int64) error
 	SwapPhraseSlots(ctx context.Context, groupID string, slotA, slotB int, nowMs int64) error
 
+	ListScratchNotes(ctx context.Context) ([]model.ScratchNote, error)
+	CreateScratchNote(ctx context.Context, id, title, content string, nowMs int64) (*model.ScratchNote, error)
+	UpdateScratchNote(ctx context.Context, id, title, content string, nowMs int64) (*model.ScratchNote, error)
+	ReorderScratchNotes(ctx context.Context, orderedIDs []string, nowMs int64) error
+	DeleteScratchNote(ctx context.Context, id string, nowMs int64) error
+
 	RecordLocalSettingsChange(ctx context.Context, osKey string, common syncproto.CommonSyncedSettings, osPart syncproto.OSSpecificSettings, enqueueIfBound bool, nowMs int64) error
 	SeedInitialSettingsIfUnset(ctx context.Context, osKey string, common syncproto.CommonSyncedSettings, osPart syncproto.OSSpecificSettings, enqueueIfBound bool, nowMs int64) error
 	GetStoredUserSettings(ctx context.Context) (*syncproto.UserSettingsPayload, int64, error)
@@ -172,6 +181,7 @@ type Store interface {
 	ApplyRemoteBatch(ctx context.Context, input RemoteBatchInput) (*ApplyRemoteResult, error)
 	FinalizeSnapshotReconciliation(ctx context.Context, prevLastSyncAt int64, aliveClipIDs, aliveColIDs, aliveLinkIDs map[string]struct{}, nowMs int64) (changed bool, err error)
 	FinalizePhraseSnapshotReconciliation(ctx context.Context, prevLastSyncAt int64, aliveGroupIDs, aliveSlotIDs map[string]struct{}, nowMs int64) (changed bool, err error)
+	FinalizeScratchNoteSnapshotReconciliation(ctx context.Context, prevLastSyncAt int64, aliveNoteIDs map[string]struct{}, nowMs int64) (changed bool, err error)
 
 	ListRecentSourceApps(ctx context.Context, limit int) ([]model.SourceAppSummary, error)
 	GetStorageStats(ctx context.Context) (*model.StorageStats, error)

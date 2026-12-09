@@ -32,7 +32,9 @@ export function isPrimaryModifierOnly(
 export type ShortcutField =
   | 'globalShortcut'
   | 'quickPhraseShortcut'
+  | 'scratchpadShortcut'
   | 'screenshotShortcut'
+  | 'colorPickerShortcut'
   | 'keepAwakeShortcut'
   | 'plainPasteShortcut'
   | 'prevTabShortcut'
@@ -41,7 +43,9 @@ export type ShortcutField =
 export const DEFAULT_SHORTCUTS: Record<ShortcutField, string> = {
   globalShortcut: 'Shift+Super+V',
   quickPhraseShortcut: 'Shift+Super+K',
+  scratchpadShortcut: '',
   screenshotShortcut: '',
+  colorPickerShortcut: '',
   keepAwakeShortcut: '',
   plainPasteShortcut: 'Super+Enter',
   prevTabShortcut: 'Shift+Super+[',
@@ -51,7 +55,9 @@ export const DEFAULT_SHORTCUTS: Record<ShortcutField, string> = {
 export const WINDOWS_DEFAULT_SHORTCUTS: Record<ShortcutField, string> = {
   globalShortcut: 'Alt+Shift+V',
   quickPhraseShortcut: 'Alt+Shift+K',
+  scratchpadShortcut: '',
   screenshotShortcut: '',
+  colorPickerShortcut: '',
   keepAwakeShortcut: '',
   plainPasteShortcut: 'Ctrl+Enter',
   prevTabShortcut: 'Ctrl+Shift+[',
@@ -67,7 +73,9 @@ export function getDefaultShortcuts(
 export const SHORTCUT_FIELD_LABELS: Record<ShortcutField, string> = {
   globalShortcut: '全局唤起弹窗',
   quickPhraseShortcut: '快捷短语面板',
+  scratchpadShortcut: '随手记面板',
   screenshotShortcut: '全局截图',
+  colorPickerShortcut: '屏幕取色',
   keepAwakeShortcut: '切换阻止休眠',
   plainPasteShortcut: '纯文本粘贴',
   prevTabShortcut: '切换到左侧标签',
@@ -157,6 +165,7 @@ const RESERVED_SYSTEM_SHORTCUTS_MAC: Record<string, string> = {
 }
 
 const RESERVED_POPUP_SHORTCUTS_MAC: Record<string, string> = {
+  'Super+O': '打开链接或文件',
   'Super+Y': '预览 / 编辑',
   'Super+P': '置顶 / 取消置顶',
   'Super+Backspace': '删除记录',
@@ -179,6 +188,7 @@ const RESERVED_SYSTEM_SHORTCUTS_WIN: Record<string, string> = {
 }
 
 const RESERVED_POPUP_SHORTCUTS_WIN: Record<string, string> = {
+  'Ctrl+O': '打开链接或文件',
   'Ctrl+Y': '预览 / 编辑',
   'Ctrl+P': '置顶 / 取消置顶',
   'Ctrl+Backspace': '删除记录',
@@ -392,7 +402,9 @@ export function validateShortcutCandidate(
   if (
     field !== 'globalShortcut' &&
     field !== 'quickPhraseShortcut' &&
+    field !== 'scratchpadShortcut' &&
     field !== 'screenshotShortcut' &&
+    field !== 'colorPickerShortcut' &&
     field !== 'keepAwakeShortcut'
   ) {
     const popupReserved = popupMap[canonical]
@@ -404,7 +416,9 @@ export function validateShortcutCandidate(
   const allFields: ShortcutField[] = [
     'globalShortcut',
     'quickPhraseShortcut',
+    'scratchpadShortcut',
     'screenshotShortcut',
+    'colorPickerShortcut',
     'keepAwakeShortcut',
     'plainPasteShortcut',
     'prevTabShortcut',
@@ -433,8 +447,16 @@ export function withDefaultShortcuts<T extends Partial<AppConfig>>(
       raw.quickPhraseShortcut === undefined
         ? defaults.quickPhraseShortcut
         : raw.quickPhraseShortcut,
+    scratchpadShortcut:
+      raw.scratchpadShortcut === undefined
+        ? defaults.scratchpadShortcut
+        : raw.scratchpadShortcut,
     screenshotShortcut:
       raw.screenshotShortcut === undefined ? defaults.screenshotShortcut : raw.screenshotShortcut,
+    colorPickerShortcut:
+      raw.colorPickerShortcut === undefined
+        ? defaults.colorPickerShortcut
+        : raw.colorPickerShortcut,
     keepAwakeShortcut:
       raw.keepAwakeShortcut === undefined ? defaults.keepAwakeShortcut : raw.keepAwakeShortcut,
     plainPasteShortcut:

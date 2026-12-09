@@ -6,8 +6,11 @@ defineProps<{
   modelValue: string
   paused: boolean
   phrasesHint?: string
+  scratchpadHint?: string
   screenshotEnabled?: boolean
   screenshotHint?: string
+  colorPickerEnabled?: boolean
+  colorPickerHint?: string
   keepAwakeEnabled?: boolean
   keepAwakeActive?: boolean
   keepAwakeHint?: string
@@ -19,7 +22,9 @@ const emit = defineEmits<{
   (e: 'update:modelValue', v: string): void
   (e: 'resume'): void
   (e: 'openPhrases'): void
+  (e: 'openScratchpad'): void
   (e: 'startScreenshot'): void
+  (e: 'startColorPicker'): void
   (e: 'toggleKeepAwake'): void
   (e: 'openSettings'): void
 }>()
@@ -92,6 +97,29 @@ defineExpose({
     </button>
 
     <button
+      type="button"
+      data-testid="popup-scratchpad-btn"
+      :title="scratchpadHint || '随手记'"
+      class="p-1.5 rounded-lg text-neutral-500 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-black/5 dark:hover:bg-white/10 transition-colors"
+      @mousedown.prevent
+      @click="emit('openScratchpad')"
+    >
+      <svg
+        class="w-3.5 h-3.5"
+        viewBox="0 0 16 16"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="1.5"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+      >
+        <path d="M3.2 2.2h6.9l2.7 2.7v8.9a1 1 0 0 1-1 1H3.2a1 1 0 0 1-1-1V3.2a1 1 0 0 1 1-1Z" />
+        <path d="M9.8 2.2V5h2.8" />
+        <path d="M5 8.2h6M5 11h4.2" />
+      </svg>
+    </button>
+
+    <button
       v-if="screenshotEnabled"
       type="button"
       data-testid="popup-screenshot-btn"
@@ -111,6 +139,30 @@ defineExpose({
       >
         <path d="M4 1.8v9.2a1 1 0 0 0 1 1h9.2" />
         <path d="M1.8 4H11a1 1 0 0 1 1 1v9.2" />
+      </svg>
+    </button>
+
+    <button
+      v-if="colorPickerEnabled"
+      type="button"
+      data-testid="popup-color-picker-btn"
+      :title="colorPickerHint || '屏幕取色'"
+      class="p-1.5 rounded-lg text-neutral-500 hover:text-neutral-800 dark:hover:text-neutral-200 hover:bg-black/5 dark:hover:bg-white/10 transition-colors"
+      @mousedown.prevent
+      @click="emit('startColorPicker')"
+    >
+      <svg
+        class="w-3.5 h-3.5"
+        viewBox="0 0 16 16"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="1.5"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+      >
+        <path d="m10.2 3.2 2.6 2.6" />
+        <path d="m11.5 1.9 2.6 2.6a1.2 1.2 0 0 1 0 1.7l-1.5 1.5-2.8-2.8 1.5-1.5a1.2 1.2 0 0 1 1.7 0Z" />
+        <path d="M9.8 4.9 3.4 11.3l-.9 2.2 2.2-.9 6.4-6.4" />
       </svg>
     </button>
 

@@ -35,6 +35,7 @@ const (
 	EntityTypePhraseGroup    = "phrase_group"
 	EntityTypePhraseSlot     = "phrase_slot"
 	EntityTypeUserSettings   = "user_settings"
+	EntityTypeScratchNote    = "scratch_note"
 
 	UserSettingsEntityID = "default"
 )
@@ -47,7 +48,8 @@ func IsValidEntityType(entityType string) bool {
 		EntityTypeCollectionItem,
 		EntityTypePhraseGroup,
 		EntityTypePhraseSlot,
-		EntityTypeUserSettings:
+		EntityTypeUserSettings,
+		EntityTypeScratchNote:
 		return true
 	default:
 		return false
@@ -171,11 +173,22 @@ type PhraseSlotPayload struct {
 	CreatedAt       int64  `json:"createdAt"`
 }
 
+// ScratchNotePayload 为 entity_type = "scratch_note" 的加密前明文 JSON 载荷。
+type ScratchNotePayload struct {
+	ID        string `json:"id"`
+	Title     string `json:"title"`
+	Content   string `json:"content"`
+	SortOrder int    `json:"sortOrder"`
+	CreatedAt int64  `json:"createdAt"`
+}
+
 // OSSpecificSettings 描述按操作系统（darwin / windows）隔离同步的快捷键与输入法配置。
 type OSSpecificSettings struct {
 	GlobalShortcut        string `json:"globalShortcut"`
 	QuickPhraseShortcut   string `json:"quickPhraseShortcut"`
+	ScratchpadShortcut    string `json:"scratchpadShortcut,omitempty"`
 	ScreenshotShortcut    string `json:"screenshotShortcut"`
+	ColorPickerShortcut   string `json:"colorPickerShortcut,omitempty"`
 	KeepAwakeShortcut     string `json:"keepAwakeShortcut"`
 	PlainPasteShortcut    string `json:"plainPasteShortcut"`
 	PrevTabShortcut       string `json:"prevTabShortcut"`
@@ -190,6 +203,8 @@ type CommonSyncedSettings struct {
 	PopupPosition         string   `json:"popupPosition"`
 	MoveToTopOnPaste      bool     `json:"moveToTopOnPaste"`
 	ScreenshotEnabled     bool     `json:"screenshotEnabled"`
+	ColorPickerEnabled    bool     `json:"colorPickerEnabled,omitempty"`
+	ColorPickerFormat     string   `json:"colorPickerFormat,omitempty"`
 	KeepAwakeEnabled      bool     `json:"keepAwakeEnabled"`
 	KeepAwakeMode         string   `json:"keepAwakeMode"`
 	RetentionDays         int      `json:"retentionDays"`

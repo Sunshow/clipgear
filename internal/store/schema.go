@@ -166,6 +166,20 @@ CREATE TABLE IF NOT EXISTS phrase_slots (
 );
 
 CREATE INDEX IF NOT EXISTS idx_phrase_slots_echo ON phrase_slots(` + phraseEchoSQL + `) WHERE deleted_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS scratch_notes (
+    id               TEXT PRIMARY KEY,
+    title            TEXT NOT NULL DEFAULT '',
+    content          TEXT NOT NULL DEFAULT '',
+    sort_order       INTEGER NOT NULL DEFAULT 0,
+    created_at       INTEGER NOT NULL,
+    updated_at       INTEGER NOT NULL,
+    deleted_at       INTEGER DEFAULT NULL,
+    origin_device_id TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_scratch_notes_active
+    ON scratch_notes(sort_order ASC, created_at ASC) WHERE deleted_at IS NULL;
 `
 
 func ensureSchemaMigrations(db *sql.DB) error {

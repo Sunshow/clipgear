@@ -61,9 +61,17 @@ const phrasesHintLabel = computed(() => {
   const formatted = formatShortcutDisplay(effectiveShortcuts.value.quickPhraseShortcut, isWin)
   return formatted ? `快捷短语 (${formatted})` : '快捷短语'
 })
+const scratchpadHintLabel = computed(() => {
+  const formatted = formatShortcutDisplay(effectiveShortcuts.value.scratchpadShortcut, isWin)
+  return formatted ? `随手记 (${formatted})` : '随手记'
+})
 const screenshotHintLabel = computed(() => {
   const formatted = formatShortcutDisplay(effectiveShortcuts.value.screenshotShortcut, isWin)
   return formatted ? `截图 (${formatted})` : '截图'
+})
+const colorPickerHintLabel = computed(() => {
+  const formatted = formatShortcutDisplay(effectiveShortcuts.value.colorPickerShortcut, isWin)
+  return formatted ? `屏幕取色 (${formatted})` : '屏幕取色'
 })
 const keepAwakeHintLabel = computed(() => {
   const formatted = formatShortcutDisplay(effectiveShortcuts.value.keepAwakeShortcut, isWin)
@@ -257,6 +265,14 @@ function canSaveAsItem(item: { primaryType: string } | null | undefined): boolea
   return item?.primaryType === 'file' || item?.primaryType === 'image'
 }
 
+function canOpenDirectItem(item: { primaryType: string } | null | undefined): boolean {
+  return item?.primaryType === 'link' || item?.primaryType === 'file'
+}
+
+function canRevealInFolderItem(item: { primaryType: string } | null | undefined): boolean {
+  return item?.primaryType === 'file'
+}
+
 function canSaveToPhraseItem(item: { primaryType: string } | null | undefined): boolean {
   return Boolean(item && item.primaryType !== 'file' && item.primaryType !== 'image')
 }
@@ -343,6 +359,30 @@ async function onContextSaveAs(itemId: string) {
     state.previewDetail.value = null
     state.isEditingPreview.value = false
     await props.api.saveItemAs(itemId)
+  } catch (err) {
+    reportError(err)
+  }
+}
+
+async function onContextOpenItem(itemId: string, fileIndex = -1) {
+  closeContextMenu()
+  if (!props.api.openItem) return
+  try {
+    state.previewDetail.value = null
+    state.isEditingPreview.value = false
+    await props.api.openItem(itemId, fileIndex)
+  } catch (err) {
+    reportError(err)
+  }
+}
+
+async function onContextRevealItem(itemId: string, fileIndex = -1) {
+  closeContextMenu()
+  if (!props.api.revealItemInFolder) return
+  try {
+    state.previewDetail.value = null
+    state.isEditingPreview.value = false
+    await props.api.revealItemInFolder(itemId, fileIndex)
   } catch (err) {
     reportError(err)
   }
@@ -508,10 +548,53 @@ function onOpenPhrases() {
   void props.api.showPhrasesPopup().catch(reportError)
 }
 
+function onOpenScratchpad() {
+  if (!props.api.showScratchpadPopup) return
+  searchBarRef.value?.blur()
+  void props.api.showScratchpadPopup().catch(reportError)
+}
+
+async function onContextAppendToScratchpad(item: ClipItemSummary) {
+  closeContextMenu()
+  if (
+    !props.api.listScratchNotes ||
+    !props.api.updateScratchNote ||
+    !props.api.showScratchpadPopup
+  ) {
+    return
+  }
+  try {
+    const detail = await props.api.getItemDetail(item.id)
+    const text = detail.plainText ?? ''
+    if (!text) return
+    const list = await props.api.listScratchNotes()
+    if (!list.length) return
+    let target = list[0]
+    try {
+      const lastId = window.localStorage?.getItem('clipgear:lastScratchNoteId') || ''
+      const found = list.find((n) => n.id === lastId)
+      if (found) target = found
+    } catch {
+      // ignore storage error
+    }
+    const merged = target.content ? `${target.content.replace(/\s+$/, '')}\n\n${text}` : text
+    await props.api.updateScratchNote(target.id, target.title, merged)
+    await props.api.showScratchpadPopup()
+  } catch (err) {
+    reportError(err)
+  }
+}
+
 function onStartScreenshot() {
   if (!props.api.startScreenshot) return
   searchBarRef.value?.blur()
   void props.api.startScreenshot().catch(reportError)
+}
+
+function onStartColorPicker() {
+  if (!props.api.startColorPicker) return
+  searchBarRef.value?.blur()
+  void props.api.startColorPicker().catch(reportError)
 }
 
 async function onToggleKeepAwake() {
@@ -610,6 +693,15 @@ function onGlobalKeyDown(e: KeyboardEvent) {
   const shortcuts = effectiveShortcuts.value
 
   if (state.previewDetail.value) {
+    if (
+      isPrimaryModifierOnly(e, isWin) &&
+      e.key.toLowerCase() === 'o' &&
+      canOpenDirectItem(state.previewDetail.value)
+    ) {
+      e.preventDefault()
+      void onContextOpenItem(state.previewDetail.value.id)
+      return
+    }
     if (
       isPrimaryModifierOnly(e, isWin) &&
       e.key.toLowerCase() === 's' &&
@@ -736,6 +828,16 @@ function onGlobalKeyDown(e: KeyboardEvent) {
     void state
       .triggerPasteSelection(e.shiftKey ? 'plaintext' : 'original')
       .catch(reportError)
+    return
+  }
+
+  if (
+    isPrimaryModifierOnly(e, isWin) &&
+    e.key.toLowerCase() === 'o' &&
+    canOpenDirectItem(state.selectedItem.value)
+  ) {
+    e.preventDefault()
+    void onContextOpenItem(state.selectedItem.value!.id)
     return
   }
 
@@ -911,15 +1013,20 @@ onUnmounted(() => {
       :model-value="state.keyword.value"
       :paused="Boolean(state.config.value?.pauseCapture)"
       :phrases-hint="phrasesHintLabel"
+      :scratchpad-hint="scratchpadHintLabel"
       :screenshot-enabled="Boolean(state.config.value?.screenshotEnabled)"
       :screenshot-hint="screenshotHintLabel"
+      :color-picker-enabled="Boolean(state.config.value?.colorPickerEnabled)"
+      :color-picker-hint="colorPickerHintLabel"
       :keep-awake-enabled="Boolean(state.config.value?.keepAwakeEnabled)"
       :keep-awake-active="keepAwakeStatus.active"
       :keep-awake-hint="keepAwakeHintLabel"
       @update:model-value="state.setKeywordDebounced"
       @resume="onResumeCapture"
       @open-phrases="onOpenPhrases"
+      @open-scratchpad="onOpenScratchpad"
       @start-screenshot="onStartScreenshot"
+      @start-color-picker="onStartColorPicker"
       @toggle-keep-awake="onToggleKeepAwake"
       @open-settings="onOpenSettings"
     />
@@ -1168,6 +1275,32 @@ onUnmounted(() => {
           定位到所在位置
         </button>
         <button
+          v-if="canOpenDirectItem(contextMenu.item) && props.api.openItem"
+          type="button"
+          data-testid="context-open-item"
+          class="w-full px-3 py-1.5 text-left hover:bg-blue-500 hover:text-white"
+          @click="onContextOpenItem(contextMenu.item.id)"
+        >
+          {{
+            contextMenu.item.primaryType === 'link'
+              ? isWin
+                ? '在浏览器中打开 (Ctrl+O)'
+                : '在浏览器中打开 (⌘O)'
+              : isWin
+                ? '打开文件 (Ctrl+O)'
+                : '打开文件 (⌘O)'
+          }}
+        </button>
+        <button
+          v-if="canRevealInFolderItem(contextMenu.item) && props.api.revealItemInFolder"
+          type="button"
+          data-testid="context-reveal-item"
+          class="w-full px-3 py-1.5 text-left hover:bg-blue-500 hover:text-white"
+          @click="onContextRevealItem(contextMenu.item.id)"
+        >
+          {{ isWin ? '在资源管理器中显示' : '在 Finder 中显示' }}
+        </button>
+        <button
           v-if="canSaveAsItem(contextMenu.item)"
           type="button"
           data-testid="context-save-as"
@@ -1191,6 +1324,15 @@ onUnmounted(() => {
           @click="onContextSaveToPhrase(contextMenu.item)"
         >
           存入快捷短语... ⚡
+        </button>
+        <button
+          v-if="canSaveToPhraseItem(contextMenu.item) && props.api.updateScratchNote && props.api.showScratchpadPopup"
+          type="button"
+          data-testid="context-append-scratchpad"
+          class="w-full px-3 py-1.5 text-left hover:bg-blue-500 hover:text-white"
+          @click="onContextAppendToScratchpad(contextMenu.item)"
+        >
+          追加到随手记 📝
         </button>
         <div v-if="state.collections.value.length" class="border-t border-black/8 dark:border-white/10 my-1 pt-1">
           <div class="px-3 py-0.5 text-[10px] text-neutral-400">收藏分组</div>
@@ -1225,6 +1367,8 @@ onUnmounted(() => {
       @cancel-edit="state.isEditingPreview.value = false"
       @save-edit="onSaveEdit"
       @save-as="state.previewDetail.value && onContextSaveAs(state.previewDetail.value.id)"
+      @open-item="(idx) => state.previewDetail.value && onContextOpenItem(state.previewDetail.value.id, idx ?? -1)"
+      @reveal-item="(idx) => state.previewDetail.value && onContextRevealItem(state.previewDetail.value.id, idx ?? -1)"
     />
 
     <!-- 存入快捷短语槽位选择弹窗 -->

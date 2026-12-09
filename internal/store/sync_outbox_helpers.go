@@ -363,6 +363,12 @@ func (s *SQLiteStore) BindSyncAccount(
 		); err != nil {
 			return err
 		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE scratch_notes SET origin_device_id = ? WHERE deleted_at IS NULL AND origin_device_id = ''`,
+			deviceID,
+		); err != nil {
+			return err
+		}
 	}
 
 	if sameActiveCompletedVault {
@@ -578,6 +584,11 @@ func enqueueAllSyncableLocalEntitiesTx(ctx context.Context, tx *sql.Tx, deviceID
 		if err := enqueueOutboxTx(ctx, tx, syncproto.EntityTypeUserSettings, syncproto.UserSettingsEntityID, nowMs); err != nil {
 			return err
 		}
+	}
+
+	// 6. 扫描所有存活且已编辑过的随手记便签
+	if err := enqueueActiveScratchNotesTx(ctx, tx, nowMs); err != nil {
+		return err
 	}
 
 	return nil

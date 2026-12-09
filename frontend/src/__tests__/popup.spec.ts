@@ -1200,4 +1200,105 @@ describe('QuickPreviewModal specialized types', () => {
 
     popup.unmount()
   })
+
+  it('supports direct link opening and file open / reveal in folder via context menu, ⌘O, and preview modal', async () => {
+    const seed: ClipItemSummary[] = [
+      {
+        id: 'link-item-1',
+        primaryType: 'link',
+        snippet: 'https://clipgear.example.com/docs',
+        truncated: false,
+        charCount: 33,
+        byteSize: 33,
+        previewMeta: JSON.stringify({ host: 'clipgear.example.com', scheme: 'https' }),
+        sourceAppId: 'com.apple.Safari',
+        sourceAppName: 'Safari',
+        isPinned: false,
+        collectionIds: [],
+        copyCount: 1,
+        lastCopiedAt: Date.now(),
+      },
+      {
+        id: 'file-item-1',
+        primaryType: 'file',
+        snippet: 'design.pdf',
+        truncated: false,
+        charCount: 10,
+        byteSize: 2048,
+        previewMeta: JSON.stringify({ count: 1, firstName: 'design.pdf', totalBytes: 2048 }),
+        sourceAppId: 'com.apple.finder',
+        sourceAppName: 'Finder',
+        isPinned: false,
+        collectionIds: [],
+        copyCount: 1,
+        lastCopiedAt: Date.now() - 1000,
+      },
+    ]
+    const api = createMockAPI(seed)
+    api.openItem = vi.fn(async () => {})
+    api.revealItemInFolder = vi.fn(async () => {})
+    const origGetDetail = api.getItemDetail
+    api.getItemDetail = vi.fn(async (id: string) => {
+      const base = await origGetDetail(id)
+      if (id === 'file-item-1') {
+        return {
+          ...base,
+          files: [
+            {
+              path: '/Users/demo/Docs/design.pdf',
+              name: 'design.pdf',
+              byteSize: 2048,
+              isDir: false,
+              exists: true,
+            },
+          ],
+        }
+      }
+      return base
+    })
+
+    const popup = mount(PopupView, { props: { api } })
+    await flushPromises()
+
+    // 1. 链接条目按 ⌘O 直接在浏览器打开
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'o', metaKey: true }))
+    await flushPromises()
+    expect(api.openItem).toHaveBeenCalledTimes(1)
+    expect(api.openItem).toHaveBeenLastCalledWith('link-item-1', -1)
+
+    // 2. 链接预览窗顶部按钮支持「在浏览器中打开」
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'y', metaKey: true }))
+    await flushPromises()
+    const previewOpenLinkBtn = popup.find('[data-testid="preview-open-link-btn"]')
+    expect(previewOpenLinkBtn.exists()).toBe(true)
+    await previewOpenLinkBtn.trigger('click')
+    await flushPromises()
+    expect(api.openItem).toHaveBeenCalledTimes(2)
+
+    // 3. 文件条目右键支持「打开文件」与「在 Finder 中显示」
+    const cards = popup.findAllComponents({ name: 'ClipCard' })
+    await cards[1].find('.group').trigger('contextmenu', { clientX: 80, clientY: 120 })
+    const ctxOpenBtn = popup.find('[data-testid="context-open-item"]')
+    const ctxRevealBtn = popup.find('[data-testid="context-reveal-item"]')
+    expect(ctxOpenBtn.exists()).toBe(true)
+    expect(ctxRevealBtn.exists()).toBe(true)
+    await ctxRevealBtn.trigger('click')
+    await flushPromises()
+    expect(api.revealItemInFolder).toHaveBeenCalledTimes(1)
+    expect(api.revealItemInFolder).toHaveBeenLastCalledWith('file-item-1', -1)
+
+    // 4. 文件预览窗单行支持按索引打开与定位
+    await cards[1].find('.group').trigger('click')
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'y', metaKey: true }))
+    await flushPromises()
+    const rowOpenBtn = popup.find('[data-testid="preview-file-open-btn"]')
+    const rowRevealBtn = popup.find('[data-testid="preview-file-reveal-btn"]')
+    expect(rowOpenBtn.exists()).toBe(true)
+    expect(rowRevealBtn.exists()).toBe(true)
+    await rowOpenBtn.trigger('click')
+    await flushPromises()
+    expect(api.openItem).toHaveBeenLastCalledWith('file-item-1', 0)
+
+    popup.unmount()
+  })
 })

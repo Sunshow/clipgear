@@ -50,6 +50,7 @@ type Service interface {
 	PasteItems(ctx context.Context, ids []string, mode model.PasteMode) error
 	PrepareSaveAs(ctx context.Context, id string) (*model.SaveAsPlan, error)
 	SaveItemToPath(ctx context.Context, id string, destPath string) (string, error)
+	ResolveItemFilePaths(ctx context.Context, id string, fileIndex int) ([]string, error)
 	SetPinned(ctx context.Context, id string, pinned bool) error
 	DeleteItem(ctx context.Context, id string) error
 	DeleteItems(ctx context.Context, ids []string) error
@@ -71,6 +72,13 @@ type Service interface {
 	SwapPhraseSlots(ctx context.Context, groupID string, slotA, slotB int) error
 	SaveClipItemToPhraseSlot(ctx context.Context, itemID string, groupID string, slotNum int, title string, observed ...model.PhraseSlot) (*model.PhraseSlot, error)
 	PastePhrase(ctx context.Context, groupID string, slotNum int, autoSubmit bool) error
+
+	ListScratchNotes(ctx context.Context) ([]model.ScratchNote, error)
+	CreateScratchNote(ctx context.Context, title, content string) (*model.ScratchNote, error)
+	UpdateScratchNote(ctx context.Context, id, title, content string) (*model.ScratchNote, error)
+	ReorderScratchNotes(ctx context.Context, orderedIDs []string) error
+	DeleteScratchNote(ctx context.Context, id string) error
+	CopyScratchText(ctx context.Context, text string) error
 
 	GetStorageStats(ctx context.Context) (*model.StorageStats, error)
 	ListRecentSourceApps(ctx context.Context) ([]model.SourceAppSummary, error)
@@ -1488,6 +1496,111 @@ func (s *DefaultService) SaveItemToPath(ctx context.Context, id string, destPath
 	default:
 		return "", errors.New("当前记录类型不支持另存为")
 	}
+}
+
+func (s *DefaultService) ResolveItemFilePaths(ctx context.Context, id string, fileIndex int) ([]string, error) {
+	detail, formats, err := s.store.GetItemByID(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if detail.PrimaryType != model.TypeFile {
+		return nil, errors.New("当前记录不是文件类型")
+	}
+
+	syncedFiles, _, hasSynced := model.ParseSyncedFilesMeta(detail.PreviewMeta)
+	localPaths, _ := s.readLocalFilePaths(ctx, formats)
+	if len(localPaths) == 0 && !hasSynced && detail.PlainText != "" {
+		for _, p := range strings.Split(detail.PlainText, "\n") {
+			if trimmed := strings.TrimSpace(p); trimmed != "" {
+				localPaths = append(localPaths, trimmed)
+			}
+		}
+	}
+
+	formatByUTI := make(map[string]store.FormatRecord, len(formats))
+	for _, f := range formats {
+		formatByUTI[f.UTIType] = f
+	}
+	var safeNames []string
+	if hasSynced && len(syncedFiles) > 0 {
+		rawNames := make([]string, len(syncedFiles))
+		for i, sf := range syncedFiles {
+			rawNames[i] = sf.Name
+		}
+		safeNames = model.UniqueSafeFileNames(rawNames)
+	}
+
+	totalCount := max(len(localPaths), len(syncedFiles))
+	if totalCount == 0 {
+		return nil, errors.New("未找到关联的文件记录")
+	}
+
+	resolveAt := func(idx int) (string, error) {
+		if idx < len(localPaths) {
+			ex, _, _ := statWithTimeout(localPaths[idx], 200*time.Millisecond)
+			if ex {
+				if abs, absErr := filepath.Abs(localPaths[idx]); absErr == nil {
+					return abs, nil
+				}
+				return filepath.Clean(localPaths[idx]), nil
+			}
+		}
+		if hasSynced && idx < len(syncedFiles) {
+			sf := syncedFiles[idx]
+			f, ok := formatByUTI[sf.UTI]
+			if !ok {
+				return "", fmt.Errorf("文件同步载荷缺失: %s", safeNames[idx])
+			}
+			var (
+				staged   string
+				stageErr error
+			)
+			if f.BlobHash != "" {
+				staged, stageErr = s.blobs.StageFileFromBlob(ctx, detail.ID, safeNames[idx], f.BlobHash, sf.ModTimeMs)
+			} else {
+				staged, stageErr = s.blobs.StageFileBytes(detail.ID, safeNames[idx], f.InlineData, sf.ModTimeMs)
+			}
+			if stageErr != nil {
+				return "", stageErr
+			}
+			if abs, absErr := filepath.Abs(staged); absErr == nil {
+				return abs, nil
+			}
+			return filepath.Clean(staged), nil
+		}
+		return "", errors.New("原本地文件已被移动或删除，且该记录未同步文件内容")
+	}
+
+	if fileIndex >= 0 {
+		if fileIndex >= totalCount {
+			return nil, errors.New("文件索引超出范围")
+		}
+		p, err := resolveAt(fileIndex)
+		if err != nil {
+			return nil, err
+		}
+		return []string{p}, nil
+	}
+
+	resolved := make([]string, 0, totalCount)
+	var firstErr error
+	for i := 0; i < totalCount; i++ {
+		p, err := resolveAt(i)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		resolved = append(resolved, p)
+	}
+	if len(resolved) == 0 {
+		if firstErr != nil {
+			return nil, firstErr
+		}
+		return nil, errors.New("原本地文件已被移动或删除，且该记录未同步文件内容")
+	}
+	return resolved, nil
 }
 
 func (s *DefaultService) exportFormatToFile(ctx context.Context, f store.FormatRecord, destPath string, modTimeMs int64) error {

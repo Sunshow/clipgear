@@ -89,7 +89,7 @@ CREATE INDEX IF NOT EXISTS idx_sync_blobs_pending_updated
 
 CREATE TABLE IF NOT EXISTS sync_entities (
     user_id           UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    entity_type       TEXT NOT NULL CHECK (entity_type IN ('clip_item', 'collection', 'collection_item', 'phrase_group', 'phrase_slot', 'user_settings')),
+    entity_type       TEXT NOT NULL CHECK (entity_type IN ('clip_item', 'collection', 'collection_item', 'phrase_group', 'phrase_slot', 'user_settings', 'scratch_note')),
     entity_id         TEXT NOT NULL,
     vault_epoch       INTEGER NOT NULL,
     ciphertext        BYTEA DEFAULT NULL,
@@ -118,6 +118,7 @@ BEGIN
               pg_get_constraintdef(c.oid) NOT LIKE '%phrase_group%'
               OR pg_get_constraintdef(c.oid) NOT LIKE '%phrase_slot%'
               OR pg_get_constraintdef(c.oid) NOT LIKE '%user_settings%'
+              OR pg_get_constraintdef(c.oid) NOT LIKE '%scratch_note%'
           )
     LOOP
         EXECUTE format('ALTER TABLE sync_entities DROP CONSTRAINT %I', con_name);
@@ -134,10 +135,11 @@ BEGIN
           AND pg_get_constraintdef(c.oid) LIKE '%phrase_group%'
           AND pg_get_constraintdef(c.oid) LIKE '%phrase_slot%'
           AND pg_get_constraintdef(c.oid) LIKE '%user_settings%'
+          AND pg_get_constraintdef(c.oid) LIKE '%scratch_note%'
     ) THEN
         ALTER TABLE sync_entities
             ADD CONSTRAINT sync_entities_entity_type_check
-            CHECK (entity_type IN ('clip_item', 'collection', 'collection_item', 'phrase_group', 'phrase_slot', 'user_settings'));
+            CHECK (entity_type IN ('clip_item', 'collection', 'collection_item', 'phrase_group', 'phrase_slot', 'user_settings', 'scratch_note'));
     END IF;
 END $$;
 

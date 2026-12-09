@@ -33,6 +33,7 @@ type cachedWindowLayer struct {
 
 type screenshotSession struct {
 	id          string
+	kind        string
 	display     *platform.CapturedDisplay
 	displayPNG  []byte
 	winRectByID map[uint64]model.ScreenshotWindowRect
@@ -165,6 +166,7 @@ func (m *ScreenshotManager) StartSession() (*model.ScreenshotSessionInfo, *platf
 
 	sess := &screenshotSession{
 		id:          sid,
+		kind:        "screenshot",
 		display:     disp,
 		displayPNG:  dispPNG,
 		winRectByID: winMap,
@@ -206,7 +208,7 @@ func (m *ScreenshotManager) GetActiveSession() *model.ScreenshotSessionInfo {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.active == nil {
+	if m.active == nil || (m.active.kind != "" && m.active.kind != "screenshot") {
 		return nil
 	}
 	return m.buildSessionInfo(m.active, nil)
@@ -218,7 +220,7 @@ func (m *ScreenshotManager) CancelSession(sessionID string) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.active == nil {
+	if m.active == nil || (m.active.kind != "" && m.active.kind != "screenshot") {
 		return
 	}
 	if sessionID == "" || m.active.id == sessionID {

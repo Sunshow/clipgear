@@ -35,8 +35,14 @@ type WindowController interface {
 	ShowPhrasesPopup()
 	HidePhrasesPopup()
 	TogglePhrasesPopup()
+	ShowScratchpadPopup()
+	HideScratchpadPopup()
+	ToggleScratchpadPopup()
+	SetScratchpadPinned(pinned bool)
 	HideScreenshotOverlay()
 	TriggerScreenshotFromUI() error
+	HideColorPickerOverlay()
+	TriggerColorPickerFromUI() error
 	OpenSettings()
 	OpenSettingsTab(tab string)
 	ConsumePendingSettingsTab() string
@@ -45,7 +51,9 @@ type WindowController interface {
 	PromptSelectDirectory(message string) (string, error)
 	RebindGlobalShortcut(oldShortcut, newShortcut string) error
 	RebindQuickPhraseShortcut(oldShortcut, newShortcut string) error
+	RebindScratchpadShortcut(oldShortcut, newShortcut string) error
 	RebindScreenshotShortcut(oldShortcut, newShortcut string) error
+	RebindColorPickerShortcut(oldShortcut, newShortcut string) error
 	RebindKeepAwakeShortcut(oldShortcut, newShortcut string) error
 	RestartApp() error
 	Quit()
@@ -54,6 +62,7 @@ type WindowController interface {
 type ClipGearBinding struct {
 	dataDir       string
 	openCmd       string
+	shellOpenHook func(action string, targets []string) error
 	cfgMgr        config.Manager
 	svc           history.Service
 	winInt        platform.WindowIntegration
@@ -389,6 +398,48 @@ func (b *ClipGearBinding) PastePhrase(groupID string, slotNum int, autoSubmit bo
 	return err
 }
 
+func (b *ClipGearBinding) ShowScratchpadPopup() {
+	if b.winCtrl != nil {
+		b.winCtrl.ShowScratchpadPopup()
+	}
+}
+
+func (b *ClipGearBinding) HideScratchpadPopup() {
+	if b.winCtrl != nil {
+		b.winCtrl.HideScratchpadPopup()
+	}
+}
+
+func (b *ClipGearBinding) SetScratchpadPinned(pinned bool) {
+	if b.winCtrl != nil {
+		b.winCtrl.SetScratchpadPinned(pinned)
+	}
+}
+
+func (b *ClipGearBinding) ListScratchNotes() ([]model.ScratchNote, error) {
+	return b.svc.ListScratchNotes(context.Background())
+}
+
+func (b *ClipGearBinding) CreateScratchNote(title, content string) (*model.ScratchNote, error) {
+	return b.svc.CreateScratchNote(context.Background(), title, content)
+}
+
+func (b *ClipGearBinding) UpdateScratchNote(id, title, content string) (*model.ScratchNote, error) {
+	return b.svc.UpdateScratchNote(context.Background(), id, title, content)
+}
+
+func (b *ClipGearBinding) ReorderScratchNotes(orderedIDs []string) error {
+	return b.svc.ReorderScratchNotes(context.Background(), orderedIDs)
+}
+
+func (b *ClipGearBinding) DeleteScratchNote(id string) error {
+	return b.svc.DeleteScratchNote(context.Background(), id)
+}
+
+func (b *ClipGearBinding) CopyScratchText(text string) error {
+	return b.svc.CopyScratchText(context.Background(), text)
+}
+
 func (b *ClipGearBinding) GetConfig() config.AppConfig {
 	return b.cfgMgr.Get()
 }
@@ -399,6 +450,7 @@ var reservedSystemShortcutsMac = map[string]string{
 }
 
 var reservedPopupShortcutsMac = map[string]string{
+	"Super+O":         "打开链接或文件",
 	"Super+Y":         "预览 / 编辑",
 	"Super+P":         "置顶 / 取消置顶",
 	"Super+Backspace": "删除记录",
@@ -421,6 +473,7 @@ var reservedSystemShortcutsWin = map[string]string{
 }
 
 var reservedPopupShortcutsWin = map[string]string{
+	"Ctrl+O":         "打开链接或文件",
 	"Ctrl+Y":         "预览 / 编辑",
 	"Ctrl+P":         "置顶 / 取消置顶",
 	"Ctrl+Backspace": "删除记录",
@@ -518,7 +571,9 @@ func canonicalizeShortcut(raw string) string {
 func validateAndNormalizeShortcutsForOS(goos string, c *config.AppConfig) error {
 	c.GlobalShortcut = canonicalizeShortcut(c.GlobalShortcut)
 	c.QuickPhraseShortcut = canonicalizeShortcut(c.QuickPhraseShortcut)
+	c.ScratchpadShortcut = canonicalizeShortcut(c.ScratchpadShortcut)
 	c.ScreenshotShortcut = canonicalizeShortcut(c.ScreenshotShortcut)
+	c.ColorPickerShortcut = canonicalizeShortcut(c.ColorPickerShortcut)
 	c.KeepAwakeShortcut = canonicalizeShortcut(c.KeepAwakeShortcut)
 	c.PlainPasteShortcut = canonicalizeShortcut(c.PlainPasteShortcut)
 	c.PrevTabShortcut = canonicalizeShortcut(c.PrevTabShortcut)
@@ -534,7 +589,9 @@ func validateAndNormalizeShortcutsForOS(goos string, c *config.AppConfig) error 
 	entries := []entry{
 		{label: "全局唤起弹窗", val: c.GlobalShortcut, popup: false},
 		{label: "快捷短语面板", val: c.QuickPhraseShortcut, popup: false},
+		{label: "随手记面板", val: c.ScratchpadShortcut, popup: false},
 		{label: "全局截图", val: c.ScreenshotShortcut, popup: false},
+		{label: "屏幕取色", val: c.ColorPickerShortcut, popup: false},
 		{label: "切换阻止休眠", val: c.KeepAwakeShortcut, popup: false},
 		{label: "纯文本粘贴", val: c.PlainPasteShortcut, popup: true},
 		{label: "切换到左侧标签", val: c.PrevTabShortcut, popup: true},
@@ -573,6 +630,13 @@ func effectiveScreenshotShortcut(c config.AppConfig) string {
 	return c.ScreenshotShortcut
 }
 
+func effectiveColorPickerShortcut(c config.AppConfig) string {
+	if !c.ColorPickerEnabled {
+		return ""
+	}
+	return c.ColorPickerShortcut
+}
+
 func effectiveKeepAwakeShortcut(c config.AppConfig) string {
 	if !c.KeepAwakeEnabled {
 		return ""
@@ -598,10 +662,43 @@ func (b *ClipGearBinding) UpdateConfig(next config.AppConfig) (config.AppConfig,
 			return prev, err
 		}
 	}
+	if b.winCtrl != nil && next.ScratchpadShortcut != prev.ScratchpadShortcut {
+		if err := b.winCtrl.RebindScratchpadShortcut(prev.ScratchpadShortcut, next.ScratchpadShortcut); err != nil {
+			if next.QuickPhraseShortcut != prev.QuickPhraseShortcut {
+				_ = b.winCtrl.RebindQuickPhraseShortcut(next.QuickPhraseShortcut, prev.QuickPhraseShortcut)
+			}
+			if next.GlobalShortcut != prev.GlobalShortcut {
+				_ = b.winCtrl.RebindGlobalShortcut(next.GlobalShortcut, prev.GlobalShortcut)
+			}
+			return prev, err
+		}
+	}
 	prevScEff := effectiveScreenshotShortcut(prev)
 	nextScEff := effectiveScreenshotShortcut(next)
 	if b.winCtrl != nil && nextScEff != prevScEff {
 		if err := b.winCtrl.RebindScreenshotShortcut(prevScEff, nextScEff); err != nil {
+			if next.ScratchpadShortcut != prev.ScratchpadShortcut {
+				_ = b.winCtrl.RebindScratchpadShortcut(next.ScratchpadShortcut, prev.ScratchpadShortcut)
+			}
+			if next.QuickPhraseShortcut != prev.QuickPhraseShortcut {
+				_ = b.winCtrl.RebindQuickPhraseShortcut(next.QuickPhraseShortcut, prev.QuickPhraseShortcut)
+			}
+			if next.GlobalShortcut != prev.GlobalShortcut {
+				_ = b.winCtrl.RebindGlobalShortcut(next.GlobalShortcut, prev.GlobalShortcut)
+			}
+			return prev, err
+		}
+	}
+	prevCpEff := effectiveColorPickerShortcut(prev)
+	nextCpEff := effectiveColorPickerShortcut(next)
+	if b.winCtrl != nil && nextCpEff != prevCpEff {
+		if err := b.winCtrl.RebindColorPickerShortcut(prevCpEff, nextCpEff); err != nil {
+			if nextScEff != prevScEff {
+				_ = b.winCtrl.RebindScreenshotShortcut(nextScEff, prevScEff)
+			}
+			if next.ScratchpadShortcut != prev.ScratchpadShortcut {
+				_ = b.winCtrl.RebindScratchpadShortcut(next.ScratchpadShortcut, prev.ScratchpadShortcut)
+			}
 			if next.QuickPhraseShortcut != prev.QuickPhraseShortcut {
 				_ = b.winCtrl.RebindQuickPhraseShortcut(next.QuickPhraseShortcut, prev.QuickPhraseShortcut)
 			}
@@ -615,8 +712,14 @@ func (b *ClipGearBinding) UpdateConfig(next config.AppConfig) (config.AppConfig,
 	nextKaEff := effectiveKeepAwakeShortcut(next)
 	if b.winCtrl != nil && nextKaEff != prevKaEff {
 		if err := b.winCtrl.RebindKeepAwakeShortcut(prevKaEff, nextKaEff); err != nil {
+			if nextCpEff != prevCpEff {
+				_ = b.winCtrl.RebindColorPickerShortcut(nextCpEff, prevCpEff)
+			}
 			if nextScEff != prevScEff {
 				_ = b.winCtrl.RebindScreenshotShortcut(nextScEff, prevScEff)
+			}
+			if next.ScratchpadShortcut != prev.ScratchpadShortcut {
+				_ = b.winCtrl.RebindScratchpadShortcut(next.ScratchpadShortcut, prev.ScratchpadShortcut)
 			}
 			if next.QuickPhraseShortcut != prev.QuickPhraseShortcut {
 				_ = b.winCtrl.RebindQuickPhraseShortcut(next.QuickPhraseShortcut, prev.QuickPhraseShortcut)
@@ -781,6 +884,50 @@ func (b *ClipGearBinding) CancelScreenshot(sessionID string) {
 	}
 	if b.winCtrl != nil {
 		b.winCtrl.HideScreenshotOverlay()
+	}
+}
+
+func (b *ClipGearBinding) StartColorPicker() error {
+	if !b.cfgMgr.Get().ColorPickerEnabled {
+		return errColorPickerDisabled
+	}
+	if b.winCtrl == nil {
+		return errors.New("window controller is unavailable")
+	}
+	return b.winCtrl.TriggerColorPickerFromUI()
+}
+
+func (b *ClipGearBinding) GetActiveColorPickerSession() *model.ColorPickerSessionInfo {
+	if b.screenshotMgr == nil {
+		return nil
+	}
+	return b.screenshotMgr.GetActiveColorPickerSession()
+}
+
+func (b *ClipGearBinding) SampleColorPickerPixel(sessionID string, x, y int) (*model.ColorSample, error) {
+	if b.screenshotMgr == nil {
+		return nil, errScreenshotNotAllowed
+	}
+	return b.screenshotMgr.SampleColorPixel(sessionID, x, y)
+}
+
+func (b *ClipGearBinding) FinishColorPicker(input model.ColorPickInput) (*model.ColorSample, error) {
+	if b.screenshotMgr == nil {
+		return nil, errScreenshotNotAllowed
+	}
+	sample, err := b.screenshotMgr.FinishColorPickAndHide(context.Background(), input, b.winCtrl)
+	if err != nil && b.emitter != nil {
+		b.emitter.Emit("app:toast", map[string]any{"level": "error", "message": "屏幕取色失败: " + err.Error()})
+	}
+	return sample, err
+}
+
+func (b *ClipGearBinding) CancelColorPicker(sessionID string) {
+	if b.screenshotMgr != nil {
+		b.screenshotMgr.CancelColorPickerSession(sessionID)
+	}
+	if b.winCtrl != nil {
+		b.winCtrl.HideColorPickerOverlay()
 	}
 }
 
@@ -1040,20 +1187,123 @@ func validateExternalHTTPSURL(rawURL string) (string, error) {
 	return u.String(), nil
 }
 
+func validateBrowserHTTPURL(rawURL string) (string, error) {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" || strings.ContainsAny(trimmed, " \t\r\n") {
+		return "", errors.New("无效的网页链接")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" || (!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) {
+		return "", errors.New("仅允许打开 HTTP / HTTPS 网页链接")
+	}
+	return u.String(), nil
+}
+
 func (b *ClipGearBinding) OpenExternalURL(rawURL string) error {
 	cleanURL, err := validateExternalHTTPSURL(rawURL)
 	if err != nil {
 		return err
 	}
-	if b.openCmd != "" {
-		return startAndReapCommand(b.openCmd, cleanURL)
+	if b.shellOpenHook != nil {
+		return b.shellOpenHook("url", []string{cleanURL})
 	}
-	switch runtime.GOOS {
-	case "windows":
-		return startAndReapCommand("rundll32", "url.dll,FileProtocolHandler", cleanURL)
-	case "darwin":
-		return startAndReapCommand("open", cleanURL)
+	return platformOpenBrowserURL(b.openCmd, cleanURL)
+}
+
+func (b *ClipGearBinding) OpenItem(id string, fileIndex int) error {
+	detail, err := b.svc.GetItemDetail(context.Background(), id)
+	if err != nil {
+		if b.emitter != nil {
+			b.emitter.Emit("app:toast", map[string]any{"level": "error", "message": "打开失败: " + err.Error()})
+		}
+		return err
+	}
+
+	switch detail.PrimaryType {
+	case model.TypeLink:
+		cleanURL, urlErr := validateBrowserHTTPURL(detail.PlainText)
+		if urlErr != nil {
+			if b.emitter != nil {
+				b.emitter.Emit("app:toast", map[string]any{"level": "error", "message": "打开链接失败: " + urlErr.Error()})
+			}
+			return urlErr
+		}
+		if b.winCtrl != nil {
+			b.winCtrl.HidePopup()
+		}
+		var openErr error
+		if b.shellOpenHook != nil {
+			openErr = b.shellOpenHook("url", []string{cleanURL})
+		} else {
+			openErr = platformOpenBrowserURL(b.openCmd, cleanURL)
+		}
+		if openErr != nil && b.emitter != nil {
+			b.emitter.Emit("app:toast", map[string]any{"level": "error", "message": "打开链接失败: " + openErr.Error()})
+		}
+		return openErr
+
+	case model.TypeFile:
+		resolveCtx, cancel := context.WithTimeout(context.Background(), saveEnsureBlobTimeout)
+		paths, resolveErr := b.svc.ResolveItemFilePaths(resolveCtx, id, fileIndex)
+		cancel()
+		if resolveErr != nil {
+			if b.emitter != nil {
+				b.emitter.Emit("app:toast", map[string]any{"level": "error", "message": "打开文件失败: " + resolveErr.Error()})
+			}
+			return resolveErr
+		}
+		if b.winCtrl != nil {
+			b.winCtrl.HidePopup()
+		}
+		var openErr error
+		if fileIndex >= 0 || len(paths) == 1 {
+			if b.shellOpenHook != nil {
+				openErr = b.shellOpenHook("file", []string{paths[0]})
+			} else {
+				openErr = platformOpenLocalPath(b.openCmd, paths[0])
+			}
+		} else {
+			if b.shellOpenHook != nil {
+				openErr = b.shellOpenHook("reveal", paths)
+			} else {
+				openErr = platformRevealLocalPaths(b.openCmd, paths)
+			}
+		}
+		if openErr != nil && b.emitter != nil {
+			b.emitter.Emit("app:toast", map[string]any{"level": "error", "message": "打开文件失败: " + openErr.Error()})
+		}
+		return openErr
+
 	default:
-		return startAndReapCommand("xdg-open", cleanURL)
+		unsupportedErr := errors.New("当前记录类型不支持直接打开")
+		if b.emitter != nil {
+			b.emitter.Emit("app:toast", map[string]any{"level": "error", "message": unsupportedErr.Error()})
+		}
+		return unsupportedErr
 	}
+}
+
+func (b *ClipGearBinding) RevealItemInFolder(id string, fileIndex int) error {
+	resolveCtx, cancel := context.WithTimeout(context.Background(), saveEnsureBlobTimeout)
+	paths, resolveErr := b.svc.ResolveItemFilePaths(resolveCtx, id, fileIndex)
+	cancel()
+	if resolveErr != nil {
+		if b.emitter != nil {
+			b.emitter.Emit("app:toast", map[string]any{"level": "error", "message": "定位文件失败: " + resolveErr.Error()})
+		}
+		return resolveErr
+	}
+	if b.winCtrl != nil {
+		b.winCtrl.HidePopup()
+	}
+	var revealErr error
+	if b.shellOpenHook != nil {
+		revealErr = b.shellOpenHook("reveal", paths)
+	} else {
+		revealErr = platformRevealLocalPaths(b.openCmd, paths)
+	}
+	if revealErr != nil && b.emitter != nil {
+		b.emitter.Emit("app:toast", map[string]any{"level": "error", "message": "定位文件失败: " + revealErr.Error()})
+	}
+	return revealErr
 }

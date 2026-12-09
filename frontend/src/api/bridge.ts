@@ -3,6 +3,9 @@ import type {
   AppConfig,
   BenchmarkReport,
   ClipItemDetail,
+  ColorPickInput,
+  ColorPickerSessionInfo,
+  ColorSample,
   Collection,
   DeviceInfo,
   InputSourceInfo,
@@ -13,6 +16,7 @@ import type {
   PasteMode,
   PhraseGroup,
   PhraseSlot,
+  ScratchNote,
   ScreenshotSelectionInput,
   ScreenshotSessionInfo,
   ScreenshotWindowLayerInfo,
@@ -34,6 +38,8 @@ export interface BackendAPI {
   pasteItem(id: string, mode: PasteMode): Promise<void>
   pasteItems?(ids: string[], mode: PasteMode): Promise<void>
   saveItemAs?(id: string): Promise<string>
+  openItem?(id: string, fileIndex?: number): Promise<void>
+  revealItemInFolder?(id: string, fileIndex?: number): Promise<void>
   setPinned(id: string, pinned: boolean): Promise<void>
   deleteItem(id: string): Promise<void>
   deleteItems?(ids: string[]): Promise<void>
@@ -90,6 +96,11 @@ export interface BackendAPI {
   ): Promise<ScreenshotWindowLayerInfo>
   finishScreenshot?(input: ScreenshotSelectionInput): Promise<void>
   cancelScreenshot?(sessionId: string): Promise<void>
+  startColorPicker?(): Promise<void>
+  getActiveColorPickerSession?(): Promise<ColorPickerSessionInfo | null>
+  sampleColorPickerPixel?(sessionId: string, x: number, y: number): Promise<ColorSample>
+  finishColorPicker?(input: ColorPickInput): Promise<ColorSample>
+  cancelColorPicker?(sessionId: string): Promise<void>
   getKeepAwakeStatus?(): Promise<KeepAwakeStatus>
   setKeepAwake?(active: boolean): Promise<KeepAwakeStatus>
   toggleKeepAwake?(): Promise<KeepAwakeStatus>
@@ -108,6 +119,15 @@ export interface BackendAPI {
     title: string,
   ): Promise<PhraseSlot>
   pastePhrase?(groupId: string, slotNum: number, autoSubmit: boolean): Promise<void>
+  showScratchpadPopup?(): Promise<void>
+  hideScratchpadPopup?(): Promise<void>
+  setScratchpadPinned?(pinned: boolean): Promise<void>
+  listScratchNotes?(): Promise<ScratchNote[]>
+  createScratchNote?(title: string, content: string): Promise<ScratchNote>
+  updateScratchNote?(id: string, title: string, content: string): Promise<ScratchNote>
+  reorderScratchNotes?(orderedIds: string[]): Promise<void>
+  deleteScratchNote?(id: string): Promise<void>
+  copyScratchText?(text: string): Promise<void>
   onEvent(name: string, cb: (data: any) => void): () => void
 }
 
@@ -119,6 +139,9 @@ export const defaultBackendAPI: BackendAPI = {
   pasteItem: (id, mode) => Call.ByName(BINDING_PREFIX + 'PasteItem', id, mode),
   pasteItems: (ids, mode) => Call.ByName(BINDING_PREFIX + 'PasteItems', ids, mode),
   saveItemAs: (id) => Call.ByName(BINDING_PREFIX + 'SaveItemAs', id),
+  openItem: (id, fileIndex = -1) => Call.ByName(BINDING_PREFIX + 'OpenItem', id, fileIndex),
+  revealItemInFolder: (id, fileIndex = -1) =>
+    Call.ByName(BINDING_PREFIX + 'RevealItemInFolder', id, fileIndex),
   setPinned: (id, pinned) => Call.ByName(BINDING_PREFIX + 'SetPinned', id, pinned),
   deleteItem: (id) => Call.ByName(BINDING_PREFIX + 'DeleteItem', id),
   deleteItems: (ids) => Call.ByName(BINDING_PREFIX + 'DeleteItems', ids),
@@ -179,6 +202,12 @@ export const defaultBackendAPI: BackendAPI = {
     Call.ByName(BINDING_PREFIX + 'PrepareScreenshotWindowLayer', sessionId, windowId),
   finishScreenshot: (input) => Call.ByName(BINDING_PREFIX + 'FinishScreenshot', input),
   cancelScreenshot: (sessionId) => Call.ByName(BINDING_PREFIX + 'CancelScreenshot', sessionId),
+  startColorPicker: () => Call.ByName(BINDING_PREFIX + 'StartColorPicker'),
+  getActiveColorPickerSession: () => Call.ByName(BINDING_PREFIX + 'GetActiveColorPickerSession'),
+  sampleColorPickerPixel: (sessionId, x, y) =>
+    Call.ByName(BINDING_PREFIX + 'SampleColorPickerPixel', sessionId, x, y),
+  finishColorPicker: (input) => Call.ByName(BINDING_PREFIX + 'FinishColorPicker', input),
+  cancelColorPicker: (sessionId) => Call.ByName(BINDING_PREFIX + 'CancelColorPicker', sessionId),
   getKeepAwakeStatus: () => Call.ByName(BINDING_PREFIX + 'GetKeepAwakeStatus'),
   setKeepAwake: (active) => Call.ByName(BINDING_PREFIX + 'SetKeepAwake', active),
   toggleKeepAwake: () => Call.ByName(BINDING_PREFIX + 'ToggleKeepAwake'),
@@ -198,5 +227,17 @@ export const defaultBackendAPI: BackendAPI = {
     Call.ByName(BINDING_PREFIX + 'SaveClipItemToEditedPhraseSlot', itemId, slot, title),
   pastePhrase: (groupId, slotNum, autoSubmit) =>
     Call.ByName(BINDING_PREFIX + 'PastePhrase', groupId, slotNum, autoSubmit),
+  showScratchpadPopup: () => Call.ByName(BINDING_PREFIX + 'ShowScratchpadPopup'),
+  hideScratchpadPopup: () => Call.ByName(BINDING_PREFIX + 'HideScratchpadPopup'),
+  setScratchpadPinned: (pinned) => Call.ByName(BINDING_PREFIX + 'SetScratchpadPinned', pinned),
+  listScratchNotes: () => Call.ByName(BINDING_PREFIX + 'ListScratchNotes'),
+  createScratchNote: (title, content) =>
+    Call.ByName(BINDING_PREFIX + 'CreateScratchNote', title, content),
+  updateScratchNote: (id, title, content) =>
+    Call.ByName(BINDING_PREFIX + 'UpdateScratchNote', id, title, content),
+  reorderScratchNotes: (orderedIds) =>
+    Call.ByName(BINDING_PREFIX + 'ReorderScratchNotes', orderedIds),
+  deleteScratchNote: (id) => Call.ByName(BINDING_PREFIX + 'DeleteScratchNote', id),
+  copyScratchText: (text) => Call.ByName(BINDING_PREFIX + 'CopyScratchText', text),
   onEvent: (name, cb) => Events.On(name, (ev: any) => cb(ev?.data ?? ev)),
 }

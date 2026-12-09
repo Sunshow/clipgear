@@ -20,11 +20,15 @@ import (
 type AppConfig struct {
 	GlobalShortcut        string   `json:"globalShortcut"`
 	QuickPhraseShortcut   string   `json:"quickPhraseShortcut"`
+	ScratchpadShortcut    string   `json:"scratchpadShortcut"`
 	PrevTabShortcut       string   `json:"prevTabShortcut"`
 	NextTabShortcut       string   `json:"nextTabShortcut"`
 	PlainPasteShortcut    string   `json:"plainPasteShortcut"`
 	ScreenshotEnabled     bool     `json:"screenshotEnabled"`
 	ScreenshotShortcut    string   `json:"screenshotShortcut"`
+	ColorPickerEnabled    bool     `json:"colorPickerEnabled"`
+	ColorPickerFormat     string   `json:"colorPickerFormat"`
+	ColorPickerShortcut   string   `json:"colorPickerShortcut"`
 	KeepAwakeEnabled      bool     `json:"keepAwakeEnabled"`
 	KeepAwakeMode         string   `json:"keepAwakeMode"`
 	KeepAwakeShortcut     string   `json:"keepAwakeShortcut"`
@@ -82,11 +86,15 @@ func DefaultConfigForOS(goos string) AppConfig {
 	return AppConfig{
 		GlobalShortcut:        globalSc,
 		QuickPhraseShortcut:   quickPhraseSc,
+		ScratchpadShortcut:    "",
 		PrevTabShortcut:       prevTabSc,
 		NextTabShortcut:       nextTabSc,
 		PlainPasteShortcut:    plainPasteSc,
 		ScreenshotEnabled:     false,
 		ScreenshotShortcut:    "",
+		ColorPickerEnabled:    false,
+		ColorPickerFormat:     model.ColorFormatHEX,
+		ColorPickerShortcut:   "",
 		KeepAwakeEnabled:      false,
 		KeepAwakeMode:         model.KeepAwakeModeDisplay,
 		KeepAwakeShortcut:     "",
@@ -170,7 +178,9 @@ func NewFileManager(path string) (*FileManager, error) {
 	if json.Unmarshal(raw, &rawFields) == nil {
 		if _, hasQP := rawFields["quickPhraseShortcut"]; !hasQP && loaded.QuickPhraseShortcut != "" {
 			if strings.EqualFold(loaded.QuickPhraseShortcut, loaded.GlobalShortcut) ||
+				strings.EqualFold(loaded.QuickPhraseShortcut, loaded.ScratchpadShortcut) ||
 				strings.EqualFold(loaded.QuickPhraseShortcut, loaded.ScreenshotShortcut) ||
+				strings.EqualFold(loaded.QuickPhraseShortcut, loaded.ColorPickerShortcut) ||
 				strings.EqualFold(loaded.QuickPhraseShortcut, loaded.KeepAwakeShortcut) {
 				loaded.QuickPhraseShortcut = ""
 			}
@@ -187,10 +197,20 @@ func NewFileManager(path string) (*FileManager, error) {
 func normalizeConfig(c *AppConfig) {
 	c.GlobalShortcut = strings.TrimSpace(c.GlobalShortcut)
 	c.QuickPhraseShortcut = strings.TrimSpace(c.QuickPhraseShortcut)
+	c.ScratchpadShortcut = strings.TrimSpace(c.ScratchpadShortcut)
 	c.PrevTabShortcut = strings.TrimSpace(c.PrevTabShortcut)
 	c.NextTabShortcut = strings.TrimSpace(c.NextTabShortcut)
 	c.PlainPasteShortcut = strings.TrimSpace(c.PlainPasteShortcut)
 	c.ScreenshotShortcut = strings.TrimSpace(c.ScreenshotShortcut)
+	c.ColorPickerShortcut = strings.TrimSpace(c.ColorPickerShortcut)
+	switch strings.ToLower(strings.TrimSpace(c.ColorPickerFormat)) {
+	case model.ColorFormatRGB:
+		c.ColorPickerFormat = model.ColorFormatRGB
+	case model.ColorFormatHSL:
+		c.ColorPickerFormat = model.ColorFormatHSL
+	default:
+		c.ColorPickerFormat = model.ColorFormatHEX
+	}
 	c.KeepAwakeShortcut = strings.TrimSpace(c.KeepAwakeShortcut)
 	if c.KeepAwakeMode != model.KeepAwakeModeDisplay && c.KeepAwakeMode != model.KeepAwakeModeSystem {
 		c.KeepAwakeMode = model.KeepAwakeModeDisplay
@@ -264,6 +284,8 @@ func (c AppConfig) ExtractSyncedSettings(goos string) (syncproto.CommonSyncedSet
 		PopupPosition:         norm.PopupPosition,
 		MoveToTopOnPaste:      norm.MoveToTopOnPaste,
 		ScreenshotEnabled:     norm.ScreenshotEnabled,
+		ColorPickerEnabled:    norm.ColorPickerEnabled,
+		ColorPickerFormat:     norm.ColorPickerFormat,
 		KeepAwakeEnabled:      norm.KeepAwakeEnabled,
 		KeepAwakeMode:         norm.KeepAwakeMode,
 		RetentionDays:         norm.RetentionDays,
@@ -282,7 +304,9 @@ func (c AppConfig) ExtractSyncedSettings(goos string) (syncproto.CommonSyncedSet
 	osPart := syncproto.OSSpecificSettings{
 		GlobalShortcut:        norm.GlobalShortcut,
 		QuickPhraseShortcut:   norm.QuickPhraseShortcut,
+		ScratchpadShortcut:    norm.ScratchpadShortcut,
 		ScreenshotShortcut:    norm.ScreenshotShortcut,
+		ColorPickerShortcut:   norm.ColorPickerShortcut,
 		KeepAwakeShortcut:     norm.KeepAwakeShortcut,
 		PlainPasteShortcut:    norm.PlainPasteShortcut,
 		PrevTabShortcut:       norm.PrevTabShortcut,
@@ -303,6 +327,8 @@ func EqualSyncedSettingsForOS(a, b AppConfig, goos string) bool {
 		ca.PopupPosition == cb.PopupPosition &&
 		ca.MoveToTopOnPaste == cb.MoveToTopOnPaste &&
 		ca.ScreenshotEnabled == cb.ScreenshotEnabled &&
+		ca.ColorPickerEnabled == cb.ColorPickerEnabled &&
+		ca.ColorPickerFormat == cb.ColorPickerFormat &&
 		ca.KeepAwakeEnabled == cb.KeepAwakeEnabled &&
 		ca.KeepAwakeMode == cb.KeepAwakeMode &&
 		ca.RetentionDays == cb.RetentionDays &&
@@ -324,6 +350,10 @@ func (c *AppConfig) ApplySyncedSettings(p syncproto.UserSettingsPayload, goos st
 	c.PopupPosition = p.Common.PopupPosition
 	c.MoveToTopOnPaste = p.Common.MoveToTopOnPaste
 	c.ScreenshotEnabled = p.Common.ScreenshotEnabled
+	c.ColorPickerEnabled = p.Common.ColorPickerEnabled
+	if strings.TrimSpace(p.Common.ColorPickerFormat) != "" {
+		c.ColorPickerFormat = p.Common.ColorPickerFormat
+	}
 	c.KeepAwakeEnabled = p.Common.KeepAwakeEnabled
 	c.KeepAwakeMode = p.Common.KeepAwakeMode
 	c.RetentionDays = p.Common.RetentionDays
@@ -347,7 +377,9 @@ func (c *AppConfig) ApplySyncedSettings(p syncproto.UserSettingsPayload, goos st
 	if osPart, ok := p.ByOS[osKey]; ok {
 		c.GlobalShortcut = osPart.GlobalShortcut
 		c.QuickPhraseShortcut = osPart.QuickPhraseShortcut
+		c.ScratchpadShortcut = osPart.ScratchpadShortcut
 		c.ScreenshotShortcut = osPart.ScreenshotShortcut
+		c.ColorPickerShortcut = osPart.ColorPickerShortcut
 		c.KeepAwakeShortcut = osPart.KeepAwakeShortcut
 		c.PlainPasteShortcut = osPart.PlainPasteShortcut
 		c.PrevTabShortcut = osPart.PrevTabShortcut

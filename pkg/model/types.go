@@ -272,6 +272,40 @@ type ScreenshotSelectionInput struct {
 	H         int    `json:"h"`
 }
 
+const (
+	ColorFormatHEX = "hex"
+	ColorFormatRGB = "rgb"
+	ColorFormatHSL = "hsl"
+)
+
+type ColorPickerSessionInfo struct {
+	SessionID   string  `json:"sessionId"`
+	DisplayURL  string  `json:"displayUrl"`
+	PixelWidth  int     `json:"pixelWidth"`
+	PixelHeight int     `json:"pixelHeight"`
+	ScaleFactor float64 `json:"scaleFactor"`
+	Format      string  `json:"format"`
+}
+
+type ColorSample struct {
+	X         int    `json:"x"`
+	Y         int    `json:"y"`
+	R         uint8  `json:"r"`
+	G         uint8  `json:"g"`
+	B         uint8  `json:"b"`
+	HEX       string `json:"hex"`
+	RGB       string `json:"rgb"`
+	HSL       string `json:"hsl"`
+	Formatted string `json:"formatted,omitempty"`
+}
+
+type ColorPickInput struct {
+	SessionID string `json:"sessionId"`
+	X         int    `json:"x"`
+	Y         int    `json:"y"`
+	Format    string `json:"format"`
+}
+
 type InputSourceInfo struct {
 	ID      string `json:"id"`
 	Name    string `json:"name"`
@@ -306,4 +340,18 @@ type PhraseGroup struct {
 	Slots     []PhraseSlot `json:"slots"`
 	CreatedAt int64        `json:"createdAt"`
 	UpdatedAt int64        `json:"updatedAt"`
+}
+
+const (
+	DefaultScratchNoteID = "default-scratch"
+	MaxScratchNoteBytes  = 512 * 1024
+)
+
+type ScratchNote struct {
+	ID        string `json:"id"`
+	Title     string `json:"title"`
+	Content   string `json:"content"`
+	SortOrder int    `json:"sortOrder"`
+	CreatedAt int64  `json:"createdAt"`
+	UpdatedAt int64  `json:"updatedAt"`
 }

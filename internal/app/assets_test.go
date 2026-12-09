@@ -182,6 +182,8 @@ type mockWinCtrl struct {
 	hideCount        int
 	hideScreenshotCn int
 	triggerScCount   int
+	hideColorPickCn  int
+	triggerCpCount   int
 	restartCount     int
 	openSetCnt       int
 	lastTab          string
@@ -190,11 +192,14 @@ type mockWinCtrl struct {
 	quitCount        int
 	rebindErr        error
 	rebindScErr      error
+	rebindCpErr      error
 	rebindKaErr      error
 	lastOldSc        string
 	lastNewSc        string
 	lastOldShotSc    string
 	lastNewShotSc    string
+	lastOldPickSc    string
+	lastNewPickSc    string
 	lastOldAwakeSc   string
 	lastNewAwakeSc   string
 	lastOldPhraseSc  string
@@ -202,6 +207,12 @@ type mockWinCtrl struct {
 	rebindPhraseErr  error
 	showPhrasesCount int
 	hidePhrasesCount int
+	showScratchCount int
+	hideScratchCount int
+	scratchPinned    bool
+	lastOldScratchSc string
+	lastNewScratchSc string
+	rebindScratchErr error
 	saveFilePath     string
 	selectDirPath    string
 	saveDialogErr    error
@@ -232,6 +243,31 @@ func (m *mockWinCtrl) TogglePhrasesPopup() {
 	m.showPhrasesCount++
 }
 
+func (m *mockWinCtrl) ShowScratchpadPopup() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.showScratchCount++
+}
+
+func (m *mockWinCtrl) HideScratchpadPopup() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.scratchPinned = false
+	m.hideScratchCount++
+}
+
+func (m *mockWinCtrl) ToggleScratchpadPopup() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.showScratchCount++
+}
+
+func (m *mockWinCtrl) SetScratchpadPinned(pinned bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.scratchPinned = pinned
+}
+
 func (m *mockWinCtrl) HideScreenshotOverlay() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -242,6 +278,19 @@ func (m *mockWinCtrl) TriggerScreenshotFromUI() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.triggerScCount++
+	return nil
+}
+
+func (m *mockWinCtrl) HideColorPickerOverlay() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.hideColorPickCn++
+}
+
+func (m *mockWinCtrl) TriggerColorPickerFromUI() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.triggerCpCount++
 	return nil
 }
 
@@ -317,6 +366,14 @@ func (m *mockWinCtrl) RebindScreenshotShortcut(oldShortcut, newShortcut string) 
 	return m.rebindScErr
 }
 
+func (m *mockWinCtrl) RebindColorPickerShortcut(oldShortcut, newShortcut string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.lastOldPickSc = oldShortcut
+	m.lastNewPickSc = newShortcut
+	return m.rebindCpErr
+}
+
 func (m *mockWinCtrl) RebindKeepAwakeShortcut(oldShortcut, newShortcut string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -331,6 +388,14 @@ func (m *mockWinCtrl) RebindQuickPhraseShortcut(oldShortcut, newShortcut string)
 	m.lastOldPhraseSc = oldShortcut
 	m.lastNewPhraseSc = newShortcut
 	return m.rebindPhraseErr
+}
+
+func (m *mockWinCtrl) RebindScratchpadShortcut(oldShortcut, newShortcut string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.lastOldScratchSc = oldShortcut
+	m.lastNewScratchSc = newShortcut
+	return m.rebindScratchErr
 }
 
 func (m *mockWinCtrl) Quit() {
@@ -1191,5 +1256,102 @@ func TestClipGearBinding_UpdateConfigSyncGuards_AndRemoteEventEchoSuppression(t 
 	mockCtrl.mu.Unlock()
 	if localNotifies != 2 {
 		t.Fatalf("expected 2 NotifyLocalChange calls for local clip:changed events, got %d", localNotifies)
+	}
+
+	// 4. OpenItem & RevealItemInFolder：链接直开（HTTP/HTTPS）与文件打开 / 定位
+	type openCall struct {
+		action  string
+		targets []string
+	}
+	var openCalls []openCall
+	app.SetShellOpenHookForTest(binding, func(action string, targets []string) error {
+		cp := append([]string(nil), targets...)
+		openCalls = append(openCalls, openCall{action: action, targets: cp})
+		return nil
+	})
+
+	// 4a. HTTP 与 HTTPS 链接均可直接打开；纯文本记录拒绝直接打开
+	if err := svc.Ingest(context.Background(), capture.IngestPayload{
+		PrimaryType: model.TypeLink,
+		PlainText:   "http://localhost:8090/health",
+		PreviewMeta: map[string]any{"host": "localhost:8090", "scheme": "http"},
+		SourceApp:   platform.AppInfo{BundleID: "com.apple.Safari", Name: "Safari"},
+	}); err != nil {
+		t.Fatalf("Ingest(link) error = %v", err)
+	}
+	linkItems, err := binding.ListItems(model.ListQuery{Filter: model.FilterLink, Limit: 5})
+	if err != nil || len(linkItems.Items) == 0 {
+		t.Fatalf("ListItems(link) unexpected: %+v err=%v", linkItems, err)
+	}
+	if err := binding.OpenItem(linkItems.Items[0].ID, -1); err != nil {
+		t.Fatalf("OpenItem(link) error = %v", err)
+	}
+	if len(openCalls) != 1 || openCalls[0].action != "url" || openCalls[0].targets[0] != "http://localhost:8090/health" {
+		t.Fatalf("unexpected openCalls after OpenItem(link): %+v", openCalls)
+	}
+
+	textItems, _ := binding.ListItems(model.ListQuery{Filter: model.FilterText, Limit: 5})
+	if len(textItems.Items) > 0 {
+		if err := binding.OpenItem(textItems.Items[0].ID, -1); err == nil {
+			t.Fatal("expected OpenItem on plain text item to fail")
+		}
+	}
+
+	// 4b. 单文件直接打开与在文件夹中定位
+	openCalls = nil
+	if err := binding.OpenItem(fileItemID, -1); err != nil {
+		t.Fatalf("OpenItem(single file) error = %v", err)
+	}
+	absSrcFile, _ := filepath.Abs(srcFile)
+	if len(openCalls) != 1 || openCalls[0].action != "file" || openCalls[0].targets[0] != absSrcFile {
+		t.Fatalf("unexpected openCalls after OpenItem(single file): %+v (want %q)", openCalls, absSrcFile)
+	}
+
+	openCalls = nil
+	if err := binding.RevealItemInFolder(fileItemID, 0); err != nil {
+		t.Fatalf("RevealItemInFolder(single file) error = %v", err)
+	}
+	if len(openCalls) != 1 || openCalls[0].action != "reveal" || openCalls[0].targets[0] != absSrcFile {
+		t.Fatalf("unexpected openCalls after RevealItemInFolder: %+v", openCalls)
+	}
+
+	// 4c. 多文件记录：整卡 OpenItem(-1) 自动走目录定位；指定 fileIndex 打开对应单文件；原文件删除后自动落盘云同步缓存打开
+	secondFile := filepath.Join(tmp, "second-doc.txt")
+	if err := os.WriteFile(secondFile, []byte("second-file-content"), 0o644); err != nil {
+		t.Fatalf("WriteFile(secondFile) error = %v", err)
+	}
+	if err := svc.Ingest(context.Background(), capture.IngestPayload{
+		PrimaryType: model.TypeFile,
+		FileURLs:    []string{srcFile, secondFile},
+		PreviewMeta: map[string]any{},
+		SourceApp:   platform.AppInfo{BundleID: "com.apple.finder", Name: "Finder"},
+	}); err != nil {
+		t.Fatalf("Ingest(multi files) error = %v", err)
+	}
+	multiFileItems, err := binding.ListItems(model.ListQuery{Filter: model.FilterFile, Limit: 5})
+	if err != nil || len(multiFileItems.Items) < 2 {
+		t.Fatalf("ListItems(multi file) unexpected: %+v err=%v", multiFileItems, err)
+	}
+	multiItemID := multiFileItems.Items[0].ID
+
+	openCalls = nil
+	if err := binding.OpenItem(multiItemID, -1); err != nil {
+		t.Fatalf("OpenItem(multi file -1) error = %v", err)
+	}
+	if len(openCalls) != 1 || openCalls[0].action != "reveal" || len(openCalls[0].targets) != 2 {
+		t.Fatalf("expected multi-file OpenItem(-1) to reveal 2 files, got %+v", openCalls)
+	}
+
+	// 删除第二个本地原文件，验证按索引 1 打开时自动从同步载荷具象化缓存文件并打开
+	_ = os.Remove(secondFile)
+	openCalls = nil
+	if err := binding.OpenItem(multiItemID, 1); err != nil {
+		t.Fatalf("OpenItem(multi file index 1 via synced fallback) error = %v", err)
+	}
+	if len(openCalls) != 1 || openCalls[0].action != "file" {
+		t.Fatalf("expected single file open for index 1, got %+v", openCalls)
+	}
+	if stagedContent, err := os.ReadFile(openCalls[0].targets[0]); err != nil || string(stagedContent) != "second-file-content" {
+		t.Fatalf("expected staged synced file content, got %q err=%v", string(stagedContent), err)
 	}
 }

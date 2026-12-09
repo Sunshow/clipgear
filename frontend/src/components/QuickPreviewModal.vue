@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import type { ClipItemDetail } from '../types/models'
+import { isWindowsPlatform } from '../utils/shortcuts'
+
+const isWin = isWindowsPlatform()
 
 const props = defineProps<{
   detail: ClipItemDetail
@@ -13,6 +16,8 @@ const emit = defineEmits<{
   (e: 'cancelEdit'): void
   (e: 'saveEdit', newText: string): void
   (e: 'saveAs'): void
+  (e: 'openItem', fileIndex?: number): void
+  (e: 'revealItem', fileIndex?: number): void
 }>()
 
 const contentEl = ref<HTMLDivElement | null>(null)
@@ -72,6 +77,8 @@ const canEdit = computed(() =>
   ['text', 'richtext', 'link', 'color'].includes(props.detail.primaryType),
 )
 
+const canOpenLink = computed(() => props.detail.primaryType === 'link')
+
 const canSaveAs = computed(() => {
   if (props.detail.primaryType === 'image') {
     return true
@@ -82,6 +89,8 @@ const canSaveAs = computed(() => {
   }
   return false
 })
+
+const canRevealFiles = computed(() => props.detail.primaryType === 'file' && canSaveAs.value)
 
 function formatBytes(bytes: number | undefined): string {
   if (!bytes || bytes <= 0) return '0 B'
@@ -105,6 +114,24 @@ const totalFileBytes = computed(() => {
         {{ detail.sourceAppName || '剪贴板详情' }}
       </div>
       <div class="flex items-center gap-1.5">
+        <button
+          v-if="canOpenLink && !editing"
+          type="button"
+          data-testid="preview-open-link-btn"
+          class="px-2 py-0.5 text-xs rounded bg-blue-500/15 text-blue-600 dark:text-blue-400 hover:bg-blue-500/25"
+          @click="emit('openItem', -1)"
+        >
+          在浏览器中打开
+        </button>
+        <button
+          v-if="canRevealFiles && !editing"
+          type="button"
+          data-testid="preview-reveal-btn"
+          class="px-2 py-0.5 text-xs rounded bg-neutral-500/12 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-500/22"
+          @click="emit('revealItem', -1)"
+        >
+          {{ isWin ? '在资源管理器中显示' : '在 Finder 中显示' }}
+        </button>
         <button
           v-if="canSaveAs && !editing"
           type="button"
@@ -210,6 +237,25 @@ const totalFileBytes = computed(() => {
             >
               已同步
             </span>
+            <template v-if="f.exists || f.synced">
+              <button
+                type="button"
+                data-testid="preview-file-open-btn"
+                class="px-1.5 py-0.5 text-[10px] rounded bg-blue-500/15 text-blue-600 dark:text-blue-400 hover:bg-blue-500/25"
+                @click="emit('openItem', idx)"
+              >
+                打开
+              </button>
+              <button
+                type="button"
+                data-testid="preview-file-reveal-btn"
+                :title="isWin ? '在资源管理器中显示' : '在 Finder 中显示'"
+                class="px-1.5 py-0.5 text-[10px] rounded bg-neutral-500/12 text-neutral-700 dark:text-neutral-300 hover:bg-neutral-500/22"
+                @click="emit('revealItem', idx)"
+              >
+                定位
+              </button>
+            </template>
           </div>
         </li>
       </ul>
