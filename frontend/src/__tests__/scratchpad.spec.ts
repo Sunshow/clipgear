@@ -181,6 +181,8 @@ function createMockScratchpadAPI(seedClips: ClipItemSummary[] = []) {
     showScratchpadPopup: vi.fn(async () => {}),
     hideScratchpadPopup: vi.fn(async () => {}),
     setScratchpadPinned: vi.fn(async () => {}),
+    startScratchpadDrag: vi.fn(async () => {}),
+    resetScratchpadPosition: vi.fn(async () => {}),
     listScratchNotes: vi.fn(async () => notes.map((n) => ({ ...n }))),
     createScratchNote: vi.fn(async (title: string, content: string) => {
       const idx = notes.length + 1
@@ -355,5 +357,69 @@ describe('Scratchpad Floating Window & Popup Integration', () => {
     expect(api.showScratchpadPopup).toHaveBeenCalledTimes(2)
 
     popup.unmount()
+  })
+
+  it('supports dragging from grip handle, top titlebar blank area, and bottom statusbar while excluding interactive controls and resetting position on handle double-click', async () => {
+    const { api, emit } = createMockScratchpadAPI()
+    const wrapper = mount(ScratchpadView, { props: { api } })
+    await flushPromises()
+
+    const handle = wrapper.find('[data-testid="scratchpad-drag-handle"]')
+    const titlebar = wrapper.find('[data-testid="scratchpad-titlebar"]')
+    const statusbar = wrapper.find('[data-testid="scratchpad-statusbar"]')
+    expect(handle.exists()).toBe(true)
+    expect(titlebar.exists()).toBe(true)
+    expect(statusbar.exists()).toBe(true)
+
+    // 1. 按住拖拽手柄：微小抖动 (<2px) 不误触发拖拽，超过阈值触发一次原生窗口拖拽
+    await handle.trigger('mousedown', { button: 0, detail: 1, clientX: 20, clientY: 16 })
+    window.dispatchEvent(new MouseEvent('mousemove', { buttons: 1, clientX: 21, clientY: 16 }))
+    expect(api.startScratchpadDrag).toHaveBeenCalledTimes(0)
+
+    window.dispatchEvent(new MouseEvent('mousemove', { buttons: 1, clientX: 28, clientY: 20 }))
+    expect(api.startScratchpadDrag).toHaveBeenCalledTimes(1)
+
+    // 同一轮手势已移交系统原生拖拽后，后续 mousemove 不会重复调用
+    window.dispatchEvent(new MouseEvent('mousemove', { buttons: 1, clientX: 60, clientY: 45 }))
+    expect(api.startScratchpadDrag).toHaveBeenCalledTimes(1)
+
+    // 2. 顶部标签栏空白区与底部状态栏同样支持按住拖动
+    await titlebar.trigger('mousedown', { button: 0, detail: 1, clientX: 220, clientY: 16 })
+    window.dispatchEvent(new MouseEvent('mousemove', { buttons: 1, clientX: 232, clientY: 24 }))
+    expect(api.startScratchpadDrag).toHaveBeenCalledTimes(2)
+
+    await statusbar.trigger('mousedown', { button: 0, detail: 1, clientX: 120, clientY: 505 })
+    window.dispatchEvent(new MouseEvent('mousemove', { buttons: 1, clientX: 130, clientY: 505 }))
+    expect(api.startScratchpadDrag).toHaveBeenCalledTimes(3)
+
+    // 3. 在标签按钮、钉住按钮、标题输入框、正文编辑器上按住拖动绝不误触发窗口移动
+    for (const sel of [
+      '[data-testid="scratchpad-tab-0"]',
+      '[data-testid="scratchpad-add-btn"]',
+      '[data-testid="scratchpad-pin-btn"]',
+      '[data-testid="scratchpad-close-btn"]',
+      '[data-testid="scratchpad-title-input"]',
+      '[data-testid="scratchpad-editor"]',
+    ]) {
+      await wrapper.find(sel).trigger('mousedown', { button: 0, detail: 1, clientX: 50, clientY: 50 })
+      window.dispatchEvent(new MouseEvent('mousemove', { buttons: 1, clientX: 90, clientY: 90 }))
+      window.dispatchEvent(new MouseEvent('mouseup', { button: 0 }))
+    }
+    expect(api.startScratchpadDrag).toHaveBeenCalledTimes(3)
+
+    // 4. 双击左侧拖拽手柄重置回默认位置并提示状态
+    await handle.trigger('dblclick')
+    await flushPromises()
+    expect(api.resetScratchpadPosition).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-testid="scratchpad-save-status"]').text()).toBe('已恢复默认位置')
+
+    // 5. 快捷键从外部收起时同步复位 pinned 状态
+    await wrapper.find('[data-testid="scratchpad-pin-btn"]').trigger('click')
+    expect(wrapper.find('[data-testid="scratchpad-pin-btn"]').attributes('aria-pressed')).toBe('true')
+    emit('scratchpad:hidden')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="scratchpad-pin-btn"]').attributes('aria-pressed')).toBe('false')
+
+    wrapper.unmount()
   })
 })

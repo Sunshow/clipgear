@@ -39,6 +39,8 @@ type WindowController interface {
 	HideScratchpadPopup()
 	ToggleScratchpadPopup()
 	SetScratchpadPinned(pinned bool)
+	StartScratchpadDrag()
+	ResetScratchpadPosition()
 	HideScreenshotOverlay()
 	TriggerScreenshotFromUI() error
 	HideColorPickerOverlay()
@@ -416,6 +418,18 @@ func (b *ClipGearBinding) SetScratchpadPinned(pinned bool) {
 	}
 }
 
+func (b *ClipGearBinding) StartScratchpadDrag() {
+	if b.winCtrl != nil {
+		b.winCtrl.StartScratchpadDrag()
+	}
+}
+
+func (b *ClipGearBinding) ResetScratchpadPosition() {
+	if b.winCtrl != nil {
+		b.winCtrl.ResetScratchpadPosition()
+	}
+}
+
 func (b *ClipGearBinding) ListScratchNotes() ([]model.ScratchNote, error) {
 	return b.svc.ListScratchNotes(context.Background())
 }
@@ -742,10 +756,20 @@ func (b *ClipGearBinding) UpdateConfig(next config.AppConfig) (config.AppConfig,
 			next.AutoPrefetchMaxMB != c.AutoPrefetchMaxMB ||
 			next.AutoPrefetchFileMaxMB != c.AutoPrefetchFileMaxMB
 		autoUpdateChanged = next.AutoCheckUpdates != c.AutoCheckUpdates
+		popupPosChanged := next.PopupPosition != c.PopupPosition
 		next.DeviceID = c.DeviceID
 		next.SyncServerURL = c.SyncServerURL
 		next.SyncUserID = c.SyncUserID
 		next.SyncUsername = c.SyncUsername
+		if popupPosChanged {
+			next.ScratchpadCustomPos = false
+			next.ScratchpadPosX = 0
+			next.ScratchpadPosY = 0
+		} else {
+			next.ScratchpadCustomPos = c.ScratchpadCustomPos
+			next.ScratchpadPosX = c.ScratchpadPosX
+			next.ScratchpadPosY = c.ScratchpadPosY
+		}
 		*c = next
 		return nil
 	})

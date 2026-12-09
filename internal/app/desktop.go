@@ -55,8 +55,12 @@ type DesktopApp struct {
 	onShutdown    func()
 	unsubCfg      func()
 	quitWails     func()
-	emitFn        func(eventName string, payload any)
-	setPopupPosFn func(x, y int)
+	emitFn               func(eventName string, payload any)
+	setPopupPosFn        func(x, y int)
+	setScratchpadPosFn   func(x, y int)
+	getScratchpadPosFn   func() (int, int, bool)
+	isScratchpadVisFn    func() bool
+	getScreenWorkAreasFn func() []application.Rect
 
 	tray           *application.SystemTray
 	popupWin       *application.WebviewWindow
@@ -90,8 +94,16 @@ type DesktopApp struct {
 	pendingSettingsTab           string
 	savedPopupInputSource        string
 	settingsCentered             bool
+	scratchpadPosLoaded          bool
+	scratchpadCustomPos          bool
+	scratchpadPosX               int
+	scratchpadPosY               int
+	scratchpadPosDirty           bool
+	scratchpadPosSaveTimer       *time.Timer
+	scratchpadUserDragArmed      bool
 	contextMenuOpen              atomic.Bool
 	scratchpadPinned             atomic.Bool
+	scratchpadMoving             atomic.Bool
 	suppressBlurUntil            atomic.Int64
 	suppressPhrasesBlurUntil     atomic.Int64
 	suppressScratchpadBlurUntil  atomic.Int64
@@ -202,6 +214,7 @@ func (d *DesktopApp) runShutdown() {
 		if d.keepAwakeMgr != nil {
 			d.keepAwakeMgr.Shutdown()
 		}
+		d.finalizeScratchpadDragAndFlush()
 		d.restorePopupInputSource()
 		if d.unsubCfg != nil {
 			d.unsubCfg()
@@ -724,11 +737,29 @@ func (d *DesktopApp) setupWindows() {
 	})
 
 	d.scratchpadWin.OnWindowEvent(events.Common.WindowLostFocus, func(_ *application.WindowEvent) {
-		if d.shuttingDown.Load() || d.scratchpadPinned.Load() || time.Now().UnixMilli() < d.suppressScratchpadBlurUntil.Load() {
+		if d.shuttingDown.Load() || d.scratchpadPinned.Load() || d.scratchpadMoving.Load() || time.Now().UnixMilli() < d.suppressScratchpadBlurUntil.Load() {
 			return
 		}
 		d.hideScratchpadPopupOnBlur()
 	})
+	d.scratchpadWin.OnWindowEvent(events.Common.WindowDidMove, func(_ *application.WindowEvent) {
+		if d.shuttingDown.Load() {
+			return
+		}
+		d.onScratchpadWindowMoved()
+	})
+	if runtime.GOOS == "windows" {
+		d.scratchpadWin.OnWindowEvent(events.Windows.WindowStartMove, func(_ *application.WindowEvent) {
+			d.scratchpadMoving.Store(true)
+			d.suppressScratchpadBlurUntil.Store(time.Now().Add(400 * time.Millisecond).UnixMilli())
+		})
+		d.scratchpadWin.OnWindowEvent(events.Windows.WindowEndMove, func(_ *application.WindowEvent) {
+			d.scratchpadMoving.Store(false)
+			d.suppressScratchpadBlurUntil.Store(time.Now().Add(250 * time.Millisecond).UnixMilli())
+			d.onScratchpadWindowMoved()
+			d.flushScratchpadCustomPosition()
+		})
+	}
 
 	d.settingsWin = d.wailsApp.Window.NewWithOptions(application.WebviewWindowOptions{
 		Name:   "settings",
@@ -877,8 +908,25 @@ func (d *DesktopApp) setupTray(iconBytes []byte) {
 }
 
 func (d *DesktopApp) setupConfigSync() {
-	d.unsubCfg = d.cfgMgr.Subscribe(func(_, newCfg config.AppConfig) {
+	d.unsubCfg = d.cfgMgr.Subscribe(func(oldCfg, newCfg config.AppConfig) {
 		if d.shuttingDown.Load() {
+			return
+		}
+		if oldCfg.PopupPosition != newCfg.PopupPosition && !newCfg.ScratchpadCustomPos {
+			d.mu.Lock()
+			if d.scratchpadPosSaveTimer != nil {
+				d.scratchpadPosSaveTimer.Stop()
+				d.scratchpadPosSaveTimer = nil
+			}
+			d.scratchpadUserDragArmed = false
+			d.scratchpadCustomPos = false
+			d.scratchpadPosX = 0
+			d.scratchpadPosY = 0
+			d.scratchpadPosDirty = false
+			d.scratchpadPosLoaded = true
+			d.mu.Unlock()
+		}
+		if oldCfg.EqualExceptScratchpadPos(newCfg) {
 			return
 		}
 		if d.showItem != nil {
@@ -1589,6 +1637,10 @@ type floatingPanelFocuser interface {
 	FocusFloatingPanel(nativeWindowPtr uintptr)
 }
 
+type nativeWindowDragger interface {
+	StartWindowDrag(nativeWindowPtr uintptr) error
+}
+
 func (d *DesktopApp) isPopupVisible() bool {
 	if d.popupWin == nil {
 		return false
@@ -1849,6 +1901,9 @@ func (d *DesktopApp) HidePhrasesPopup() {
 }
 
 func (d *DesktopApp) isScratchpadPopupVisible() bool {
+	if d.isScratchpadVisFn != nil {
+		return d.isScratchpadVisFn()
+	}
 	if d.scratchpadWin == nil {
 		return false
 	}
@@ -1858,6 +1913,286 @@ func (d *DesktopApp) isScratchpadPopupVisible() bool {
 		}
 	}
 	return d.scratchpadWin.IsVisible()
+}
+
+func (d *DesktopApp) ensureScratchpadPosLoadedLocked() {
+	if d.scratchpadPosLoaded {
+		return
+	}
+	d.scratchpadPosLoaded = true
+	if d.cfgMgr != nil {
+		cfg := d.cfgMgr.Get()
+		if cfg.ScratchpadCustomPos {
+			d.scratchpadCustomPos = true
+			d.scratchpadPosX = cfg.ScratchpadPosX
+			d.scratchpadPosY = cfg.ScratchpadPosY
+		}
+	}
+}
+
+func clampScratchpadPositionToWorkAreas(x, y, winW, winH int, workAreas []application.Rect) (int, int) {
+	valid := make([]application.Rect, 0, len(workAreas))
+	for _, wa := range workAreas {
+		if wa.Width > 0 && wa.Height > 0 {
+			valid = append(valid, wa)
+		}
+	}
+	if len(valid) == 0 {
+		return x, y
+	}
+
+	headerH := 44
+	if winH > 0 && winH < headerH {
+		headerH = winH
+	}
+	minVisibleW := 96
+	if winW > 0 && winW < minVisibleW {
+		minVisibleW = winW
+	}
+
+	for _, wa := range valid {
+		if y < wa.Y || y+headerH > wa.Y+wa.Height {
+			continue
+		}
+		overlapLeft := max(x, wa.X)
+		overlapRight := min(x+winW, wa.X+wa.Width)
+		if overlapRight-overlapLeft >= minVisibleW {
+			return x, y
+		}
+	}
+
+	cx := x + winW/2
+	cy := y + winH/2
+	bestIdx := 0
+	bestDistSq := math.MaxFloat64
+	for i, wa := range valid {
+		var dx, dy float64
+		if cx < wa.X {
+			dx = float64(wa.X - cx)
+		} else if cx > wa.X+wa.Width {
+			dx = float64(cx - (wa.X + wa.Width))
+		}
+		if cy < wa.Y {
+			dy = float64(wa.Y - cy)
+		} else if cy > wa.Y+wa.Height {
+			dy = float64(cy - (wa.Y + wa.Height))
+		}
+		d2 := dx*dx + dy*dy
+		if d2 < bestDistSq {
+			bestDistSq = d2
+			bestIdx = i
+		}
+	}
+
+	target := valid[bestIdx]
+	const margin = 8
+	minX := target.X + margin
+	maxX := target.X + target.Width - winW - margin
+	minY := target.Y + margin
+	maxY := target.Y + target.Height - winH - margin
+	if x > maxX {
+		x = maxX
+	}
+	if x < minX {
+		x = minX
+	}
+	if y > maxY {
+		y = maxY
+	}
+	if y < minY {
+		y = minY
+	}
+	return x, y
+}
+
+func (d *DesktopApp) screenWorkAreas() []application.Rect {
+	if d.getScreenWorkAreasFn != nil {
+		return d.getScreenWorkAreasFn()
+	}
+	if d.wailsApp == nil || d.wailsApp.Screen == nil {
+		return nil
+	}
+	screens := d.wailsApp.Screen.GetAll()
+	if len(screens) == 0 {
+		return nil
+	}
+	areas := make([]application.Rect, 0, len(screens))
+	for _, s := range screens {
+		if s == nil {
+			continue
+		}
+		if s.WorkArea.Width > 0 && s.WorkArea.Height > 0 {
+			areas = append(areas, s.WorkArea)
+		} else if s.Bounds.Width > 0 && s.Bounds.Height > 0 {
+			areas = append(areas, s.Bounds)
+		}
+	}
+	return areas
+}
+
+func (d *DesktopApp) applyScratchpadPosition(x, y int) {
+	if d.setScratchpadPosFn != nil {
+		d.setScratchpadPosFn(x, y)
+	}
+	if d.scratchpadWin != nil {
+		d.scratchpadWin.SetPosition(x, y)
+	}
+}
+
+func (d *DesktopApp) currentScratchpadPosition() (int, int, bool) {
+	if d.getScratchpadPosFn != nil {
+		return d.getScratchpadPosFn()
+	}
+	if d.scratchpadWin == nil {
+		return 0, 0, false
+	}
+	x, y := d.scratchpadWin.Position()
+	return x, y, true
+}
+
+func (d *DesktopApp) recordScratchpadCustomPosition(x, y int) {
+	d.mu.Lock()
+	d.ensureScratchpadPosLoadedLocked()
+	if d.scratchpadCustomPos && d.scratchpadPosX == x && d.scratchpadPosY == y {
+		d.mu.Unlock()
+		return
+	}
+	d.scratchpadCustomPos = true
+	d.scratchpadPosX = x
+	d.scratchpadPosY = y
+	d.scratchpadPosDirty = true
+	if d.scratchpadPosSaveTimer != nil {
+		d.scratchpadPosSaveTimer.Stop()
+	}
+	d.scratchpadPosSaveTimer = time.AfterFunc(280*time.Millisecond, func() {
+		d.flushScratchpadCustomPosition()
+	})
+	d.mu.Unlock()
+}
+
+func (d *DesktopApp) flushScratchpadCustomPosition() {
+	d.mu.Lock()
+	if d.scratchpadPosSaveTimer != nil {
+		d.scratchpadPosSaveTimer.Stop()
+		d.scratchpadPosSaveTimer = nil
+	}
+	if !d.scratchpadPosDirty {
+		d.mu.Unlock()
+		return
+	}
+	custom := d.scratchpadCustomPos
+	x, y := d.scratchpadPosX, d.scratchpadPosY
+	d.scratchpadPosDirty = false
+	d.mu.Unlock()
+
+	if d.cfgMgr != nil {
+		_, _ = d.cfgMgr.Update(func(c *config.AppConfig) error {
+			c.ScratchpadCustomPos = custom
+			c.ScratchpadPosX = x
+			c.ScratchpadPosY = y
+			return nil
+		})
+	}
+}
+
+func (d *DesktopApp) finalizeScratchpadDragAndFlush() {
+	d.mu.Lock()
+	wasArmed := d.scratchpadUserDragArmed
+	d.scratchpadUserDragArmed = false
+	d.mu.Unlock()
+	if wasArmed {
+		if x, y, ok := d.currentScratchpadPosition(); ok {
+			d.recordScratchpadCustomPosition(x, y)
+		}
+	}
+	d.flushScratchpadCustomPosition()
+}
+
+func (d *DesktopApp) onScratchpadWindowMoved() {
+	d.mu.Lock()
+	armed := d.scratchpadUserDragArmed
+	d.mu.Unlock()
+	if !armed {
+		return
+	}
+	d.suppressScratchpadBlurUntil.Store(time.Now().Add(250 * time.Millisecond).UnixMilli())
+	if x, y, ok := d.currentScratchpadPosition(); ok {
+		d.recordScratchpadCustomPosition(x, y)
+	}
+}
+
+func (d *DesktopApp) StartScratchpadDrag() {
+	if d.shuttingDown.Load() {
+		return
+	}
+	d.suppressScratchpadBlurUntil.Store(time.Now().Add(400 * time.Millisecond).UnixMilli())
+	d.mu.Lock()
+	d.ensureScratchpadPosLoadedLocked()
+	d.scratchpadUserDragArmed = true
+	d.mu.Unlock()
+
+	startFn := func() {
+		if d.shuttingDown.Load() {
+			return
+		}
+		if dragger, ok := d.winInt.(nativeWindowDragger); ok {
+			var nwPtr uintptr
+			if d.scratchpadWin != nil {
+				if nw := d.scratchpadWin.NativeWindow(); nw != nil {
+					nwPtr = uintptr(nw)
+				}
+			}
+			if nwPtr != 0 || d.scratchpadWin == nil {
+				_ = dragger.StartWindowDrag(nwPtr)
+				if x, y, ok := d.currentScratchpadPosition(); ok {
+					d.recordScratchpadCustomPosition(x, y)
+				}
+				return
+			}
+		}
+		if d.scratchpadWin != nil {
+			d.scratchpadWin.HandleMessage("wails:drag")
+		}
+	}
+
+	if d.wailsApp != nil {
+		application.InvokeAsync(startFn)
+	} else {
+		startFn()
+	}
+}
+
+func (d *DesktopApp) ResetScratchpadPosition() {
+	if d.shuttingDown.Load() {
+		return
+	}
+	d.mu.Lock()
+	d.ensureScratchpadPosLoadedLocked()
+	if d.scratchpadPosSaveTimer != nil {
+		d.scratchpadPosSaveTimer.Stop()
+		d.scratchpadPosSaveTimer = nil
+	}
+	d.scratchpadUserDragArmed = false
+	d.scratchpadCustomPos = false
+	d.scratchpadPosX = 0
+	d.scratchpadPosY = 0
+	d.scratchpadPosDirty = false
+	d.mu.Unlock()
+
+	if d.cfgMgr != nil {
+		_, _ = d.cfgMgr.Update(func(c *config.AppConfig) error {
+			c.ScratchpadCustomPos = false
+			c.ScratchpadPosX = 0
+			c.ScratchpadPosY = 0
+			return nil
+		})
+	}
+	if d.winInt != nil && d.cfgMgr != nil {
+		cfg := d.cfgMgr.Get()
+		if x, y, err := d.winInt.ComputePopupOrigin(platform.PopupPosition(cfg.PopupPosition), ScratchpadPopupWidth, ScratchpadPopupHeight); err == nil {
+			d.applyScratchpadPosition(x, y)
+		}
+	}
 }
 
 func (d *DesktopApp) SetScratchpadPinned(pinned bool) {
@@ -1876,6 +2211,7 @@ func (d *DesktopApp) ToggleScratchpadPopup() {
 }
 
 func (d *DesktopApp) ShowScratchpadPopup() {
+	alreadyVisible := d.isScratchpadPopupVisible()
 	if d.popupWin != nil && d.isPopupVisible() {
 		d.suppressBlurUntil.Store(time.Now().Add(200 * time.Millisecond).UnixMilli())
 		d.contextMenuOpen.Store(false)
@@ -1886,12 +2222,33 @@ func (d *DesktopApp) ShowScratchpadPopup() {
 		d.suppressPhrasesBlurUntil.Store(time.Now().Add(200 * time.Millisecond).UnixMilli())
 		d.phrasesWin.Hide()
 	}
-	cfg := d.cfgMgr.Get()
+	var cfg config.AppConfig
+	if d.cfgMgr != nil {
+		cfg = d.cfgMgr.Get()
+	}
 	d.suppressScratchpadBlurUntil.Store(time.Now().Add(180 * time.Millisecond).UnixMilli())
 
-	if x, y, err := d.winInt.ComputePopupOrigin(platform.PopupPosition(cfg.PopupPosition), ScratchpadPopupWidth, ScratchpadPopupHeight); err == nil {
-		if d.scratchpadWin != nil {
-			d.scratchpadWin.SetPosition(x, y)
+	if !alreadyVisible {
+		d.mu.Lock()
+		d.ensureScratchpadPosLoadedLocked()
+		d.scratchpadUserDragArmed = false
+		hasCustom := d.scratchpadCustomPos
+		customX, customY := d.scratchpadPosX, d.scratchpadPosY
+		d.mu.Unlock()
+
+		if hasCustom {
+			clampedX, clampedY := clampScratchpadPositionToWorkAreas(
+				customX,
+				customY,
+				ScratchpadPopupWidth,
+				ScratchpadPopupHeight,
+				d.screenWorkAreas(),
+			)
+			d.applyScratchpadPosition(clampedX, clampedY)
+		} else if d.winInt != nil {
+			if x, y, err := d.winInt.ComputePopupOrigin(platform.PopupPosition(cfg.PopupPosition), ScratchpadPopupWidth, ScratchpadPopupHeight); err == nil {
+				d.applyScratchpadPosition(x, y)
+			}
 		}
 	}
 	var nwPtr uintptr
@@ -1914,6 +2271,7 @@ func (d *DesktopApp) ShowScratchpadPopup() {
 }
 
 func (d *DesktopApp) hideScratchpadPopupOnBlur() {
+	d.finalizeScratchpadDragAndFlush()
 	if d.scratchpadWin != nil {
 		d.scratchpadWin.Hide()
 	}
@@ -1922,6 +2280,7 @@ func (d *DesktopApp) hideScratchpadPopupOnBlur() {
 
 func (d *DesktopApp) HideScratchpadPopup() {
 	d.scratchpadPinned.Store(false)
+	d.finalizeScratchpadDragAndFlush()
 	if d.scratchpadWin != nil {
 		d.scratchpadWin.Hide()
 	}

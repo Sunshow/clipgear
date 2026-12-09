@@ -12,6 +12,7 @@ import type { AppConfig, ScratchNote } from '../types/models'
 
 const LAST_NOTE_STORAGE_KEY = 'clipgear:lastScratchNoteId'
 const AUTOSAVE_DEBOUNCE_MS = 320
+const DRAG_THRESHOLD_PX = 2
 
 const props = withDefaults(defineProps<{ api?: BackendAPI }>(), {
   api: () => defaultBackendAPI,
@@ -35,6 +36,7 @@ const titleInputEl = ref<HTMLInputElement | null>(null)
 
 let saveTimer: ReturnType<typeof setTimeout> | null = null
 let noticeTimer: ReturnType<typeof setTimeout> | null = null
+let dragCandidate: { startX: number; startY: number } | null = null
 let loadSeq = 0
 let unmounted = false
 
@@ -314,6 +316,62 @@ function togglePin() {
   void props.api.setScratchpadPinned?.(pinned.value)
 }
 
+function isInteractiveDragExcluded(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false
+  return Boolean(
+    target.closest('button, input, textarea, select, a, [role="button"], [data-no-drag]'),
+  )
+}
+
+function clearDragCandidate() {
+  if (!dragCandidate) return
+  dragCandidate = null
+  window.removeEventListener('mousemove', onWindowDragMouseMove, true)
+  window.removeEventListener('mouseup', onWindowDragMouseUp, true)
+}
+
+function onWindowDragMouseMove(e: MouseEvent) {
+  if (!dragCandidate) return
+  if (typeof e.buttons === 'number' && (e.buttons & 1) === 0) {
+    clearDragCandidate()
+    return
+  }
+  const dx = e.clientX - dragCandidate.startX
+  const dy = e.clientY - dragCandidate.startY
+  if (dx * dx + dy * dy < DRAG_THRESHOLD_PX * DRAG_THRESHOLD_PX) {
+    return
+  }
+  clearDragCandidate()
+  void props.api.startScratchpadDrag?.()
+}
+
+function onWindowDragMouseUp() {
+  clearDragCandidate()
+}
+
+function onDragAreaMouseDown(e: MouseEvent) {
+  if (e.button !== 0 || isInteractiveDragExcluded(e.target)) {
+    return
+  }
+  e.preventDefault()
+  if (e.detail > 1) {
+    clearDragCandidate()
+    return
+  }
+  clearDragCandidate()
+  dragCandidate = { startX: e.clientX, startY: e.clientY }
+  window.addEventListener('mousemove', onWindowDragMouseMove, true)
+  window.addEventListener('mouseup', onWindowDragMouseUp, true)
+}
+
+function onResetPosition() {
+  clearDragCandidate()
+  if (!props.api.resetScratchpadPosition) return
+  void props.api.resetScratchpadPosition().then(() => {
+    flashNotice('已恢复默认位置')
+  })
+}
+
 async function closeScratchpad() {
   await flushPendingSave()
   pinned.value = false
@@ -414,6 +472,8 @@ onMounted(async () => {
   )
   unsubs.push(
     props.api.onEvent('scratchpad:hidden', () => {
+      clearDragCandidate()
+      pinned.value = false
       void flushPendingSave()
     }),
   )
@@ -437,6 +497,7 @@ onMounted(async () => {
 
 onUnmounted(() => {
   unmounted = true
+  clearDragCandidate()
   window.removeEventListener('keydown', onKeyDown)
   if (isDirty.value) {
     void flushPendingSave()
@@ -457,8 +518,28 @@ onUnmounted(() => {
     :class="isWin ? 'rounded-xl' : 'rounded-2xl'"
   >
     <!-- 顶部多便签标签栏与控制按钮 -->
-    <div class="flex items-center justify-between gap-1.5 px-2.5 pt-2 pb-1.5 border-b border-black/8 dark:border-white/10">
+    <div
+      data-testid="scratchpad-titlebar"
+      class="flex items-center justify-between gap-1.5 px-2.5 pt-2 pb-1.5 border-b border-black/8 dark:border-white/10 select-none cursor-grab active:cursor-grabbing"
+      @mousedown="onDragAreaMouseDown"
+    >
       <div class="flex items-center gap-1 min-w-0 flex-1 overflow-x-auto no-scrollbar">
+        <div
+          data-testid="scratchpad-drag-handle"
+          title="按住拖动浮窗（双击恢复默认位置）"
+          class="flex items-center justify-center px-1 py-1 rounded text-neutral-400 hover:text-neutral-600 dark:text-neutral-500 dark:hover:text-neutral-300 shrink-0 cursor-grab active:cursor-grabbing"
+          @dblclick.stop="onResetPosition"
+        >
+          <svg class="w-3 h-3" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
+            <circle cx="4" cy="2.5" r="1" />
+            <circle cx="8" cy="2.5" r="1" />
+            <circle cx="4" cy="6" r="1" />
+            <circle cx="8" cy="6" r="1" />
+            <circle cx="4" cy="9.5" r="1" />
+            <circle cx="8" cy="9.5" r="1" />
+          </svg>
+        </div>
+
         <button
           v-for="(note, idx) in notes"
           :key="note.id"
@@ -492,7 +573,11 @@ onUnmounted(() => {
           type="button"
           data-testid="scratchpad-pin-btn"
           :aria-pressed="pinned"
-          :title="pinned ? '已钉住置顶（点击恢复失焦自动收起）' : '钉住窗口（点击外部不自动收起）'"
+          :title="
+            pinned
+              ? '已钉住置顶（可拖动到任意位置，点击恢复失焦自动收起）'
+              : '钉住窗口（点击外部不自动收起，可拖动到任意位置）'
+          "
           class="px-1.5 py-1 rounded-lg text-xs transition-colors cursor-pointer"
           :class="
             pinned
@@ -611,7 +696,11 @@ onUnmounted(() => {
     </div>
 
     <!-- 底部状态栏 -->
-    <div class="px-3 py-1.5 border-t border-black/8 dark:border-white/10 flex items-center justify-between text-[11px] text-neutral-500 dark:text-neutral-400">
+    <div
+      data-testid="scratchpad-statusbar"
+      class="px-3 py-1.5 border-t border-black/8 dark:border-white/10 flex items-center justify-between text-[11px] text-neutral-500 dark:text-neutral-400 select-none cursor-grab active:cursor-grabbing"
+      @mousedown="onDragAreaMouseDown"
+    >
       <span data-testid="scratchpad-stats">{{ charCount }} 字符 · {{ lineCount }} 行</span>
       <span
         data-testid="scratchpad-save-status"

@@ -122,6 +122,8 @@ export interface BackendAPI {
   showScratchpadPopup?(): Promise<void>
   hideScratchpadPopup?(): Promise<void>
   setScratchpadPinned?(pinned: boolean): Promise<void>
+  startScratchpadDrag?(): Promise<void>
+  resetScratchpadPosition?(): Promise<void>
   listScratchNotes?(): Promise<ScratchNote[]>
   createScratchNote?(title: string, content: string): Promise<ScratchNote>
   updateScratchNote?(id: string, title: string, content: string): Promise<ScratchNote>
@@ -230,6 +232,8 @@ export const defaultBackendAPI: BackendAPI = {
   showScratchpadPopup: () => Call.ByName(BINDING_PREFIX + 'ShowScratchpadPopup'),
   hideScratchpadPopup: () => Call.ByName(BINDING_PREFIX + 'HideScratchpadPopup'),
   setScratchpadPinned: (pinned) => Call.ByName(BINDING_PREFIX + 'SetScratchpadPinned', pinned),
+  startScratchpadDrag: () => Call.ByName(BINDING_PREFIX + 'StartScratchpadDrag'),
+  resetScratchpadPosition: () => Call.ByName(BINDING_PREFIX + 'ResetScratchpadPosition'),
   listScratchNotes: () => Call.ByName(BINDING_PREFIX + 'ListScratchNotes'),
   createScratchNote: (title, content) =>
     Call.ByName(BINDING_PREFIX + 'CreateScratchNote', title, content),

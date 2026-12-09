@@ -75,6 +75,7 @@ var (
 	procGetKeyboardLayout        = modUser32.NewProc("GetKeyboardLayout")
 	procActivateKeyboardLayout   = modUser32.NewProc("ActivateKeyboardLayout")
 	procPostMessageW             = modUser32.NewProc("PostMessageW")
+	procReleaseCapture           = modUser32.NewProc("ReleaseCapture")
 	procSendMessageTimeoutW      = modUser32.NewProc("SendMessageTimeoutW")
 
 	// Kernel32 locale
@@ -176,6 +177,7 @@ const (
 	keyeventfKeyUp   = 0x0002
 	keyeventfUnicode = 0x0004
 
+	vkLButton  = 0x01
 	vkReturn   = 0x0D
 	vkShift    = 0x10
 	vkControl  = 0x11
@@ -189,6 +191,9 @@ const (
 	vkRControl = 0xA3
 	vkLMenu    = 0xA4
 	vkRMenu    = 0xA5
+
+	wmNCLButtonDown = 0x00A1
+	htCaption       = 2
 
 	credTypeGeneric         = 1
 	credPersistLocalMachine = 2

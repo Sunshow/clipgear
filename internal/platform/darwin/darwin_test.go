@@ -120,6 +120,9 @@ func TestDarwinAdapter_SelfWriteRoundtripAndFrontmostApp(t *testing.T) {
 	if adapter.IsWindowVisible(0) {
 		t.Fatal("expected IsWindowVisible(0) to return false")
 	}
+	if err := adapter.StartWindowDrag(0); err != nil {
+		t.Fatalf("StartWindowDrag(0) error = %v", err)
+	}
 }
 
 func TestSolvePopupOrigin_ShortcutTopRightOnFocusedWindowMonitorAndTrayClickUnderIcon(t *testing.T) {

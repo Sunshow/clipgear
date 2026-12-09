@@ -71,6 +71,15 @@ func (a *Adapter) IsWindowVisible(nativeWindowPtr uintptr) bool {
 	return r != 0
 }
 
+func (a *Adapter) StartWindowDrag(nativeWindowPtr uintptr) error {
+	if nativeWindowPtr == 0 || !isKeyDown(vkLButton) {
+		return nil
+	}
+	procReleaseCapture.Call()
+	procPostMessageW.Call(nativeWindowPtr, wmNCLButtonDown, htCaption, 0)
+	return nil
+}
+
 func (a *Adapter) SetSettingsWindowOpen(nativeWindowPtr uintptr, open bool) error {
 	a.focusMu.Lock()
 	if nativeWindowPtr != 0 {

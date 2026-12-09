@@ -371,8 +371,21 @@ func TestSyncedSettingsExtractApplyAndOSIsolation(t *testing.T) {
 	macLocalChanged.LaunchAtLogin = false
 	macLocalChanged.DeviceName = "Renamed Mac"
 	macLocalChanged.SyncEnabled = true
+	macLocalChanged.ScratchpadCustomPos = true
+	macLocalChanged.ScratchpadPosX = 480
+	macLocalChanged.ScratchpadPosY = 220
 	if !config.EqualSyncedSettingsForOS(macCfg, macLocalChanged, "darwin") {
 		t.Fatal("expected EqualSyncedSettingsForOS=true when only local-only fields differ")
+	}
+	onlyPosChanged := macCfg
+	onlyPosChanged.ScratchpadCustomPos = true
+	onlyPosChanged.ScratchpadPosX = 480
+	onlyPosChanged.ScratchpadPosY = 220
+	if !macCfg.EqualExceptScratchpadPos(onlyPosChanged) {
+		t.Fatal("expected EqualExceptScratchpadPos=true when only scratchpad coordinates differ")
+	}
+	if macCfg.EqualExceptScratchpadPos(macLocalChanged) {
+		t.Fatal("expected EqualExceptScratchpadPos=false when other local settings also differ")
 	}
 
 	// Applying darwin-only payload onto a Windows config must apply Common but preserve Windows shortcuts!

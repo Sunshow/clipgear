@@ -50,6 +50,8 @@ type MockPlatform struct {
 	PreventDisplaySleep        bool
 	SetPreventSleepCalls       int
 	SetPreventSleepErr         error
+	StartWindowDragCalls       int
+	LastDraggedWindowPtr       uintptr
 }
 
 var (
@@ -193,6 +195,13 @@ func (m *MockPlatform) ExtractAppIconPNG(_ string) ([]byte, error) {
 }
 
 func (m *MockPlatform) ConfigureFloatingPanel(_ uintptr) error { return nil }
+func (m *MockPlatform) StartWindowDrag(nw uintptr) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.StartWindowDragCalls++
+	m.LastDraggedWindowPtr = nw
+	return nil
+}
 func (m *MockPlatform) SetSettingsWindowOpen(_ uintptr, open bool) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()

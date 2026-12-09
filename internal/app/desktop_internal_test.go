@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wailsapp/wails/v3/pkg/application"
+
 	"clipgear/internal/config"
 	"clipgear/internal/platform"
 	"clipgear/pkg/model"
@@ -553,5 +555,184 @@ func TestDesktopApp_KeepAwakeMenuLabelsShortcutToggleAndShutdownRelease(t *testi
 	if mockPlat.PreventSleepActive || mockPlat.PreventDisplaySleep {
 		t.Fatalf("expected runShutdown to release sleep prevention, got active=%v display=%v",
 			mockPlat.PreventSleepActive, mockPlat.PreventDisplaySleep)
+	}
+}
+
+type mockDynamicOriginPlatform struct {
+	*platform.MockPlatform
+}
+
+func (m *mockDynamicOriginPlatform) ComputePopupOrigin(pos platform.PopupPosition, _, _ int) (int, int, error) {
+	if pos == platform.PositionCenter {
+		return 526, 210, nil
+	}
+	return 1044, 33, nil
+}
+
+func TestDesktopApp_ScratchpadDragPinPositionPersistenceAndScreenClamp(t *testing.T) {
+	cfgPath := t.TempDir() + "/config.json"
+	cfgMgr, err := config.NewFileManager(cfgPath)
+	if err != nil {
+		t.Fatalf("NewFileManager() error = %v", err)
+	}
+	mockPlat := &mockDynamicOriginPlatform{MockPlatform: platform.NewMockPlatform()}
+
+	var (
+		posHistory       [][2]int
+		curX, curY       int
+		visible          bool
+		configChangedCnt atomic.Int32
+		workAreas        = []application.Rect{
+			{X: 0, Y: 25, Width: 1512, Height: 957},
+			{X: 1512, Y: 0, Width: 2560, Height: 1440},
+		}
+	)
+
+	d := &DesktopApp{
+		cfgMgr: cfgMgr,
+		winInt: mockPlat,
+		emitFn: func(eventName string, _ any) {
+			if eventName == "config:changed" {
+				configChangedCnt.Add(1)
+			}
+		},
+		setScratchpadPosFn: func(x, y int) {
+			curX, curY = x, y
+			posHistory = append(posHistory, [2]int{x, y})
+		},
+		getScratchpadPosFn: func() (int, int, bool) {
+			return curX, curY, true
+		},
+		isScratchpadVisFn: func() bool {
+			return visible
+		},
+		getScreenWorkAreasFn: func() []application.Rect {
+			return workAreas
+		},
+	}
+	d.setupConfigSync()
+	defer func() {
+		if d.unsubCfg != nil {
+			d.unsubCfg()
+		}
+	}()
+
+	binding := NewClipGearBinding(t.TempDir(), cfgMgr, nil, mockPlat, d, d)
+
+	// 1. 首次唤起随手记：使用默认弹窗原点，且程序内部的 SetPosition 触发 WindowDidMove 不会误标自定义位置
+	d.ShowScratchpadPopup()
+	visible = true
+	d.onScratchpadWindowMoved()
+	if len(posHistory) != 1 || curX != 1044 || curY != 33 {
+		t.Fatalf("initial ShowScratchpadPopup() pos = (%d, %d), history=%v, want (1044, 33)", curX, curY, posHistory)
+	}
+	if cfgMgr.Get().ScratchpadCustomPos {
+		t.Fatal("expected programmatic SetPosition not to mark ScratchpadCustomPos=true")
+	}
+
+	// 2. 用户拖动随手记到副屏 (2200, 180) 并钉住 (Pin)：再次调用 ShowScratchpadPopup（如「追加到随手记」）绝不跳位
+	curX, curY = 2200, 180
+	binding.StartScratchpadDrag()
+	d.onScratchpadWindowMoved()
+	binding.SetScratchpadPinned(true)
+	if mockPlat.StartWindowDragCalls != 1 {
+		t.Fatalf("expected StartWindowDragCalls=1, got %d", mockPlat.StartWindowDragCalls)
+	}
+	if !d.scratchpadPinned.Load() {
+		t.Fatal("expected scratchpadPinned=true")
+	}
+
+	prevPosLen := len(posHistory)
+	d.ShowScratchpadPopup()
+	if len(posHistory) != prevPosLen || curX != 2200 || curY != 180 {
+		t.Fatalf("ShowScratchpadPopup() while already visible/pinned repositioned window: history=%v", posHistory)
+	}
+
+	// 3. 收起随手记时立即刷盘坐标，且仅坐标落盘不广播冗余 config:changed；重新唤起（含重启新建实例）恢复原位
+	d.HideScratchpadPopup()
+	visible = false
+	if gotCfg := cfgMgr.Get(); !gotCfg.ScratchpadCustomPos || gotCfg.ScratchpadPosX != 2200 || gotCfg.ScratchpadPosY != 180 {
+		t.Fatalf("expected persisted custom scratchpad pos (2200, 180), got %+v", gotCfg)
+	}
+	if configChangedCnt.Load() != 0 {
+		t.Fatalf("expected 0 config:changed events from local scratchpad coordinate save, got %d", configChangedCnt.Load())
+	}
+
+	curX, curY = 0, 0
+	d.ShowScratchpadPopup()
+	visible = true
+	if curX != 2200 || curY != 180 {
+		t.Fatalf("reopen ShowScratchpadPopup() pos = (%d, %d), want saved (2200, 180)", curX, curY)
+	}
+
+	// 模拟重启后新建 DesktopApp 实例读取同一份磁盘配置
+	var restartedX, restartedY int
+	dRestarted := &DesktopApp{
+		cfgMgr: cfgMgr,
+		winInt: mockPlat,
+		emitFn: func(string, any) {},
+		setScratchpadPosFn: func(x, y int) {
+			restartedX, restartedY = x, y
+		},
+		getScreenWorkAreasFn: func() []application.Rect {
+			return workAreas
+		},
+	}
+	dRestarted.ShowScratchpadPopup()
+	if restartedX != 2200 || restartedY != 180 {
+		t.Fatalf("restarted DesktopApp pos = (%d, %d), want persisted (2200, 180)", restartedX, restartedY)
+	}
+
+	// 4. 修改无关偏好设置（如深色主题）保留随手记自定义位置；拔掉外接副屏后重开自动救援回主屏可见工作区
+	nextCfg := cfgMgr.Get()
+	nextCfg.Theme = "dark"
+	if _, err := binding.UpdateConfig(nextCfg); err != nil {
+		t.Fatalf("UpdateConfig(theme=dark) error = %v", err)
+	}
+	if gotCfg := cfgMgr.Get(); !gotCfg.ScratchpadCustomPos || gotCfg.ScratchpadPosX != 2200 {
+		t.Fatalf("expected UpdateConfig(theme) to preserve custom scratchpad position, got %+v", gotCfg)
+	}
+
+	visible = false
+	workAreas = []application.Rect{{X: 0, Y: 25, Width: 1512, Height: 957}}
+	d.ShowScratchpadPopup()
+	visible = true
+	wantClampedX := 1512 - ScratchpadPopupWidth - 8
+	if curX != wantClampedX || curY != 180 {
+		t.Fatalf("disconnected monitor rescue pos = (%d, %d), want (%d, 180)", curX, curY, wantClampedX)
+	}
+
+	// 用户刻意将随手记半藏于屏幕右侧边缘（仍保留 >=96px 顶栏可抓取区域）时，保持原像素坐标不强制推回
+	if tx, ty := clampScratchpadPositionToWorkAreas(1320, 200, ScratchpadPopupWidth, ScratchpadPopupHeight, workAreas); tx != 1320 || ty != 200 {
+		t.Fatalf("edge-tucked position clamped to (%d, %d), want exact (1320, 200)", tx, ty)
+	}
+
+	// 5. 双击手柄调用 ResetScratchpadPosition 立即回到默认原点；若用户在偏好设置切换弹窗位置同样自动重置
+	binding.ResetScratchpadPosition()
+	if curX != 1044 || curY != 33 || cfgMgr.Get().ScratchpadCustomPos {
+		t.Fatalf("ResetScratchpadPosition() pos=(%d,%d) custom=%v, want (1044,33) custom=false",
+			curX, curY, cfgMgr.Get().ScratchpadCustomPos)
+	}
+
+	curX, curY = 360, 280
+	binding.StartScratchpadDrag()
+	d.onScratchpadWindowMoved()
+	d.HideScratchpadPopup()
+	visible = false
+	if !cfgMgr.Get().ScratchpadCustomPos {
+		t.Fatal("expected custom position recorded before PopupPosition switch")
+	}
+
+	centerCfg := cfgMgr.Get()
+	centerCfg.PopupPosition = "center"
+	if _, err := binding.UpdateConfig(centerCfg); err != nil {
+		t.Fatalf("UpdateConfig(popupPosition=center) error = %v", err)
+	}
+	if cfgMgr.Get().ScratchpadCustomPos {
+		t.Fatal("expected changing PopupPosition in Settings to reset ScratchpadCustomPos")
+	}
+	d.ShowScratchpadPopup()
+	if curX != 526 || curY != 210 {
+		t.Fatalf("ShowScratchpadPopup() after switching to center = (%d, %d), want (526, 210)", curX, curY)
 	}
 }

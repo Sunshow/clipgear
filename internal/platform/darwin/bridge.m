@@ -361,13 +361,16 @@ void cg_configure_floating_panel(uintptr_t ns_window_ptr) {
             }
 
             // Wails v3 windowNew creates initial contentRect at (width-1, height-1);
-            // normalize popup (420x760) and phrases HUD (420x500) without animation so 1px edges are never clipped.
+            // normalize popup (420x760), phrases HUD (420x500), and scratchpad (460x520) without animation so 1px edges are never clipped.
             NSRect f = [win frame];
             if (fabs(f.size.width - 419.0) < 0.5 && fabs(f.size.height - 759.0) < 0.5) {
                 NSRect exact = NSMakeRect(f.origin.x, f.origin.y - 1.0, 420.0, 760.0);
                 [win setFrame:exact display:NO animate:NO];
             } else if (fabs(f.size.width - 419.0) < 0.5 && fabs(f.size.height - 499.0) < 0.5) {
                 NSRect exact = NSMakeRect(f.origin.x, f.origin.y - 1.0, 420.0, 500.0);
+                [win setFrame:exact display:NO animate:NO];
+            } else if (fabs(f.size.width - 459.0) < 0.5 && fabs(f.size.height - 519.0) < 0.5) {
+                NSRect exact = NSMakeRect(f.origin.x, f.origin.y - 1.0, 460.0, 520.0);
                 [win setFrame:exact display:NO animate:NO];
             }
 
@@ -433,6 +436,60 @@ void cg_focus_floating_panel(uintptr_t ns_window_ptr) {
             }
         }
     });
+}
+
+void cg_start_window_drag(uintptr_t ns_window_ptr) {
+    if (ns_window_ptr == 0) return;
+    dispatch_block_t block = ^{
+        @autoreleasepool {
+            if (([NSEvent pressedMouseButtons] & 1) == 0) {
+                return;
+            }
+            NSWindow *win = (NSWindow *)ns_window_ptr;
+            if (![win isVisible]) {
+                return;
+            }
+            NSEvent *dragEvent = nil;
+            id delegate = [win delegate];
+            SEL leftEvSel = NSSelectorFromString(@"leftMouseEvent");
+            if (delegate != nil && [delegate respondsToSelector:leftEvSel]) {
+                id candidate = [delegate performSelector:leftEvSel];
+                if ([candidate isKindOfClass:[NSEvent class]]) {
+                    NSEvent *ev = (NSEvent *)candidate;
+                    if ([ev window] == win) {
+                        dragEvent = ev;
+                    }
+                }
+            }
+            if (dragEvent == nil) {
+                NSEvent *cur = [NSApp currentEvent];
+                if (cur != nil && [cur window] == win &&
+                    (cur.type == NSEventTypeLeftMouseDown || cur.type == NSEventTypeLeftMouseDragged)) {
+                    dragEvent = cur;
+                }
+            }
+            if (dragEvent == nil) {
+                NSPoint locInWin = [win mouseLocationOutsideOfEventStream];
+                dragEvent = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown
+                                               location:locInWin
+                                          modifierFlags:[NSEvent modifierFlags]
+                                              timestamp:[[NSProcessInfo processInfo] systemUptime]
+                                           windowNumber:[win windowNumber]
+                                                context:nil
+                                            eventNumber:0
+                                             clickCount:1
+                                               pressure:1.0f];
+            }
+            if (dragEvent != nil) {
+                [win performWindowDragWithEvent:dragEvent];
+            }
+        }
+    };
+    if ([NSThread isMainThread]) {
+        block();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), block);
+    }
 }
 
 int cg_is_window_visible(uintptr_t ns_window_ptr) {

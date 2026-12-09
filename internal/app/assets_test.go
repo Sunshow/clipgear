@@ -268,6 +268,10 @@ func (m *mockWinCtrl) SetScratchpadPinned(pinned bool) {
 	m.scratchPinned = pinned
 }
 
+func (m *mockWinCtrl) StartScratchpadDrag() {}
+
+func (m *mockWinCtrl) ResetScratchpadPosition() {}
+
 func (m *mockWinCtrl) HideScreenshotOverlay() {
 	m.mu.Lock()
 	defer m.mu.Unlock()

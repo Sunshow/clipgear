@@ -43,6 +43,11 @@ func (a *Adapter) FocusFloatingPanel(nativeWindowPtr uintptr) {
 	C.cg_focus_floating_panel(C.uintptr_t(nativeWindowPtr))
 }
 
+func (a *Adapter) StartWindowDrag(nativeWindowPtr uintptr) error {
+	C.cg_start_window_drag(C.uintptr_t(nativeWindowPtr))
+	return nil
+}
+
 func (a *Adapter) IsWindowVisible(nativeWindowPtr uintptr) bool {
 	return C.cg_is_window_visible(C.uintptr_t(nativeWindowPtr)) != 0
 }

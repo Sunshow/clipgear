@@ -123,6 +123,9 @@ export interface AppConfig {
   forcePopupInputSource?: boolean
   popupInputSourceId?: string
   popupPosition: 'tray' | 'cursor' | 'center'
+  scratchpadCustomPos?: boolean
+  scratchpadPosX?: number
+  scratchpadPosY?: number
   launchAtLogin: boolean
   moveToTopOnPaste: boolean
   theme: 'system' | 'light' | 'dark'

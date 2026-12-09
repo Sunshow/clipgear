@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -35,6 +36,9 @@ type AppConfig struct {
 	ForcePopupInputSource bool     `json:"forcePopupInputSource"`
 	PopupInputSourceID    string   `json:"popupInputSourceId"`
 	PopupPosition         string   `json:"popupPosition"`
+	ScratchpadCustomPos   bool     `json:"scratchpadCustomPos,omitempty"`
+	ScratchpadPosX        int      `json:"scratchpadPosX,omitempty"`
+	ScratchpadPosY        int      `json:"scratchpadPosY,omitempty"`
 	LaunchAtLogin         bool     `json:"launchAtLogin"`
 	MoveToTopOnPaste      bool     `json:"moveToTopOnPaste"`
 	Theme                 string   `json:"theme"`
@@ -219,6 +223,10 @@ func normalizeConfig(c *AppConfig) {
 	if c.PopupPosition != "tray" && c.PopupPosition != "cursor" && c.PopupPosition != "center" {
 		c.PopupPosition = "tray"
 	}
+	if !c.ScratchpadCustomPos {
+		c.ScratchpadPosX = 0
+		c.ScratchpadPosY = 0
+	}
 	if c.Theme != "system" && c.Theme != "light" && c.Theme != "dark" {
 		c.Theme = "system"
 	}
@@ -267,6 +275,25 @@ func normalizeConfig(c *AppConfig) {
 func cloneConfig(c AppConfig) AppConfig {
 	c.IgnoredAppBundleIDs = slices.Clone(c.IgnoredAppBundleIDs)
 	return c
+}
+
+// EqualExceptScratchpadPos reports whether two configs are identical apart from
+// local scratchpad floating window coordinates.
+func (c AppConfig) EqualExceptScratchpadPos(other AppConfig) bool {
+	if !slices.Equal(c.IgnoredAppBundleIDs, other.IgnoredAppBundleIDs) {
+		return false
+	}
+	a := c
+	b := other
+	a.IgnoredAppBundleIDs = nil
+	b.IgnoredAppBundleIDs = nil
+	a.ScratchpadCustomPos = false
+	a.ScratchpadPosX = 0
+	a.ScratchpadPosY = 0
+	b.ScratchpadCustomPos = false
+	b.ScratchpadPosX = 0
+	b.ScratchpadPosY = 0
+	return reflect.DeepEqual(a, b)
 }
 
 func NormalizeSettingsOSKey(goos string) string {
