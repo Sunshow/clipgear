@@ -2,6 +2,6 @@ package model
 
 // Version is the application semantic version, overridden at build time via:
 // -ldflags="-X clipgear/pkg/model.Version=x.y.z"
-var Version = "0.6.4"
+var Version = "0.7.0"
 
 const GitHubRepoSlug = "Sunshow/clipgear"

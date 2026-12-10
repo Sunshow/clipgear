@@ -84,6 +84,7 @@ cd clipgear
 - **跨设备文件复制同步、直开定位与一键另存为**：支持单文件与多文件列表端到端加密同步（可配置上传开关、上传总大小上限与接收端自动预下载上限，自动跳过文件夹并脱敏本机私有路径、过滤远程桌面虚拟占位文件）；预下载文件支持直接 `⌘V` / `Ctrl+V` 原生粘贴，链接与文件条目支持 `⌘O` / `Ctrl+O`（及右键 / 预览窗单文件按钮）直接在浏览器或默认应用中打开、在 Finder / 资源管理器中定位显示，图片与文件均支持一键「另存为...」（`⌘S` / `Ctrl+S`）。
 - **按需启用的应急截图与屏幕取色器**：默认均关闭且不申请任何屏幕录制权限、不预设默认快捷键（零冲突不抢键）；在「偏好设置 -> 通用」按需开启后，截图支持框选、无遮挡独立窗体图层（macOS `ScreenCaptureKit` / Windows `PrintWindow`）与全屏 8 锚点微调，**屏幕取色器**提供 `11×11` 像素放大镜、`↑↓←→` `1px` 微调与 `HEX` / `RGB` / `HSL` 格式一键切换，点击即写入剪贴板并自动归入「颜色」历史分类。
 - **按需启用的阻止休眠快捷开关**：默认关闭且无需任何额外系统权限；在「偏好设置 -> 通用」开启后，可在悬浮窗顶部（截图按钮旁）、托盘右键菜单及可选自定义全局快捷键一键切换防休眠状态（macOS `IOKit` 电源断言 / Windows `PowerCreateRequest`），支持切换「同时阻止息屏与系统休眠」或「仅阻止系统休眠」，退出应用自动释放。
+- **按需启用的 SizeUp 窗口管理**：默认关闭且不抢占任何系统热键；在「偏好设置 -> 窗口管理」开启后，支持一键载入 SizeUp 经典预设或单独录制组合键，提供**一键最小化所有窗口 / 再次按下精准恢复**、**最大化当前窗口（非系统全屏）**、**可调宽高比例居中（默认 70%×70%）**、**左/右/上/下半屏与四角 1/4 分屏**及**多显示器空间顺序跨屏等比流转**，并可通过托盘右键「窗口管理」子菜单随时调用。
 - **可选唤醒强制切换输入法**：默认关闭；开启后支持指定本机已启用的任意输入法（如 `ABC` 或指定中/英文模式），每次唤起剪贴板悬浮窗时自动切换，提升快捷键操作与首字母检索效率。
 - **内置性能基准自检**：在「偏好设置 -> 关于与更新」中支持一键生成 `50,000` / `100,000` 条混合仿真数据测算真实 P95 延迟，并支持无损一键清除压测数据（不影响真实用户记录）。
 - **版本更新检测与一键自动升级**：支持启动后及后台定期检测 GitHub Releases 最新正式版本（可在设置中开关），下载安装包时自动执行 `checksums.txt` SHA-256 完整性校验；macOS 自动完成 DMG 挂载、代码签名验证与 `.app` 原地替换重启，Windows 自动识别 NSIS 安装版静默覆盖升级与便携版 `.exe` 原地热替换重启。
@@ -243,12 +244,12 @@ ClipGear/
 仓库已配置 [.github/workflows/release.yml](.github/workflows/release.yml)，支持两种使用方式：
 
 1. **按需单独打出 Windows 安装包（无需打 Tag）**：
-   - 进入 GitHub 仓库 **Actions -> Release -> Run workflow**，将 `platform` 选择为 `windows`（或执行 `gh workflow run release.yml -f platform=windows -f version=0.6.4-dev`）。
+   - 进入 GitHub 仓库 **Actions -> Release -> Run workflow**，将 `platform` 选择为 `windows`（或执行 `gh workflow run release.yml -f platform=windows -f version=0.7.0-dev`）。
    - 构建完成后在运行页底部的 **Artifacts** 中下载 `ClipGear-<version>-windows`，内含 `x64` 与 `arm64` 两个架构的 `_setup.exe` 安装向导、`.zip` 免安装便携包以及 `checksums_windows.txt`。
 2. **推送 `v*` 标签自动发布双平台正式版 Release**：
    - 并行运行 macOS 与 Windows 前后端全量测试门禁，自动构建 **macOS (`arm64` / `x64` `.dmg`)** 与 **Windows (`x64` / `arm64` `_setup.exe` + `.zip`)** 全套安装包及合并后的 `checksums.txt` 并发布 GitHub Release：
 
 ```bash
-git tag v0.6.4
-git push origin v0.6.4
+git tag v0.7.0
+git push origin v0.7.0
 ```
