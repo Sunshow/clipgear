@@ -100,6 +100,27 @@ export interface ScratchNote {
 export type KeepAwakeMode = 'display' | 'system'
 export type ColorFormat = 'hex' | 'rgb' | 'hsl'
 
+export type WindowAction =
+  | 'minimize_all_toggle'
+  | 'maximize'
+  | 'center'
+  | 'prev_monitor'
+  | 'next_monitor'
+  | 'left_half'
+  | 'right_half'
+  | 'top_half'
+  | 'bottom_half'
+  | 'top_left'
+  | 'top_right'
+  | 'bottom_left'
+  | 'bottom_right'
+
+export interface WindowActionResult {
+  action: WindowAction
+  minimizedCount?: number
+  restoredCount?: number
+}
+
 export interface KeepAwakeStatus {
   active: boolean
   mode: KeepAwakeMode
@@ -120,6 +141,22 @@ export interface AppConfig {
   keepAwakeEnabled?: boolean
   keepAwakeMode?: KeepAwakeMode
   keepAwakeShortcut?: string
+  windowMgmtEnabled?: boolean
+  windowCenterWidthPct?: number
+  windowCenterHeightPct?: number
+  winMinimizeAllShortcut?: string
+  winMaximizeShortcut?: string
+  winCenterShortcut?: string
+  winPrevMonitorShortcut?: string
+  winNextMonitorShortcut?: string
+  winLeftHalfShortcut?: string
+  winRightHalfShortcut?: string
+  winTopHalfShortcut?: string
+  winBottomHalfShortcut?: string
+  winTopLeftShortcut?: string
+  winTopRightShortcut?: string
+  winBottomLeftShortcut?: string
+  winBottomRightShortcut?: string
   forcePopupInputSource?: boolean
   popupInputSourceId?: string
   popupPosition: 'tray' | 'cursor' | 'center'

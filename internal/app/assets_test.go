@@ -213,11 +213,13 @@ type mockWinCtrl struct {
 	lastOldScratchSc string
 	lastNewScratchSc string
 	rebindScratchErr error
-	saveFilePath     string
-	selectDirPath    string
+	saveFilePath      string
+	selectDirPath     string
 	saveDialogErr     error
 	lastDefaultFile   string
 	resetPermServices []string
+	winBoundShortcuts map[model.WindowAction]string
+	rebindWinErrFor   map[model.WindowAction]error
 }
 
 func (m *mockWinCtrl) HidePopup() {
@@ -408,6 +410,25 @@ func (m *mockWinCtrl) RebindScratchpadShortcut(oldShortcut, newShortcut string) 
 	m.lastOldScratchSc = oldShortcut
 	m.lastNewScratchSc = newShortcut
 	return m.rebindScratchErr
+}
+
+func (m *mockWinCtrl) RebindWindowActionShortcut(action model.WindowAction, _ string, newShortcut string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.rebindWinErrFor != nil {
+		if err, ok := m.rebindWinErrFor[action]; ok && err != nil {
+			return err
+		}
+	}
+	if m.winBoundShortcuts == nil {
+		m.winBoundShortcuts = make(map[model.WindowAction]string)
+	}
+	if newShortcut == "" {
+		delete(m.winBoundShortcuts, action)
+	} else {
+		m.winBoundShortcuts[action] = newShortcut
+	}
+	return nil
 }
 
 func (m *mockWinCtrl) Quit() {

@@ -57,6 +57,7 @@ type WindowController interface {
 	RebindScreenshotShortcut(oldShortcut, newShortcut string) error
 	RebindColorPickerShortcut(oldShortcut, newShortcut string) error
 	RebindKeepAwakeShortcut(oldShortcut, newShortcut string) error
+	RebindWindowActionShortcut(action model.WindowAction, oldShortcut, newShortcut string) error
 	RestartApp() error
 	ResetPermissionAndRestart(service string) error
 	Quit()
@@ -71,6 +72,7 @@ type ClipGearBinding struct {
 	winInt        platform.WindowIntegration
 	screenshotMgr *ScreenshotManager
 	keepAwakeMgr  *KeepAwakeManager
+	winLayoutMgr  *WindowLayoutManager
 	winCtrl       WindowController
 	emitter       history.EventEmitter
 
@@ -98,6 +100,10 @@ func NewClipGearBinding(
 	if inhibitor, ok := winInt.(platform.SleepInhibitor); ok {
 		kaMgr = NewKeepAwakeManager(cfgMgr, inhibitor, emitter)
 	}
+	var wlMgr *WindowLayoutManager
+	if layoutCtrl, ok := winInt.(platform.WindowLayoutController); ok {
+		wlMgr = NewWindowLayoutManager(cfgMgr, layoutCtrl, winInt)
+	}
 	return &ClipGearBinding{
 		dataDir:       dataDir,
 		cfgMgr:        cfgMgr,
@@ -105,6 +111,7 @@ func NewClipGearBinding(
 		winInt:        winInt,
 		screenshotMgr: scMgr,
 		keepAwakeMgr:  kaMgr,
+		winLayoutMgr:  wlMgr,
 		winCtrl:       winCtrl,
 		emitter:       emitter,
 	}
@@ -590,6 +597,19 @@ func validateAndNormalizeShortcutsForOS(goos string, c *config.AppConfig) error 
 	c.ScreenshotShortcut = canonicalizeShortcut(c.ScreenshotShortcut)
 	c.ColorPickerShortcut = canonicalizeShortcut(c.ColorPickerShortcut)
 	c.KeepAwakeShortcut = canonicalizeShortcut(c.KeepAwakeShortcut)
+	c.WinMinimizeAllShortcut = canonicalizeShortcut(c.WinMinimizeAllShortcut)
+	c.WinMaximizeShortcut = canonicalizeShortcut(c.WinMaximizeShortcut)
+	c.WinCenterShortcut = canonicalizeShortcut(c.WinCenterShortcut)
+	c.WinPrevMonitorShortcut = canonicalizeShortcut(c.WinPrevMonitorShortcut)
+	c.WinNextMonitorShortcut = canonicalizeShortcut(c.WinNextMonitorShortcut)
+	c.WinLeftHalfShortcut = canonicalizeShortcut(c.WinLeftHalfShortcut)
+	c.WinRightHalfShortcut = canonicalizeShortcut(c.WinRightHalfShortcut)
+	c.WinTopHalfShortcut = canonicalizeShortcut(c.WinTopHalfShortcut)
+	c.WinBottomHalfShortcut = canonicalizeShortcut(c.WinBottomHalfShortcut)
+	c.WinTopLeftShortcut = canonicalizeShortcut(c.WinTopLeftShortcut)
+	c.WinTopRightShortcut = canonicalizeShortcut(c.WinTopRightShortcut)
+	c.WinBottomLeftShortcut = canonicalizeShortcut(c.WinBottomLeftShortcut)
+	c.WinBottomRightShortcut = canonicalizeShortcut(c.WinBottomRightShortcut)
 	c.PlainPasteShortcut = canonicalizeShortcut(c.PlainPasteShortcut)
 	c.PrevTabShortcut = canonicalizeShortcut(c.PrevTabShortcut)
 	c.NextTabShortcut = canonicalizeShortcut(c.NextTabShortcut)
@@ -611,6 +631,13 @@ func validateAndNormalizeShortcutsForOS(goos string, c *config.AppConfig) error 
 		{label: "纯文本粘贴", val: c.PlainPasteShortcut, popup: true},
 		{label: "切换到左侧标签", val: c.PrevTabShortcut, popup: true},
 		{label: "切换到右侧标签", val: c.NextTabShortcut, popup: true},
+	}
+	for _, spec := range windowShortcutSpecs {
+		entries = append(entries, entry{
+			label: spec.Label,
+			val:   spec.GetRaw(*c),
+			popup: false,
+		})
 	}
 
 	seen := make(map[string]string, len(entries))
@@ -664,85 +691,44 @@ func (b *ClipGearBinding) UpdateConfig(next config.AppConfig) (config.AppConfig,
 	if err := validateAndNormalizeShortcuts(&next); err != nil {
 		return prev, err
 	}
-	if b.winCtrl != nil && next.GlobalShortcut != prev.GlobalShortcut {
-		if err := b.winCtrl.RebindGlobalShortcut(prev.GlobalShortcut, next.GlobalShortcut); err != nil {
-			return prev, err
+	if b.winCtrl != nil {
+		type rebindStep struct {
+			oldSc  string
+			newSc  string
+			rebind func(oldShortcut, newShortcut string) error
 		}
-	}
-	if b.winCtrl != nil && next.QuickPhraseShortcut != prev.QuickPhraseShortcut {
-		if err := b.winCtrl.RebindQuickPhraseShortcut(prev.QuickPhraseShortcut, next.QuickPhraseShortcut); err != nil {
-			if next.GlobalShortcut != prev.GlobalShortcut {
-				_ = b.winCtrl.RebindGlobalShortcut(next.GlobalShortcut, prev.GlobalShortcut)
-			}
-			return prev, err
+		steps := make([]rebindStep, 0, 6+len(windowShortcutSpecs))
+		steps = append(steps,
+			rebindStep{prev.GlobalShortcut, next.GlobalShortcut, b.winCtrl.RebindGlobalShortcut},
+			rebindStep{prev.QuickPhraseShortcut, next.QuickPhraseShortcut, b.winCtrl.RebindQuickPhraseShortcut},
+			rebindStep{prev.ScratchpadShortcut, next.ScratchpadShortcut, b.winCtrl.RebindScratchpadShortcut},
+			rebindStep{effectiveScreenshotShortcut(prev), effectiveScreenshotShortcut(next), b.winCtrl.RebindScreenshotShortcut},
+			rebindStep{effectiveColorPickerShortcut(prev), effectiveColorPickerShortcut(next), b.winCtrl.RebindColorPickerShortcut},
+			rebindStep{effectiveKeepAwakeShortcut(prev), effectiveKeepAwakeShortcut(next), b.winCtrl.RebindKeepAwakeShortcut},
+		)
+		for _, spec := range windowShortcutSpecs {
+			action := spec.Action
+			steps = append(steps, rebindStep{
+				oldSc: effectiveWindowActionShortcut(prev, spec),
+				newSc: effectiveWindowActionShortcut(next, spec),
+				rebind: func(oldShortcut, newShortcut string) error {
+					return b.winCtrl.RebindWindowActionShortcut(action, oldShortcut, newShortcut)
+				},
+			})
 		}
-	}
-	if b.winCtrl != nil && next.ScratchpadShortcut != prev.ScratchpadShortcut {
-		if err := b.winCtrl.RebindScratchpadShortcut(prev.ScratchpadShortcut, next.ScratchpadShortcut); err != nil {
-			if next.QuickPhraseShortcut != prev.QuickPhraseShortcut {
-				_ = b.winCtrl.RebindQuickPhraseShortcut(next.QuickPhraseShortcut, prev.QuickPhraseShortcut)
+
+		applied := make([]rebindStep, 0, len(steps))
+		for _, st := range steps {
+			if st.newSc == st.oldSc {
+				continue
 			}
-			if next.GlobalShortcut != prev.GlobalShortcut {
-				_ = b.winCtrl.RebindGlobalShortcut(next.GlobalShortcut, prev.GlobalShortcut)
+			if err := st.rebind(st.oldSc, st.newSc); err != nil {
+				for i := len(applied) - 1; i >= 0; i-- {
+					_ = applied[i].rebind(applied[i].newSc, applied[i].oldSc)
+				}
+				return prev, err
 			}
-			return prev, err
-		}
-	}
-	prevScEff := effectiveScreenshotShortcut(prev)
-	nextScEff := effectiveScreenshotShortcut(next)
-	if b.winCtrl != nil && nextScEff != prevScEff {
-		if err := b.winCtrl.RebindScreenshotShortcut(prevScEff, nextScEff); err != nil {
-			if next.ScratchpadShortcut != prev.ScratchpadShortcut {
-				_ = b.winCtrl.RebindScratchpadShortcut(next.ScratchpadShortcut, prev.ScratchpadShortcut)
-			}
-			if next.QuickPhraseShortcut != prev.QuickPhraseShortcut {
-				_ = b.winCtrl.RebindQuickPhraseShortcut(next.QuickPhraseShortcut, prev.QuickPhraseShortcut)
-			}
-			if next.GlobalShortcut != prev.GlobalShortcut {
-				_ = b.winCtrl.RebindGlobalShortcut(next.GlobalShortcut, prev.GlobalShortcut)
-			}
-			return prev, err
-		}
-	}
-	prevCpEff := effectiveColorPickerShortcut(prev)
-	nextCpEff := effectiveColorPickerShortcut(next)
-	if b.winCtrl != nil && nextCpEff != prevCpEff {
-		if err := b.winCtrl.RebindColorPickerShortcut(prevCpEff, nextCpEff); err != nil {
-			if nextScEff != prevScEff {
-				_ = b.winCtrl.RebindScreenshotShortcut(nextScEff, prevScEff)
-			}
-			if next.ScratchpadShortcut != prev.ScratchpadShortcut {
-				_ = b.winCtrl.RebindScratchpadShortcut(next.ScratchpadShortcut, prev.ScratchpadShortcut)
-			}
-			if next.QuickPhraseShortcut != prev.QuickPhraseShortcut {
-				_ = b.winCtrl.RebindQuickPhraseShortcut(next.QuickPhraseShortcut, prev.QuickPhraseShortcut)
-			}
-			if next.GlobalShortcut != prev.GlobalShortcut {
-				_ = b.winCtrl.RebindGlobalShortcut(next.GlobalShortcut, prev.GlobalShortcut)
-			}
-			return prev, err
-		}
-	}
-	prevKaEff := effectiveKeepAwakeShortcut(prev)
-	nextKaEff := effectiveKeepAwakeShortcut(next)
-	if b.winCtrl != nil && nextKaEff != prevKaEff {
-		if err := b.winCtrl.RebindKeepAwakeShortcut(prevKaEff, nextKaEff); err != nil {
-			if nextCpEff != prevCpEff {
-				_ = b.winCtrl.RebindColorPickerShortcut(nextCpEff, prevCpEff)
-			}
-			if nextScEff != prevScEff {
-				_ = b.winCtrl.RebindScreenshotShortcut(nextScEff, prevScEff)
-			}
-			if next.ScratchpadShortcut != prev.ScratchpadShortcut {
-				_ = b.winCtrl.RebindScratchpadShortcut(next.ScratchpadShortcut, prev.ScratchpadShortcut)
-			}
-			if next.QuickPhraseShortcut != prev.QuickPhraseShortcut {
-				_ = b.winCtrl.RebindQuickPhraseShortcut(next.QuickPhraseShortcut, prev.QuickPhraseShortcut)
-			}
-			if next.GlobalShortcut != prev.GlobalShortcut {
-				_ = b.winCtrl.RebindGlobalShortcut(next.GlobalShortcut, prev.GlobalShortcut)
-			}
-			return prev, err
+			applied = append(applied, st)
 		}
 	}
 	if next.LaunchAtLogin != prev.LaunchAtLogin {
@@ -1335,4 +1321,16 @@ func (b *ClipGearBinding) RevealItemInFolder(id string, fileIndex int) error {
 		b.emitter.Emit("app:toast", map[string]any{"level": "error", "message": "定位文件失败: " + revealErr.Error()})
 	}
 	return revealErr
+}
+
+func (b *ClipGearBinding) TriggerWindowAction(action model.WindowAction) (model.WindowActionResult, error) {
+	if b.winLayoutMgr == nil {
+		return model.WindowActionResult{}, errWindowMgmtNotSupported
+	}
+	if b.winCtrl != nil {
+		b.winCtrl.HidePopup()
+		b.winCtrl.HidePhrasesPopup()
+		b.winCtrl.HideScratchpadPopup()
+	}
+	return b.winLayoutMgr.Execute(action)
 }

@@ -635,3 +635,22 @@ func TestDarwinAdapter_KeychainRoundtripAndDelete(t *testing.T) {
 		t.Fatalf("goroutine keychain access error = %v", err)
 	}
 }
+
+func TestDarwinAdapter_QueryDisplaysQuartzBounds(t *testing.T) {
+	adapter := darwin.NewAdapter()
+	var _ platform.WindowLayoutController = adapter
+
+	displays := adapter.QueryDisplays()
+	if len(displays) == 0 {
+		t.Skip("no active NSScreen in headless environment")
+	}
+	for i, d := range displays {
+		if d.Frame.W <= 0 || d.Frame.H <= 0 {
+			t.Fatalf("display[%d] has invalid frame: %+v", i, d.Frame)
+		}
+		work := d.EffectiveWorkArea()
+		if work.W <= 0 || work.H <= 0 || work.W > d.Frame.W || work.H > d.Frame.H {
+			t.Fatalf("display[%d] workArea %+v out of frame %+v", i, work, d.Frame)
+		}
+	}
+}

@@ -172,4 +172,45 @@ int cg_select_input_source(const char *source_id);
 
 int cg_set_prevent_sleep(int active, int prevent_display);
 
+typedef struct {
+    int id;
+    int frame_x;
+    int frame_y;
+    int frame_w;
+    int frame_h;
+    int work_x;
+    int work_y;
+    int work_w;
+    int work_h;
+} CGQuartzDisplayGeom;
+
+enum {
+    CG_WIN_MGR_OK = 0,
+    CG_WIN_MGR_NO_ACCESSIBILITY = -1,
+    CG_WIN_MGR_NO_WINDOW = -2,
+    CG_WIN_MGR_FULLSCREEN = -3,
+    CG_WIN_MGR_FAILED = -4
+};
+
+size_t cg_collect_quartz_displays(CGQuartzDisplayGeom **out_displays);
+int cg_acquire_target_window(uintptr_t *out_handle, int *out_x, int *out_y, int *out_w, int *out_h);
+int cg_apply_target_window_rect(
+    uintptr_t handle,
+    int target_x,
+    int target_y,
+    int target_w,
+    int target_h,
+    int *out_actual_w,
+    int *out_actual_h
+);
+int cg_set_target_window_position(uintptr_t handle, int target_x, int target_y);
+void cg_release_target_window(uintptr_t handle);
+int cg_toggle_minimize_all_windows(int *out_minimized, int *out_restored);
+int cg_is_settings_window_key(void);
+int cg_get_settings_window_quartz_rect(int *out_x, int *out_y, int *out_w, int *out_h);
+int cg_set_settings_window_quartz_rect(int x, int y, int w, int h, int *out_actual_w, int *out_actual_h);
+int cg_is_settings_window_miniaturized(void);
+void cg_set_settings_window_miniaturized(int miniaturize);
+int cg_previous_external_app_pid(void);
+
 #endif

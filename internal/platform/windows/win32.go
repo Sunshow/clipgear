@@ -48,8 +48,11 @@ var (
 	procIsWindow                 = modUser32.NewProc("IsWindow")
 	procIsWindowVisible          = modUser32.NewProc("IsWindowVisible")
 	procIsIconic                 = modUser32.NewProc("IsIconic")
+	procIsZoomed                 = modUser32.NewProc("IsZoomed")
 	procShowWindow               = modUser32.NewProc("ShowWindow")
+	procShowWindowAsync          = modUser32.NewProc("ShowWindowAsync")
 	procSetWindowPos             = modUser32.NewProc("SetWindowPos")
+	procGetWindow                = modUser32.NewProc("GetWindow")
 	procGetWindowLongPtrW        = modUser32.NewProc("GetWindowLongPtrW")
 	procSetWindowLongPtrW        = modUser32.NewProc("SetWindowLongPtrW")
 	procGetWindowThreadProcessId = modUser32.NewProc("GetWindowThreadProcessId")
@@ -58,6 +61,7 @@ var (
 	procGetCursorPos             = modUser32.NewProc("GetCursorPos")
 	procMonitorFromPoint         = modUser32.NewProc("MonitorFromPoint")
 	procGetMonitorInfoW          = modUser32.NewProc("GetMonitorInfoW")
+	procEnumDisplayMonitors      = modUser32.NewProc("EnumDisplayMonitors")
 	procSendInput                = modUser32.NewProc("SendInput")
 	procGetAsyncKeyState         = modUser32.NewProc("GetAsyncKeyState")
 	procPrivateExtractIconsW     = modUser32.NewProc("PrivateExtractIconsW")
@@ -130,8 +134,12 @@ const (
 
 	gmemMoveable = 0x0002
 
-	swShow    = 5
-	swRestore = 9
+	swMaximize = 3
+	swShow     = 5
+	swMinimize = 6
+	swRestore  = 9
+
+	gwOwner = 4
 
 	hwndTopmost = ^uintptr(0) // (HWND)-1
 
@@ -141,6 +149,13 @@ const (
 	swpNoActivate   = 0x0010
 	swpFrameChanged = 0x0020
 	swpShowWindow   = 0x0040
+
+	gwlStyle      = -16
+	wsMaximizeBox = 0x00010000
+	wsMinimizeBox = 0x00020000
+	wsThickFrame  = 0x00040000
+	wsCaption     = 0x00C00000
+	wsDisabled    = 0x08000000
 
 	gwlExStyle      = -20
 	wsExTransparent = 0x00000020

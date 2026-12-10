@@ -139,6 +139,10 @@ type SleepInhibitor interface {
 	SetPreventSleep(active bool, preventDisplay bool) error
 }
 
+type WindowLayoutController interface {
+	PerformWindowAction(action model.WindowAction, opts model.WindowActionOptions) (model.WindowActionResult, error)
+}
+
 // InputSourcesMatch checks whether the active input source state already satisfies targetID.
 // Supports exact IDs (macOS TIS IDs) as well as Windows composite tokens ("winstate:<hkl>:<open>:<conv>").
 func InputSourcesMatch(currentID, targetID string) bool {

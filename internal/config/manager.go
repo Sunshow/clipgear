@@ -30,10 +30,26 @@ type AppConfig struct {
 	ColorPickerEnabled    bool     `json:"colorPickerEnabled"`
 	ColorPickerFormat     string   `json:"colorPickerFormat"`
 	ColorPickerShortcut   string   `json:"colorPickerShortcut"`
-	KeepAwakeEnabled      bool     `json:"keepAwakeEnabled"`
-	KeepAwakeMode         string   `json:"keepAwakeMode"`
-	KeepAwakeShortcut     string   `json:"keepAwakeShortcut"`
-	ForcePopupInputSource bool     `json:"forcePopupInputSource"`
+	KeepAwakeEnabled       bool     `json:"keepAwakeEnabled"`
+	KeepAwakeMode          string   `json:"keepAwakeMode"`
+	KeepAwakeShortcut      string   `json:"keepAwakeShortcut"`
+	WindowMgmtEnabled      bool     `json:"windowMgmtEnabled"`
+	WindowCenterWidthPct   int      `json:"windowCenterWidthPct"`
+	WindowCenterHeightPct  int      `json:"windowCenterHeightPct"`
+	WinMinimizeAllShortcut string   `json:"winMinimizeAllShortcut"`
+	WinMaximizeShortcut    string   `json:"winMaximizeShortcut"`
+	WinCenterShortcut      string   `json:"winCenterShortcut"`
+	WinPrevMonitorShortcut string   `json:"winPrevMonitorShortcut"`
+	WinNextMonitorShortcut string   `json:"winNextMonitorShortcut"`
+	WinLeftHalfShortcut    string   `json:"winLeftHalfShortcut"`
+	WinRightHalfShortcut   string   `json:"winRightHalfShortcut"`
+	WinTopHalfShortcut     string   `json:"winTopHalfShortcut"`
+	WinBottomHalfShortcut  string   `json:"winBottomHalfShortcut"`
+	WinTopLeftShortcut     string   `json:"winTopLeftShortcut"`
+	WinTopRightShortcut    string   `json:"winTopRightShortcut"`
+	WinBottomLeftShortcut  string   `json:"winBottomLeftShortcut"`
+	WinBottomRightShortcut string   `json:"winBottomRightShortcut"`
+	ForcePopupInputSource  bool     `json:"forcePopupInputSource"`
 	PopupInputSourceID    string   `json:"popupInputSourceId"`
 	PopupPosition         string   `json:"popupPosition"`
 	ScratchpadCustomPos   bool     `json:"scratchpadCustomPos,omitempty"`
@@ -99,10 +115,26 @@ func DefaultConfigForOS(goos string) AppConfig {
 		ColorPickerEnabled:    false,
 		ColorPickerFormat:     model.ColorFormatHEX,
 		ColorPickerShortcut:   "",
-		KeepAwakeEnabled:      false,
-		KeepAwakeMode:         model.KeepAwakeModeDisplay,
-		KeepAwakeShortcut:     "",
-		ForcePopupInputSource: false,
+		KeepAwakeEnabled:       false,
+		KeepAwakeMode:          model.KeepAwakeModeDisplay,
+		KeepAwakeShortcut:      "",
+		WindowMgmtEnabled:      false,
+		WindowCenterWidthPct:   model.DefaultWindowCenterWidthPct,
+		WindowCenterHeightPct:  model.DefaultWindowCenterHeightPct,
+		WinMinimizeAllShortcut: "",
+		WinMaximizeShortcut:    "",
+		WinCenterShortcut:      "",
+		WinPrevMonitorShortcut: "",
+		WinNextMonitorShortcut: "",
+		WinLeftHalfShortcut:    "",
+		WinRightHalfShortcut:   "",
+		WinTopHalfShortcut:     "",
+		WinBottomHalfShortcut:  "",
+		WinTopLeftShortcut:     "",
+		WinTopRightShortcut:    "",
+		WinBottomLeftShortcut:  "",
+		WinBottomRightShortcut: "",
+		ForcePopupInputSource:  false,
 		PopupInputSourceID:    "",
 		PopupPosition:         "tray",
 		LaunchAtLogin:         false,
@@ -219,6 +251,33 @@ func normalizeConfig(c *AppConfig) {
 	if c.KeepAwakeMode != model.KeepAwakeModeDisplay && c.KeepAwakeMode != model.KeepAwakeModeSystem {
 		c.KeepAwakeMode = model.KeepAwakeModeDisplay
 	}
+	if c.WindowCenterWidthPct <= 0 {
+		c.WindowCenterWidthPct = model.DefaultWindowCenterWidthPct
+	} else if c.WindowCenterWidthPct < model.MinWindowCenterPct {
+		c.WindowCenterWidthPct = model.MinWindowCenterPct
+	} else if c.WindowCenterWidthPct > model.MaxWindowCenterPct {
+		c.WindowCenterWidthPct = model.MaxWindowCenterPct
+	}
+	if c.WindowCenterHeightPct <= 0 {
+		c.WindowCenterHeightPct = model.DefaultWindowCenterHeightPct
+	} else if c.WindowCenterHeightPct < model.MinWindowCenterPct {
+		c.WindowCenterHeightPct = model.MinWindowCenterPct
+	} else if c.WindowCenterHeightPct > model.MaxWindowCenterPct {
+		c.WindowCenterHeightPct = model.MaxWindowCenterPct
+	}
+	c.WinMinimizeAllShortcut = strings.TrimSpace(c.WinMinimizeAllShortcut)
+	c.WinMaximizeShortcut = strings.TrimSpace(c.WinMaximizeShortcut)
+	c.WinCenterShortcut = strings.TrimSpace(c.WinCenterShortcut)
+	c.WinPrevMonitorShortcut = strings.TrimSpace(c.WinPrevMonitorShortcut)
+	c.WinNextMonitorShortcut = strings.TrimSpace(c.WinNextMonitorShortcut)
+	c.WinLeftHalfShortcut = strings.TrimSpace(c.WinLeftHalfShortcut)
+	c.WinRightHalfShortcut = strings.TrimSpace(c.WinRightHalfShortcut)
+	c.WinTopHalfShortcut = strings.TrimSpace(c.WinTopHalfShortcut)
+	c.WinBottomHalfShortcut = strings.TrimSpace(c.WinBottomHalfShortcut)
+	c.WinTopLeftShortcut = strings.TrimSpace(c.WinTopLeftShortcut)
+	c.WinTopRightShortcut = strings.TrimSpace(c.WinTopRightShortcut)
+	c.WinBottomLeftShortcut = strings.TrimSpace(c.WinBottomLeftShortcut)
+	c.WinBottomRightShortcut = strings.TrimSpace(c.WinBottomRightShortcut)
 	c.PopupInputSourceID = strings.TrimSpace(c.PopupInputSourceID)
 	if c.PopupPosition != "tray" && c.PopupPosition != "cursor" && c.PopupPosition != "center" {
 		c.PopupPosition = "tray"
@@ -315,6 +374,9 @@ func (c AppConfig) ExtractSyncedSettings(goos string) (syncproto.CommonSyncedSet
 		ColorPickerFormat:     norm.ColorPickerFormat,
 		KeepAwakeEnabled:      norm.KeepAwakeEnabled,
 		KeepAwakeMode:         norm.KeepAwakeMode,
+		WindowMgmtEnabled:     norm.WindowMgmtEnabled,
+		WindowCenterWidthPct:  norm.WindowCenterWidthPct,
+		WindowCenterHeightPct: norm.WindowCenterHeightPct,
 		RetentionDays:         norm.RetentionDays,
 		MaxItems:              norm.MaxItems,
 		MaxBlobSizeMB:         norm.MaxBlobSizeMB,
@@ -329,17 +391,30 @@ func (c AppConfig) ExtractSyncedSettings(goos string) (syncproto.CommonSyncedSet
 		AutoCheckUpdates:      norm.AutoCheckUpdates,
 	}
 	osPart := syncproto.OSSpecificSettings{
-		GlobalShortcut:        norm.GlobalShortcut,
-		QuickPhraseShortcut:   norm.QuickPhraseShortcut,
-		ScratchpadShortcut:    norm.ScratchpadShortcut,
-		ScreenshotShortcut:    norm.ScreenshotShortcut,
-		ColorPickerShortcut:   norm.ColorPickerShortcut,
-		KeepAwakeShortcut:     norm.KeepAwakeShortcut,
-		PlainPasteShortcut:    norm.PlainPasteShortcut,
-		PrevTabShortcut:       norm.PrevTabShortcut,
-		NextTabShortcut:       norm.NextTabShortcut,
-		ForcePopupInputSource: norm.ForcePopupInputSource,
-		PopupInputSourceID:    norm.PopupInputSourceID,
+		GlobalShortcut:         norm.GlobalShortcut,
+		QuickPhraseShortcut:    norm.QuickPhraseShortcut,
+		ScratchpadShortcut:     norm.ScratchpadShortcut,
+		ScreenshotShortcut:     norm.ScreenshotShortcut,
+		ColorPickerShortcut:    norm.ColorPickerShortcut,
+		KeepAwakeShortcut:      norm.KeepAwakeShortcut,
+		WinMinimizeAllShortcut: norm.WinMinimizeAllShortcut,
+		WinMaximizeShortcut:    norm.WinMaximizeShortcut,
+		WinCenterShortcut:      norm.WinCenterShortcut,
+		WinPrevMonitorShortcut: norm.WinPrevMonitorShortcut,
+		WinNextMonitorShortcut: norm.WinNextMonitorShortcut,
+		WinLeftHalfShortcut:    norm.WinLeftHalfShortcut,
+		WinRightHalfShortcut:   norm.WinRightHalfShortcut,
+		WinTopHalfShortcut:     norm.WinTopHalfShortcut,
+		WinBottomHalfShortcut:  norm.WinBottomHalfShortcut,
+		WinTopLeftShortcut:     norm.WinTopLeftShortcut,
+		WinTopRightShortcut:    norm.WinTopRightShortcut,
+		WinBottomLeftShortcut:  norm.WinBottomLeftShortcut,
+		WinBottomRightShortcut: norm.WinBottomRightShortcut,
+		PlainPasteShortcut:     norm.PlainPasteShortcut,
+		PrevTabShortcut:        norm.PrevTabShortcut,
+		NextTabShortcut:        norm.NextTabShortcut,
+		ForcePopupInputSource:  norm.ForcePopupInputSource,
+		PopupInputSourceID:     norm.PopupInputSourceID,
 	}
 	return common, osPart
 }
@@ -358,6 +433,9 @@ func EqualSyncedSettingsForOS(a, b AppConfig, goos string) bool {
 		ca.ColorPickerFormat == cb.ColorPickerFormat &&
 		ca.KeepAwakeEnabled == cb.KeepAwakeEnabled &&
 		ca.KeepAwakeMode == cb.KeepAwakeMode &&
+		ca.WindowMgmtEnabled == cb.WindowMgmtEnabled &&
+		ca.WindowCenterWidthPct == cb.WindowCenterWidthPct &&
+		ca.WindowCenterHeightPct == cb.WindowCenterHeightPct &&
 		ca.RetentionDays == cb.RetentionDays &&
 		ca.MaxItems == cb.MaxItems &&
 		ca.MaxBlobSizeMB == cb.MaxBlobSizeMB &&
@@ -383,6 +461,13 @@ func (c *AppConfig) ApplySyncedSettings(p syncproto.UserSettingsPayload, goos st
 	}
 	c.KeepAwakeEnabled = p.Common.KeepAwakeEnabled
 	c.KeepAwakeMode = p.Common.KeepAwakeMode
+	c.WindowMgmtEnabled = p.Common.WindowMgmtEnabled
+	if p.Common.WindowCenterWidthPct > 0 {
+		c.WindowCenterWidthPct = p.Common.WindowCenterWidthPct
+	}
+	if p.Common.WindowCenterHeightPct > 0 {
+		c.WindowCenterHeightPct = p.Common.WindowCenterHeightPct
+	}
 	c.RetentionDays = p.Common.RetentionDays
 	c.MaxItems = p.Common.MaxItems
 	c.MaxBlobSizeMB = p.Common.MaxBlobSizeMB
@@ -408,6 +493,19 @@ func (c *AppConfig) ApplySyncedSettings(p syncproto.UserSettingsPayload, goos st
 		c.ScreenshotShortcut = osPart.ScreenshotShortcut
 		c.ColorPickerShortcut = osPart.ColorPickerShortcut
 		c.KeepAwakeShortcut = osPart.KeepAwakeShortcut
+		c.WinMinimizeAllShortcut = osPart.WinMinimizeAllShortcut
+		c.WinMaximizeShortcut = osPart.WinMaximizeShortcut
+		c.WinCenterShortcut = osPart.WinCenterShortcut
+		c.WinPrevMonitorShortcut = osPart.WinPrevMonitorShortcut
+		c.WinNextMonitorShortcut = osPart.WinNextMonitorShortcut
+		c.WinLeftHalfShortcut = osPart.WinLeftHalfShortcut
+		c.WinRightHalfShortcut = osPart.WinRightHalfShortcut
+		c.WinTopHalfShortcut = osPart.WinTopHalfShortcut
+		c.WinBottomHalfShortcut = osPart.WinBottomHalfShortcut
+		c.WinTopLeftShortcut = osPart.WinTopLeftShortcut
+		c.WinTopRightShortcut = osPart.WinTopRightShortcut
+		c.WinBottomLeftShortcut = osPart.WinBottomLeftShortcut
+		c.WinBottomRightShortcut = osPart.WinBottomRightShortcut
 		c.PlainPasteShortcut = osPart.PlainPasteShortcut
 		c.PrevTabShortcut = osPart.PrevTabShortcut
 		c.NextTabShortcut = osPart.NextTabShortcut

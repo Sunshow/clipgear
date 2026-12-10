@@ -49,6 +49,7 @@ type DesktopApp struct {
 	capturer      platform.ScreenCapturer
 	screenshotMgr *ScreenshotManager
 	keepAwakeMgr  *KeepAwakeManager
+	winLayoutMgr  *WindowLayoutManager
 	binding       *ClipGearBinding
 	syncCtrl      sync.Controller
 	updateCtrl    updater.Controller
@@ -74,9 +75,11 @@ type DesktopApp struct {
 	phrasesItem     *application.MenuItem
 	scratchpadItem  *application.MenuItem
 	screenshotItem  *application.MenuItem
-	colorPickerItem *application.MenuItem
-	keepAwakeItem   *application.MenuItem
-	pauseItem      *application.MenuItem
+	colorPickerItem    *application.MenuItem
+	keepAwakeItem      *application.MenuItem
+	winMgmtMenuItem    *application.MenuItem
+	winMgmtActionItems map[model.WindowAction]*application.MenuItem
+	pauseItem          *application.MenuItem
 	updateItem     *application.MenuItem
 
 	mu                          stdsync.Mutex
@@ -92,6 +95,7 @@ type DesktopApp struct {
 	boundScreenshotShortcut      string
 	boundColorPickerShortcut     string
 	boundKeepAwakeShortcut       string
+	boundWindowShortcuts         map[model.WindowAction]string
 	pendingSettingsTab           string
 	savedPopupInputSource        string
 	settingsCentered             bool
@@ -562,16 +566,19 @@ func NewDesktopApp(
 ) *DesktopApp {
 	capturer, _ := winInt.(platform.ScreenCapturer)
 	d := &DesktopApp{
-		cfgMgr:     cfgMgr,
-		winInt:     winInt,
-		capturer:   capturer,
-		onShutdown: onShutdown,
+		cfgMgr:               cfgMgr,
+		winInt:               winInt,
+		capturer:             capturer,
+		onShutdown:           onShutdown,
+		winMgmtActionItems:   make(map[model.WindowAction]*application.MenuItem, len(windowShortcutSpecs)),
+		boundWindowShortcuts: make(map[model.WindowAction]string, len(windowShortcutSpecs)),
 	}
 	svc := buildService(d)
 	binding := NewClipGearBinding(dataDir, cfgMgr, svc, winInt, d, d)
 	d.binding = binding
 	d.screenshotMgr = binding.screenshotMgr
 	d.keepAwakeMgr = binding.keepAwakeMgr
+	d.winLayoutMgr = binding.winLayoutMgr
 	if d.keepAwakeMgr != nil {
 		d.keepAwakeMgr.SetOnChange(func(st model.KeepAwakeStatus) {
 			if d.shuttingDown.Load() {
@@ -869,6 +876,22 @@ func (d *DesktopApp) setupTray(iconBytes []byte) {
 			d.Emit("app:toast", map[string]any{"level": "error", "message": "切换阻止休眠失败: " + err.Error()})
 		}
 	})
+	winSubmenu := menu.AddSubmenu("窗口管理")
+	d.winMgmtMenuItem = menu.FindByLabel("窗口管理")
+	if d.winMgmtMenuItem != nil {
+		d.winMgmtMenuItem.SetHidden(!cfg.WindowMgmtEnabled)
+	}
+	for _, spec := range windowShortcutSpecs {
+		action := spec.Action
+		item := winSubmenu.Add(formatWindowActionMenuLabelForOS(runtime.GOOS, spec, spec.GetRaw(cfg)))
+		item.OnClick(func(_ *application.Context) {
+			d.TriggerWindowAction(action, true)
+		})
+		d.winMgmtActionItems[action] = item
+		if spec.Separator {
+			winSubmenu.AddSeparator()
+		}
+	}
 	d.pauseItem = menu.AddCheckbox("暂停剪贴板记录", cfg.PauseCapture)
 	d.pauseItem.OnClick(func(ctx *application.Context) {
 		checked := ctx.ClickedMenuItem().Checked()
@@ -901,6 +924,9 @@ func (d *DesktopApp) setupTray(iconBytes []byte) {
 	tray.SetMenu(menu)
 	tray.OnClick(func() {
 		if ctrlChecker, ok := d.winInt.(interface{ IsControlPressed() bool }); ok && ctrlChecker.IsControlPressed() {
+			if d.winInt != nil {
+				_ = d.winInt.CapturePreviousApp(model.AppBundleID)
+			}
 			d.HidePopup()
 			d.HidePhrasesPopup()
 			tray.OpenMenu()
@@ -909,6 +935,9 @@ func (d *DesktopApp) setupTray(iconBytes []byte) {
 		d.togglePopupInternal(true)
 	})
 	tray.OnRightClick(func() {
+		if d.winInt != nil {
+			_ = d.winInt.CapturePreviousApp(model.AppBundleID)
+		}
 		d.HidePopup()
 		d.HidePhrasesPopup()
 		tray.OpenMenu()
@@ -957,6 +986,14 @@ func (d *DesktopApp) setupConfigSync() {
 		if d.keepAwakeItem != nil {
 			d.keepAwakeItem.SetLabel(formatKeepAwakeMenuLabel(newCfg.KeepAwakeShortcut))
 			d.keepAwakeItem.SetHidden(!newCfg.KeepAwakeEnabled)
+		}
+		if d.winMgmtMenuItem != nil {
+			d.winMgmtMenuItem.SetHidden(!newCfg.WindowMgmtEnabled)
+		}
+		for _, spec := range windowShortcutSpecs {
+			if item, ok := d.winMgmtActionItems[spec.Action]; ok && item != nil {
+				item.SetLabel(formatWindowActionMenuLabelForOS(runtime.GOOS, spec, spec.GetRaw(newCfg)))
+			}
 		}
 		if d.keepAwakeMgr != nil {
 			d.keepAwakeMgr.SyncWithConfig(newCfg)
@@ -1079,6 +1116,25 @@ func (d *DesktopApp) setupInitialShortcut() {
 				})
 			}
 		}
+		if cfg.WindowMgmtEnabled {
+			for _, spec := range windowShortcutSpecs {
+				sc := spec.GetRaw(cfg)
+				if sc == "" {
+					continue
+				}
+				if err := d.RebindWindowActionShortcut(spec.Action, "", sc); err != nil {
+					d.mu.Lock()
+					if d.shortcutConflict == "" {
+						d.shortcutConflict = err.Error()
+					}
+					d.mu.Unlock()
+					d.Emit("shortcut:conflict", map[string]any{
+						"shortcut": sc,
+						"message":  err.Error(),
+					})
+				}
+			}
+		}
 		if reqSvc := parseReopenSettingsRequestArg(os.Args[1:]); reqSvc != "" {
 			d.handlePostResetPermissionRequest(reqSvc)
 		}
@@ -1159,6 +1215,76 @@ func (d *DesktopApp) RebindKeepAwakeShortcut(oldSc, newSc string) error {
 		return fmt.Errorf("阻止休眠快捷键 %s 已被占用或无效: %w", newSc, err)
 	}
 	d.boundKeepAwakeShortcut = newSc
+	return nil
+}
+
+func (d *DesktopApp) TriggerWindowAction(action model.WindowAction, fromUI bool) {
+	if d.shuttingDown.Load() || d.winLayoutMgr == nil {
+		return
+	}
+	if !fromUI && time.Now().UnixMilli() < d.suppressShortcutsUntil.Load() {
+		return
+	}
+	if d.cfgMgr != nil && !d.cfgMgr.Get().WindowMgmtEnabled {
+		return
+	}
+	if d.isPopupVisible() || d.isPhrasesPopupVisible() || d.isScratchpadPopupVisible() {
+		d.HidePopup()
+		d.HidePhrasesPopup()
+		d.HideScratchpadPopup()
+	}
+
+	go func() {
+		if !d.winLayoutMgr.IsTrusted() {
+			msg := "需要开启辅助功能权限才能控制窗口位置与大小"
+			if d.wailsApp != nil {
+				application.InvokeAsync(func() {
+					d.OpenSettingsTab("winmgmt")
+					d.Emit("app:toast", map[string]any{"level": "warn", "message": msg})
+				})
+			} else {
+				d.OpenSettingsTab("winmgmt")
+				d.Emit("app:toast", map[string]any{"level": "warn", "message": msg})
+			}
+			return
+		}
+		if _, err := d.winLayoutMgr.Execute(action); err != nil {
+			d.Emit("app:toast", map[string]any{"level": "warn", "message": err.Error()})
+		}
+	}()
+}
+
+func (d *DesktopApp) RebindWindowActionShortcut(action model.WindowAction, oldSc, newSc string) error {
+	spec, ok := FindWindowShortcutSpec(action)
+	if !ok {
+		return fmt.Errorf("不支持的窗口操作: %s", action)
+	}
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.boundWindowShortcuts == nil {
+		d.boundWindowShortcuts = make(map[model.WindowAction]string, len(windowShortcutSpecs))
+	}
+
+	if oldSc != "" {
+		_ = d.wailsApp.GlobalShortcut.Unregister(normalizeWailsAccelerator(oldSc))
+	}
+	if strings.TrimSpace(newSc) == "" {
+		delete(d.boundWindowShortcuts, action)
+		return nil
+	}
+	acc := normalizeWailsAccelerator(newSc)
+	if err := d.wailsApp.GlobalShortcut.Register(acc, func() {
+		d.TriggerWindowAction(action, false)
+	}); err != nil {
+		if oldSc != "" {
+			_ = d.wailsApp.GlobalShortcut.Register(normalizeWailsAccelerator(oldSc), func() {
+				d.TriggerWindowAction(action, false)
+			})
+		}
+		return fmt.Errorf("%s快捷键 %s 已被占用或无效: %w", spec.Label, newSc, err)
+	}
+	d.boundWindowShortcuts[action] = newSc
 	return nil
 }
 
@@ -1310,6 +1436,17 @@ func (d *DesktopApp) syncBoundShortcutsWithConfig(cfg config.AppConfig) {
 	if wantKa != curKa {
 		if err := d.RebindKeepAwakeShortcut(curKa, wantKa); err != nil {
 			d.Emit("app:toast", map[string]any{"level": "warn", "message": err.Error()})
+		}
+	}
+	for _, spec := range windowShortcutSpecs {
+		d.mu.Lock()
+		curWinSc := d.boundWindowShortcuts[spec.Action]
+		d.mu.Unlock()
+		wantWinSc := effectiveWindowActionShortcut(cfg, spec)
+		if wantWinSc != curWinSc {
+			if err := d.RebindWindowActionShortcut(spec.Action, curWinSc, wantWinSc); err != nil {
+				d.Emit("app:toast", map[string]any{"level": "warn", "message": err.Error()})
+			}
 		}
 	}
 }

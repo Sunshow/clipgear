@@ -45,6 +45,12 @@ type Adapter struct {
 	powerSystemSet  bool
 	powerDisplaySet bool
 	powerExecSet    bool
+
+	winMgmtMu      sync.Mutex
+	minimizedBatch []uintptr
+	stubbornBatch  []uintptr
+	savedFrontHwnd uintptr
+	minimizedAt    time.Time
 }
 
 var (

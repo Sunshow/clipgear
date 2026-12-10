@@ -50,6 +50,11 @@ type MockPlatform struct {
 	PreventDisplaySleep        bool
 	SetPreventSleepCalls       int
 	SetPreventSleepErr         error
+	WindowActionHistory        []model.WindowAction
+	LastWindowActionOpts       model.WindowActionOptions
+	WindowActionResultOverride *model.WindowActionResult
+	WindowActionErr            error
+	MinimizedAllActive         bool
 	StartWindowDragCalls       int
 	LastDraggedWindowPtr       uintptr
 	PollClipboardNowCalls      int
@@ -63,8 +68,9 @@ var (
 	_ PasteSubmitter     = (*MockPlatform)(nil)
 	_ CredentialStore    = (*MockPlatform)(nil)
 	_ ScreenCapturer     = (*MockPlatform)(nil)
-	_ InputSourceManager = (*MockPlatform)(nil)
-	_ SleepInhibitor     = (*MockPlatform)(nil)
+	_ InputSourceManager     = (*MockPlatform)(nil)
+	_ SleepInhibitor         = (*MockPlatform)(nil)
+	_ WindowLayoutController = (*MockPlatform)(nil)
 )
 
 func NewMockPlatform() *MockPlatform {
@@ -425,4 +431,31 @@ func (m *MockPlatform) SetPreventSleep(active bool, preventDisplay bool) error {
 		m.PreventDisplaySleep = false
 	}
 	return nil
+}
+
+func (m *MockPlatform) PerformWindowAction(action model.WindowAction, opts model.WindowActionOptions) (model.WindowActionResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.accessibility {
+		return model.WindowActionResult{}, errors.New("需要辅助功能权限")
+	}
+	if m.WindowActionErr != nil {
+		return model.WindowActionResult{}, m.WindowActionErr
+	}
+	m.WindowActionHistory = append(m.WindowActionHistory, action)
+	m.LastWindowActionOpts = opts
+	if m.WindowActionResultOverride != nil {
+		return *m.WindowActionResultOverride, nil
+	}
+	res := model.WindowActionResult{Action: action}
+	if action == model.WindowActionMinimizeAllToggle {
+		if !m.MinimizedAllActive {
+			m.MinimizedAllActive = true
+			res.MinimizedCount = 3
+		} else {
+			m.MinimizedAllActive = false
+			res.RestoredCount = 3
+		}
+	}
+	return res, nil
 }

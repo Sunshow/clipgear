@@ -596,6 +596,112 @@ uintptr_t cg_get_settings_window_number_if_open(void) {
     return winNum;
 }
 
+int cg_is_settings_window_key(void) {
+    __block int isKey = 0;
+    run_on_main_sync(^{
+        @autoreleasepool {
+            if (gSettingsWindowOpen && gSettingsWindow != nil && [gSettingsWindow isVisible] && ![gSettingsWindow isMiniaturized] && [gSettingsWindow isKeyWindow]) {
+                isKey = 1;
+            }
+        }
+    });
+    return isKey;
+}
+
+int cg_get_settings_window_quartz_rect(int *out_x, int *out_y, int *out_w, int *out_h) {
+    __block int ok = 0;
+    __block int rx = 0, ry = 0, rw = 0, rh = 0;
+    run_on_main_sync(^{
+        @autoreleasepool {
+            NSArray<NSScreen *> *screens = [NSScreen screens];
+            if (!screens || [screens count] == 0 || !gSettingsWindowOpen || gSettingsWindow == nil || ![gSettingsWindow isVisible]) {
+                return;
+            }
+            CGFloat primaryH = screens[0].frame.size.height;
+            NSRect f = [gSettingsWindow frame];
+            rx = (int)llround(f.origin.x);
+            ry = (int)llround(primaryH - (f.origin.y + f.size.height));
+            rw = (int)llround(f.size.width);
+            rh = (int)llround(f.size.height);
+            ok = 1;
+        }
+    });
+    if (ok) {
+        if (out_x) *out_x = rx;
+        if (out_y) *out_y = ry;
+        if (out_w) *out_w = rw;
+        if (out_h) *out_h = rh;
+    }
+    return ok;
+}
+
+int cg_set_settings_window_quartz_rect(int x, int y, int w, int h, int *out_actual_w, int *out_actual_h) {
+    __block int ok = 0;
+    __block int aw = w, ah = h;
+    run_on_main_sync(^{
+        @autoreleasepool {
+            NSArray<NSScreen *> *screens = [NSScreen screens];
+            if (!screens || [screens count] == 0 || !gSettingsWindowOpen || gSettingsWindow == nil || ![gSettingsWindow isVisible]) {
+                return;
+            }
+            if ([gSettingsWindow isMiniaturized]) {
+                [gSettingsWindow deminiaturize:nil];
+            }
+            CGFloat primaryH = screens[0].frame.size.height;
+            NSRect target = NSMakeRect((CGFloat)x, primaryH - (CGFloat)(y + h), (CGFloat)w, (CGFloat)h);
+            [gSettingsWindow setFrame:target display:YES animate:NO];
+            NSRect after = [gSettingsWindow frame];
+            aw = (int)llround(after.size.width);
+            ah = (int)llround(after.size.height);
+            ok = 1;
+        }
+    });
+    if (out_actual_w) *out_actual_w = aw;
+    if (out_actual_h) *out_actual_h = ah;
+    return ok;
+}
+
+int cg_is_settings_window_miniaturized(void) {
+    __block int mini = 0;
+    run_on_main_sync(^{
+        @autoreleasepool {
+            if (gSettingsWindowOpen && gSettingsWindow != nil && [gSettingsWindow isMiniaturized]) {
+                mini = 1;
+            }
+        }
+    });
+    return mini;
+}
+
+void cg_set_settings_window_miniaturized(int miniaturize) {
+    run_on_main_sync(^{
+        @autoreleasepool {
+            if (!gSettingsWindowOpen || gSettingsWindow == nil) {
+                return;
+            }
+            if (miniaturize) {
+                if ([gSettingsWindow isVisible] && ![gSettingsWindow isMiniaturized]) {
+                    [gSettingsWindow miniaturize:nil];
+                }
+            } else {
+                if ([gSettingsWindow isMiniaturized]) {
+                    [gSettingsWindow deminiaturize:nil];
+                }
+            }
+        }
+    });
+}
+
+int cg_previous_external_app_pid(void) {
+    int pid = 0;
+    @synchronized ([NSWorkspace sharedWorkspace]) {
+        if (gPreviousExternalApp != nil && ![gPreviousExternalApp isTerminated]) {
+            pid = (int)gPreviousExternalApp.processIdentifier;
+        }
+    }
+    return pid;
+}
+
 void cg_set_settings_window_open(uintptr_t ns_window_ptr, int is_open) {
     run_on_main_sync(^{
         @autoreleasepool {

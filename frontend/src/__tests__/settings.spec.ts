@@ -587,13 +587,13 @@ describe('SettingsView four tabs & interactions', () => {
     await flushPromises()
 
     // 若在「快捷键」标签页录制中途切换标签页，应自动退出录制态，不拦截后续表单输入
-    await wrapper.findAll('aside nav button')[2].trigger('click')
+    await wrapper.find('[data-testid="settings-tab-shortcuts"]').trigger('click')
     await flushPromises()
     const recordBtn = wrapper.find('[data-testid="shortcut-record-globalShortcut"]')
     await recordBtn.trigger('click')
 
-    // 切换到「存储与清理」标签页（导航下标：[0]通用 [1]快捷短语 [2]快捷键 [3]云同步 [4]存储与清理）
-    await wrapper.findAll('aside nav button')[4].trigger('click')
+    // 切换到「存储与清理」标签页
+    await wrapper.find('[data-testid="settings-tab-storage"]').trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('活跃总记录：128 条（置顶 4 条）')
     expect(wrapper.text()).toContain('数据库 2.00 MB')
@@ -633,8 +633,8 @@ describe('SettingsView four tabs & interactions', () => {
     expect(api.clearUnprotectedHistory).toHaveBeenCalledTimes(1)
     expect(wrapper.text()).toContain('活跃总记录：4 条')
 
-    // 切换到「隐私与过滤」标签页（下标 [5]）
-    await wrapper.findAll('aside nav button')[5].trigger('click')
+    // 切换到「隐私与过滤」标签页
+    await wrapper.find('[data-testid="settings-tab-privacy"]').trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('com.apple.keychainaccess')
 
@@ -675,8 +675,8 @@ describe('SettingsView four tabs & interactions', () => {
       }),
     )
 
-    // 切换到「关于与压测」标签页（下标 [6]）
-    await wrapper.findAll('aside nav button')[6].trigger('click')
+    // 切换到「关于与压测」标签页
+    await wrapper.find('[data-testid="settings-tab-about"]').trigger('click')
     await flushPromises()
     expect(wrapper.text()).toMatch(/ClipGear v\d+\.\d+\.\d+/)
 
@@ -754,11 +754,11 @@ describe('SettingsView four tabs & interactions', () => {
       expect(api.listRecentSourceApps).toHaveBeenCalledTimes(2)
 
       // 切到「存储与清理」与「隐私与过滤」验证新复制记录已反映
-      await wrapper.findAll('aside nav button')[4].trigger('click')
+      await wrapper.find('[data-testid="settings-tab-storage"]').trigger('click')
       await flushPromises()
       expect(wrapper.text()).toContain('活跃总记录：135 条（置顶 5 条）')
 
-      await wrapper.findAll('aside nav button')[5].trigger('click')
+      await wrapper.find('[data-testid="settings-tab-privacy"]').trigger('click')
       await flushPromises()
       expect(wrapper.find('select').text()).toContain('Figma (com.figma.Desktop)')
 
@@ -779,7 +779,7 @@ describe('SettingsView four tabs & interactions', () => {
 
       eventHandlers.get('settings:shown')?.({ accessibilityTrusted: false })
       await flushPromises()
-      await wrapper.findAll('aside nav button')[4].trigger('click')
+      await wrapper.find('[data-testid="settings-tab-storage"]').trigger('click')
       await flushPromises()
       expect(wrapper.text()).toContain('活跃总记录：142 条（置顶 5 条）')
 
@@ -817,7 +817,7 @@ describe('SettingsView four tabs & interactions', () => {
     expect(wrapper.find('[data-testid="sync-settings-panel"]').exists()).toBe(true)
 
     // 2. 手动切到「隐私与过滤」，收到不含 tab 的 settings:shown 时保持当前标签页不重置
-    await wrapper.findAll('aside nav button')[5].trigger('click')
+    await wrapper.find('[data-testid="settings-tab-privacy"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="sync-settings-panel"]').exists()).toBe(false)
     expect(wrapper.text()).toContain('忽略的应用黑名单')
@@ -1348,11 +1348,11 @@ describe('SettingsView four tabs & interactions', () => {
     expect((passInput.element as HTMLInputElement).type).toBe('text')
 
     // 中途切到其他标签页再切回「云同步」，或从外部重唤设置窗口（不含 tab 覆盖），已填表单内容均完整保留
-    await wrapper.findAll('aside nav button')[0].trigger('click')
+    await wrapper.find('[data-testid="settings-tab-general"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="sync-settings-panel"]').exists()).toBe(false)
 
-    await wrapper.findAll('aside nav button')[3].trigger('click')
+    await wrapper.find('[data-testid="settings-tab-sync"]').trigger('click')
     await flushPromises()
     eventHandlers.get('settings:shown')?.({ accessibilityTrusted: true })
     await flushPromises()
@@ -1403,7 +1403,7 @@ describe('SettingsView four tabs & interactions', () => {
     await flushPromises()
 
     // 切换到「云同步」标签页
-    await wrapper.findAll('aside nav button')[3].trigger('click')
+    await wrapper.find('[data-testid="settings-tab-sync"]').trigger('click')
     await flushPromises()
 
     const fileToggle = wrapper.find('[data-testid="sync-toggle-files"]')

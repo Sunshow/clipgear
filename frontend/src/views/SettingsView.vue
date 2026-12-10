@@ -4,14 +4,19 @@ import { defaultBackendAPI, type BackendAPI } from '../api/bridge'
 import { useTheme } from '../composables/useTheme'
 import PhrasesSettingsPanel from '../components/PhrasesSettingsPanel.vue'
 import SyncSettingsPanel from '../components/SyncSettingsPanel.vue'
+import WindowMgmtSettingsPanel from '../components/WindowMgmtSettingsPanel.vue'
 import {
+  CORE_SHORTCUT_FIELDS,
   formatShortcutDisplay,
   getDefaultShortcuts,
   isPrimaryModifierOnly,
   isWindowsPlatform,
   recordShortcutFromEvent,
+  SIZEUP_PRESET_SHORTCUTS,
   validateShortcutCandidate,
+  WINDOW_SHORTCUT_FIELDS,
   withDefaultShortcuts,
+  type CoreShortcutField,
   type ShortcutField,
 } from '../utils/shortcuts'
 import type {
@@ -23,12 +28,21 @@ import type {
   UpdateStatus,
 } from '../types/models'
 
-type SettingsTab = 'general' | 'phrases' | 'shortcuts' | 'sync' | 'storage' | 'privacy' | 'about'
+type SettingsTab =
+  | 'general'
+  | 'phrases'
+  | 'winmgmt'
+  | 'shortcuts'
+  | 'sync'
+  | 'storage'
+  | 'privacy'
+  | 'about'
 
 function isValidSettingsTab(val: unknown): val is SettingsTab {
   return (
     val === 'general' ||
     val === 'phrases' ||
+    val === 'winmgmt' ||
     val === 'shortcuts' ||
     val === 'sync' ||
     val === 'storage' ||
@@ -45,7 +59,7 @@ const isWin = isWindowsPlatform()
 const defaultShortcuts = getDefaultShortcuts(isWin)
 
 const CUSTOMIZABLE_SHORTCUTS: Array<{
-  field: ShortcutField
+  field: CoreShortcutField
   label: string
   desc: string
 }> = [
@@ -158,10 +172,16 @@ useTheme(themeMode)
 
 const hasCustomShortcutChanges = computed(() => {
   if (!cfg.value) return false
-  return (Object.keys(defaultShortcuts) as ShortcutField[]).some(
-    (k) => cfg.value![k] !== defaultShortcuts[k],
-  )
+  return CORE_SHORTCUT_FIELDS.some((k) => cfg.value![k] !== defaultShortcuts[k])
 })
+
+function clampCenterPct(val: unknown): number {
+  const n = Math.trunc(Number(val))
+  if (!Number.isFinite(n) || n <= 0) return 70
+  if (n < 20) return 20
+  if (n > 100) return 100
+  return n
+}
 
 function normalizeConfig(raw: AppConfig): AppConfig {
   const maxFileSync = Number(raw.maxFileSyncSizeMB)
@@ -176,6 +196,9 @@ function normalizeConfig(raw: AppConfig): AppConfig {
         : 'hex',
     keepAwakeEnabled: Boolean(raw.keepAwakeEnabled),
     keepAwakeMode: raw.keepAwakeMode === 'system' ? 'system' : 'display',
+    windowMgmtEnabled: Boolean(raw.windowMgmtEnabled),
+    windowCenterWidthPct: clampCenterPct(raw.windowCenterWidthPct),
+    windowCenterHeightPct: clampCenterPct(raw.windowCenterHeightPct),
     forcePopupInputSource: Boolean(raw.forcePopupInputSource),
     popupInputSourceId: raw.popupInputSourceId ?? '',
     syncFilesEnabled: raw.syncFilesEnabled !== false,
@@ -329,7 +352,7 @@ async function saveConfig(): Promise<boolean> {
   } catch (err: any) {
     if (unmounted) return false
     const msg = err?.message || String(err)
-    if (activeTab.value === 'shortcuts') {
+    if (activeTab.value === 'shortcuts' || activeTab.value === 'winmgmt') {
       shortcutError.value = msg
     } else {
       errorNotice.value = msg
@@ -362,13 +385,66 @@ function clearShortcut(field: ShortcutField) {
 function resetDefaultShortcuts() {
   if (!cfg.value) return
   recordingField.value = null
-  cfg.value.globalShortcut = defaultShortcuts.globalShortcut
-  cfg.value.quickPhraseShortcut = defaultShortcuts.quickPhraseShortcut
-  cfg.value.screenshotShortcut = defaultShortcuts.screenshotShortcut
-  cfg.value.keepAwakeShortcut = defaultShortcuts.keepAwakeShortcut
-  cfg.value.plainPasteShortcut = defaultShortcuts.plainPasteShortcut
-  cfg.value.prevTabShortcut = defaultShortcuts.prevTabShortcut
-  cfg.value.nextTabShortcut = defaultShortcuts.nextTabShortcut
+  for (const field of CORE_SHORTCUT_FIELDS) {
+    cfg.value[field] = defaultShortcuts[field]
+  }
+  void saveConfig()
+}
+
+async function onToggleWindowMgmtEnabled() {
+  if (!cfg.value) return
+  cfg.value.windowMgmtEnabled = !cfg.value.windowMgmtEnabled
+  const ok = await saveConfig()
+  if (!ok || unmounted || !cfg.value.windowMgmtEnabled || isWin) return
+  try {
+    const trusted = await props.api.getAccessibilityStatus()
+    if (!unmounted) {
+      axTrusted.value = trusted
+    }
+  } catch (err) {
+    reportError(err)
+  }
+}
+
+function onUpdateWindowCenterSize(widthPct: number, heightPct: number) {
+  if (!cfg.value) return
+  cfg.value.windowCenterWidthPct = clampCenterPct(widthPct)
+  cfg.value.windowCenterHeightPct = clampCenterPct(heightPct)
+  void saveConfig()
+}
+
+function onApplySizeUpPreset() {
+  if (!cfg.value) return
+  recordingField.value = null
+  shortcutError.value = ''
+
+  const draft: AppConfig = { ...cfg.value }
+  for (const field of WINDOW_SHORTCUT_FIELDS) {
+    draft[field] = ''
+  }
+  for (const field of WINDOW_SHORTCUT_FIELDS) {
+    const candidate = SIZEUP_PRESET_SHORTCUTS[field]
+    const conflict = validateShortcutCandidate(field, candidate, draft, isWin)
+    if (conflict) {
+      shortcutError.value = conflict
+      return
+    }
+    draft[field] = candidate
+  }
+
+  for (const field of WINDOW_SHORTCUT_FIELDS) {
+    cfg.value[field] = draft[field]
+  }
+  void saveConfig()
+}
+
+function onClearAllWindowShortcuts() {
+  if (!cfg.value) return
+  recordingField.value = null
+  shortcutError.value = ''
+  for (const field of WINDOW_SHORTCUT_FIELDS) {
+    cfg.value[field] = ''
+  }
   void saveConfig()
 }
 
@@ -811,11 +887,12 @@ onUnmounted(() => {
   <div class="w-screen h-screen flex bg-neutral-50 dark:bg-neutral-900 text-neutral-900 dark:text-neutral-100 text-xs select-none">
     <!-- 左侧栏 + 常驻退出按钮 -->
     <aside class="w-40 p-3 flex flex-col justify-between border-r border-black/8 dark:border-white/10 bg-neutral-100/80 dark:bg-neutral-800/60">
-      <nav class="space-y-1">
+      <nav class="space-y-1 overflow-y-auto">
         <button
           v-for="t in [
             { id: 'general', label: '通用' },
             { id: 'phrases', label: '快捷短语' },
+            { id: 'winmgmt', label: '窗口管理' },
             { id: 'shortcuts', label: '快捷键' },
             { id: 'sync', label: '云同步' },
             { id: 'storage', label: '存储与清理' },
@@ -823,6 +900,7 @@ onUnmounted(() => {
             { id: 'about', label: '关于与更新' },
           ]"
           :key="t.id"
+          :data-testid="`settings-tab-${t.id}`"
           type="button"
           class="w-full px-3 py-2 rounded-lg text-left transition-colors flex items-center justify-between"
           :class="
@@ -860,7 +938,7 @@ onUnmounted(() => {
         {{ errorNotice }}
       </div>
       <div
-        v-if="shortcutError && activeTab !== 'shortcuts'"
+        v-if="shortcutError && activeTab !== 'shortcuts' && activeTab !== 'winmgmt'"
         class="px-3 py-1.5 rounded-lg bg-red-500/15 text-red-700 dark:text-red-300 flex items-center justify-between gap-2"
       >
         <span>{{ shortcutError }}</span>
@@ -1203,6 +1281,24 @@ onUnmounted(() => {
         :api="props.api"
         @notice="showNotice"
         @error="reportError"
+      />
+
+      <!-- 1c. 窗口管理 -->
+      <WindowMgmtSettingsPanel
+        v-if="activeTab === 'winmgmt'"
+        :cfg="cfg"
+        :is-win="isWin"
+        :ax-trusted="axTrusted"
+        :recording-field="recordingField"
+        :shortcut-error="shortcutError"
+        @toggle-enabled="onToggleWindowMgmtEnabled"
+        @update-center-size="onUpdateWindowCenterSize"
+        @toggle-record="toggleRecordShortcut"
+        @clear-shortcut="clearShortcut"
+        @apply-sizeup-preset="onApplySizeUpPreset"
+        @clear-all-shortcuts="onClearAllWindowShortcuts"
+        @request-ax="onRequestAccessibility"
+        @reset-ax="onResetPermissionAndRestart('Accessibility')"
       />
 
       <!-- 2. 快捷键 -->

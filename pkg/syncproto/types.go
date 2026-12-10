@@ -184,17 +184,30 @@ type ScratchNotePayload struct {
 
 // OSSpecificSettings 描述按操作系统（darwin / windows）隔离同步的快捷键与输入法配置。
 type OSSpecificSettings struct {
-	GlobalShortcut        string `json:"globalShortcut"`
-	QuickPhraseShortcut   string `json:"quickPhraseShortcut"`
-	ScratchpadShortcut    string `json:"scratchpadShortcut,omitempty"`
-	ScreenshotShortcut    string `json:"screenshotShortcut"`
-	ColorPickerShortcut   string `json:"colorPickerShortcut,omitempty"`
-	KeepAwakeShortcut     string `json:"keepAwakeShortcut"`
-	PlainPasteShortcut    string `json:"plainPasteShortcut"`
-	PrevTabShortcut       string `json:"prevTabShortcut"`
-	NextTabShortcut       string `json:"nextTabShortcut"`
-	ForcePopupInputSource bool   `json:"forcePopupInputSource"`
-	PopupInputSourceID    string `json:"popupInputSourceId"`
+	GlobalShortcut         string `json:"globalShortcut"`
+	QuickPhraseShortcut    string `json:"quickPhraseShortcut"`
+	ScratchpadShortcut     string `json:"scratchpadShortcut,omitempty"`
+	ScreenshotShortcut     string `json:"screenshotShortcut"`
+	ColorPickerShortcut    string `json:"colorPickerShortcut,omitempty"`
+	KeepAwakeShortcut      string `json:"keepAwakeShortcut"`
+	WinMinimizeAllShortcut string `json:"winMinimizeAllShortcut,omitempty"`
+	WinMaximizeShortcut    string `json:"winMaximizeShortcut,omitempty"`
+	WinCenterShortcut      string `json:"winCenterShortcut,omitempty"`
+	WinPrevMonitorShortcut string `json:"winPrevMonitorShortcut,omitempty"`
+	WinNextMonitorShortcut string `json:"winNextMonitorShortcut,omitempty"`
+	WinLeftHalfShortcut    string `json:"winLeftHalfShortcut,omitempty"`
+	WinRightHalfShortcut   string `json:"winRightHalfShortcut,omitempty"`
+	WinTopHalfShortcut     string `json:"winTopHalfShortcut,omitempty"`
+	WinBottomHalfShortcut  string `json:"winBottomHalfShortcut,omitempty"`
+	WinTopLeftShortcut     string `json:"winTopLeftShortcut,omitempty"`
+	WinTopRightShortcut    string `json:"winTopRightShortcut,omitempty"`
+	WinBottomLeftShortcut  string `json:"winBottomLeftShortcut,omitempty"`
+	WinBottomRightShortcut string `json:"winBottomRightShortcut,omitempty"`
+	PlainPasteShortcut     string `json:"plainPasteShortcut"`
+	PrevTabShortcut        string `json:"prevTabShortcut"`
+	NextTabShortcut        string `json:"nextTabShortcut"`
+	ForcePopupInputSource  bool   `json:"forcePopupInputSource"`
+	PopupInputSourceID     string `json:"popupInputSourceId"`
 }
 
 // CommonSyncedSettings 描述跨平台直接共享同步的通用偏好设置。
@@ -207,6 +220,9 @@ type CommonSyncedSettings struct {
 	ColorPickerFormat     string   `json:"colorPickerFormat,omitempty"`
 	KeepAwakeEnabled      bool     `json:"keepAwakeEnabled"`
 	KeepAwakeMode         string   `json:"keepAwakeMode"`
+	WindowMgmtEnabled     bool     `json:"windowMgmtEnabled,omitempty"`
+	WindowCenterWidthPct  int      `json:"windowCenterWidthPct,omitempty"`
+	WindowCenterHeightPct int      `json:"windowCenterHeightPct,omitempty"`
 	RetentionDays         int      `json:"retentionDays"`
 	MaxItems              int      `json:"maxItems"`
 	MaxBlobSizeMB         int      `json:"maxBlobSizeMB"`

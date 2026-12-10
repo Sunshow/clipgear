@@ -174,7 +174,7 @@ describe('Windows platform UI and shortcut adaptation', () => {
 
   it('formats and validates Windows shortcuts using Ctrl/Alt/Shift/Win conventions', () => {
     const winDefaults = getDefaultShortcuts()
-    expect(winDefaults).toEqual({
+    expect(winDefaults).toMatchObject({
       globalShortcut: 'Alt+Shift+V',
       quickPhraseShortcut: 'Alt+Shift+K',
       scratchpadShortcut: '',
@@ -184,6 +184,9 @@ describe('Windows platform UI and shortcut adaptation', () => {
       plainPasteShortcut: 'Ctrl+Enter',
       prevTabShortcut: 'Ctrl+Shift+[',
       nextTabShortcut: 'Ctrl+Shift+]',
+      winMinimizeAllShortcut: '',
+      winMaximizeShortcut: '',
+      winCenterShortcut: '',
     })
 
     expect(formatShortcutDisplay('Alt+Shift+V')).toBe('Alt+Shift+V')

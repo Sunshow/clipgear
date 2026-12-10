@@ -26,6 +26,8 @@ import type {
   SyncAuthInput,
   SyncStatus,
   UpdateStatus,
+  WindowAction,
+  WindowActionResult,
 } from '../types/models'
 
 const BINDING_PREFIX = 'clipgear/internal/app.ClipGearBinding.'
@@ -105,6 +107,7 @@ export interface BackendAPI {
   getKeepAwakeStatus?(): Promise<KeepAwakeStatus>
   setKeepAwake?(active: boolean): Promise<KeepAwakeStatus>
   toggleKeepAwake?(): Promise<KeepAwakeStatus>
+  triggerWindowAction?(action: WindowAction): Promise<WindowActionResult>
   showPhrasesPopup?(): Promise<void>
   hidePhrasesPopup?(): Promise<void>
   listPhraseGroups?(): Promise<PhraseGroup[]>
@@ -216,6 +219,7 @@ export const defaultBackendAPI: BackendAPI = {
   getKeepAwakeStatus: () => Call.ByName(BINDING_PREFIX + 'GetKeepAwakeStatus'),
   setKeepAwake: (active) => Call.ByName(BINDING_PREFIX + 'SetKeepAwake', active),
   toggleKeepAwake: () => Call.ByName(BINDING_PREFIX + 'ToggleKeepAwake'),
+  triggerWindowAction: (action) => Call.ByName(BINDING_PREFIX + 'TriggerWindowAction', action),
   showPhrasesPopup: () => Call.ByName(BINDING_PREFIX + 'ShowPhrasesPopup'),
   hidePhrasesPopup: () => Call.ByName(BINDING_PREFIX + 'HidePhrasesPopup'),
   listPhraseGroups: () => Call.ByName(BINDING_PREFIX + 'ListPhraseGroups'),

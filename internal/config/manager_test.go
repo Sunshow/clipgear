@@ -409,3 +409,61 @@ func TestSyncedSettingsExtractApplyAndOSIsolation(t *testing.T) {
 		t.Fatalf("expected local-only fields preserved, got %+v", winCfg)
 	}
 }
+
+func TestWindowMgmtConfigDefaultsNormalizationAndSync(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	raw := `{"windowMgmtEnabled":true,"windowCenterWidthPct":10,"windowCenterHeightPct":150,"winLeftHalfShortcut":"  Ctrl+Alt+Super+ArrowLeft  "}`
+	if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
+		t.Fatalf("WriteFile() error = %v", err)
+	}
+	mgr, err := config.NewFileManager(cfgPath)
+	if err != nil {
+		t.Fatalf("NewFileManager() error = %v", err)
+	}
+	got := mgr.Get()
+	if !got.WindowMgmtEnabled || got.WindowCenterWidthPct != 20 || got.WindowCenterHeightPct != 100 {
+		t.Fatalf("expected center percentages clamped to [20, 100], got %+v", got)
+	}
+	if got.WinLeftHalfShortcut != "Ctrl+Alt+Super+ArrowLeft" {
+		t.Fatalf("expected trimmed winLeftHalfShortcut, got %q", got.WinLeftHalfShortcut)
+	}
+
+	def := config.DefaultConfigForOS("darwin")
+	if def.WindowMgmtEnabled || def.WindowCenterWidthPct != 70 || def.WindowCenterHeightPct != 70 || def.WinMaximizeShortcut != "" {
+		t.Fatalf("unexpected window mgmt defaults: %+v", def)
+	}
+
+	def.WindowMgmtEnabled = true
+	def.WindowCenterWidthPct = 65
+	def.WindowCenterHeightPct = 75
+	def.WinMaximizeShortcut = "Ctrl+Alt+Super+M"
+	def.WinCenterShortcut = "Ctrl+Alt+Super+C"
+	def.WinMinimizeAllShortcut = "Ctrl+Alt+Super+D"
+
+	common, macOSPart := def.ExtractSyncedSettings("darwin")
+	if !common.WindowMgmtEnabled || common.WindowCenterWidthPct != 65 || common.WindowCenterHeightPct != 75 {
+		t.Fatalf("unexpected common synced window mgmt settings: %+v", common)
+	}
+	if macOSPart.WinMaximizeShortcut != "Ctrl+Alt+Super+M" || macOSPart.WinCenterShortcut != "Ctrl+Alt+Super+C" || macOSPart.WinMinimizeAllShortcut != "Ctrl+Alt+Super+D" {
+		t.Fatalf("unexpected darwin synced window mgmt shortcuts: %+v", macOSPart)
+	}
+
+	same := def
+	if !config.EqualSyncedSettingsForOS(def, same, "darwin") {
+		t.Fatal("expected EqualSyncedSettingsForOS=true for identical window mgmt config")
+	}
+	diffPct := def
+	diffPct.WindowCenterWidthPct = 80
+	if config.EqualSyncedSettingsForOS(def, diffPct, "darwin") {
+		t.Fatal("expected EqualSyncedSettingsForOS=false when WindowCenterWidthPct differs")
+	}
+
+	target := config.DefaultConfigForOS("darwin")
+	target.ApplySyncedSettings(syncproto.UserSettingsPayload{
+		Common: common,
+		ByOS:   map[string]syncproto.OSSpecificSettings{"darwin": macOSPart},
+	}, "darwin")
+	if !target.WindowMgmtEnabled || target.WindowCenterWidthPct != 65 || target.WindowCenterHeightPct != 75 || target.WinMaximizeShortcut != "Ctrl+Alt+Super+M" {
+		t.Fatalf("expected window mgmt synced settings applied, got %+v", target)
+	}
+}

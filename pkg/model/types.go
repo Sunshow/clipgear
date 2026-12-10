@@ -355,3 +355,37 @@ type ScratchNote struct {
 	CreatedAt int64  `json:"createdAt"`
 	UpdatedAt int64  `json:"updatedAt"`
 }
+
+type WindowAction string
+
+const (
+	WindowActionMinimizeAllToggle WindowAction = "minimize_all_toggle"
+	WindowActionMaximize          WindowAction = "maximize"
+	WindowActionCenter            WindowAction = "center"
+	WindowActionPrevMonitor       WindowAction = "prev_monitor"
+	WindowActionNextMonitor       WindowAction = "next_monitor"
+	WindowActionLeftHalf          WindowAction = "left_half"
+	WindowActionRightHalf         WindowAction = "right_half"
+	WindowActionTopHalf           WindowAction = "top_half"
+	WindowActionBottomHalf        WindowAction = "bottom_half"
+	WindowActionTopLeft           WindowAction = "top_left"
+	WindowActionTopRight          WindowAction = "top_right"
+	WindowActionBottomLeft        WindowAction = "bottom_left"
+	WindowActionBottomRight       WindowAction = "bottom_right"
+
+	DefaultWindowCenterWidthPct  = 70
+	DefaultWindowCenterHeightPct = 70
+	MinWindowCenterPct           = 20
+	MaxWindowCenterPct           = 100
+)
+
+type WindowActionOptions struct {
+	CenterWidthPct  int `json:"centerWidthPct"`
+	CenterHeightPct int `json:"centerHeightPct"`
+}
+
+type WindowActionResult struct {
+	Action         WindowAction `json:"action"`
+	MinimizedCount int          `json:"minimizedCount,omitempty"`
+	RestoredCount  int          `json:"restoredCount,omitempty"`
+}

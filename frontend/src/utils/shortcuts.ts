@@ -29,7 +29,7 @@ export function isPrimaryModifierOnly(
   return Boolean(e.metaKey) && !e.ctrlKey && !e.altKey && !e.shiftKey
 }
 
-export type ShortcutField =
+export type CoreShortcutField =
   | 'globalShortcut'
   | 'quickPhraseShortcut'
   | 'scratchpadShortcut'
@@ -39,6 +39,83 @@ export type ShortcutField =
   | 'plainPasteShortcut'
   | 'prevTabShortcut'
   | 'nextTabShortcut'
+
+export type WindowShortcutField =
+  | 'winMinimizeAllShortcut'
+  | 'winMaximizeShortcut'
+  | 'winCenterShortcut'
+  | 'winPrevMonitorShortcut'
+  | 'winNextMonitorShortcut'
+  | 'winLeftHalfShortcut'
+  | 'winRightHalfShortcut'
+  | 'winTopHalfShortcut'
+  | 'winBottomHalfShortcut'
+  | 'winTopLeftShortcut'
+  | 'winTopRightShortcut'
+  | 'winBottomLeftShortcut'
+  | 'winBottomRightShortcut'
+
+export type ShortcutField = CoreShortcutField | WindowShortcutField
+
+export const CORE_SHORTCUT_FIELDS: readonly CoreShortcutField[] = [
+  'globalShortcut',
+  'quickPhraseShortcut',
+  'scratchpadShortcut',
+  'screenshotShortcut',
+  'colorPickerShortcut',
+  'keepAwakeShortcut',
+  'plainPasteShortcut',
+  'prevTabShortcut',
+  'nextTabShortcut',
+]
+
+export const WINDOW_SHORTCUT_FIELDS: readonly WindowShortcutField[] = [
+  'winMinimizeAllShortcut',
+  'winMaximizeShortcut',
+  'winCenterShortcut',
+  'winPrevMonitorShortcut',
+  'winNextMonitorShortcut',
+  'winLeftHalfShortcut',
+  'winRightHalfShortcut',
+  'winTopHalfShortcut',
+  'winBottomHalfShortcut',
+  'winTopLeftShortcut',
+  'winTopRightShortcut',
+  'winBottomLeftShortcut',
+  'winBottomRightShortcut',
+]
+
+export const SIZEUP_PRESET_SHORTCUTS: Record<WindowShortcutField, string> = {
+  winMinimizeAllShortcut: 'Ctrl+Alt+Super+D',
+  winMaximizeShortcut: 'Ctrl+Alt+Super+M',
+  winCenterShortcut: 'Ctrl+Alt+Super+C',
+  winPrevMonitorShortcut: 'Ctrl+Alt+ArrowLeft',
+  winNextMonitorShortcut: 'Ctrl+Alt+ArrowRight',
+  winLeftHalfShortcut: 'Ctrl+Alt+Super+ArrowLeft',
+  winRightHalfShortcut: 'Ctrl+Alt+Super+ArrowRight',
+  winTopHalfShortcut: 'Ctrl+Alt+Super+ArrowUp',
+  winBottomHalfShortcut: 'Ctrl+Alt+Super+ArrowDown',
+  winTopLeftShortcut: 'Ctrl+Alt+Shift+ArrowLeft',
+  winTopRightShortcut: 'Ctrl+Alt+Shift+ArrowUp',
+  winBottomLeftShortcut: 'Ctrl+Alt+Shift+ArrowDown',
+  winBottomRightShortcut: 'Ctrl+Alt+Shift+ArrowRight',
+}
+
+const EMPTY_WINDOW_SHORTCUTS: Record<WindowShortcutField, string> = {
+  winMinimizeAllShortcut: '',
+  winMaximizeShortcut: '',
+  winCenterShortcut: '',
+  winPrevMonitorShortcut: '',
+  winNextMonitorShortcut: '',
+  winLeftHalfShortcut: '',
+  winRightHalfShortcut: '',
+  winTopHalfShortcut: '',
+  winBottomHalfShortcut: '',
+  winTopLeftShortcut: '',
+  winTopRightShortcut: '',
+  winBottomLeftShortcut: '',
+  winBottomRightShortcut: '',
+}
 
 export const DEFAULT_SHORTCUTS: Record<ShortcutField, string> = {
   globalShortcut: 'Shift+Super+V',
@@ -50,6 +127,7 @@ export const DEFAULT_SHORTCUTS: Record<ShortcutField, string> = {
   plainPasteShortcut: 'Super+Enter',
   prevTabShortcut: 'Shift+Super+[',
   nextTabShortcut: 'Shift+Super+]',
+  ...EMPTY_WINDOW_SHORTCUTS,
 }
 
 export const WINDOWS_DEFAULT_SHORTCUTS: Record<ShortcutField, string> = {
@@ -62,6 +140,7 @@ export const WINDOWS_DEFAULT_SHORTCUTS: Record<ShortcutField, string> = {
   plainPasteShortcut: 'Ctrl+Enter',
   prevTabShortcut: 'Ctrl+Shift+[',
   nextTabShortcut: 'Ctrl+Shift+]',
+  ...EMPTY_WINDOW_SHORTCUTS,
 }
 
 export function getDefaultShortcuts(
@@ -80,6 +159,19 @@ export const SHORTCUT_FIELD_LABELS: Record<ShortcutField, string> = {
   plainPasteShortcut: '纯文本粘贴',
   prevTabShortcut: '切换到左侧标签',
   nextTabShortcut: '切换到右侧标签',
+  winMinimizeAllShortcut: '最小化全部窗口 / 恢复',
+  winMaximizeShortcut: '最大化当前窗口',
+  winCenterShortcut: '居中当前窗口',
+  winPrevMonitorShortcut: '移至上一屏幕',
+  winNextMonitorShortcut: '移至下一屏幕',
+  winLeftHalfShortcut: '窗口左半屏',
+  winRightHalfShortcut: '窗口右半屏',
+  winTopHalfShortcut: '窗口上半屏',
+  winBottomHalfShortcut: '窗口下半屏',
+  winTopLeftShortcut: '窗口左上角',
+  winTopRightShortcut: '窗口右上角',
+  winBottomLeftShortcut: '窗口左下角',
+  winBottomRightShortcut: '窗口右下角',
 }
 
 const CODE_KEY_MAP: Record<string, string> = {
@@ -382,6 +474,21 @@ export function formatShortcutDisplay(
   return out
 }
 
+const POPUP_SCOPED_SHORTCUT_FIELDS: ReadonlySet<ShortcutField> = new Set([
+  'plainPasteShortcut',
+  'prevTabShortcut',
+  'nextTabShortcut',
+])
+
+const ALL_SHORTCUT_FIELDS: readonly ShortcutField[] = [
+  ...CORE_SHORTCUT_FIELDS,
+  ...WINDOW_SHORTCUT_FIELDS,
+]
+
+export function isWindowShortcutField(field: ShortcutField): field is WindowShortcutField {
+  return (WINDOW_SHORTCUT_FIELDS as readonly string[]).includes(field)
+}
+
 export function validateShortcutCandidate(
   field: ShortcutField,
   candidate: string,
@@ -399,32 +506,14 @@ export function validateShortcutCandidate(
     return `快捷键 ${formatShortcutDisplay(canonical, isWin)} 已被系统功能「${sysReserved}」保留`
   }
 
-  if (
-    field !== 'globalShortcut' &&
-    field !== 'quickPhraseShortcut' &&
-    field !== 'scratchpadShortcut' &&
-    field !== 'screenshotShortcut' &&
-    field !== 'colorPickerShortcut' &&
-    field !== 'keepAwakeShortcut'
-  ) {
+  if (POPUP_SCOPED_SHORTCUT_FIELDS.has(field)) {
     const popupReserved = popupMap[canonical]
     if (popupReserved) {
       return `快捷键 ${formatShortcutDisplay(canonical, isWin)} 已被弹窗内置功能「${popupReserved}」占用`
     }
   }
 
-  const allFields: ShortcutField[] = [
-    'globalShortcut',
-    'quickPhraseShortcut',
-    'scratchpadShortcut',
-    'screenshotShortcut',
-    'colorPickerShortcut',
-    'keepAwakeShortcut',
-    'plainPasteShortcut',
-    'prevTabShortcut',
-    'nextTabShortcut',
-  ]
-  for (const other of allFields) {
+  for (const other of ALL_SHORTCUT_FIELDS) {
     if (other === field) continue
     if (canonicalizeShortcut(currentCfg[other]) === canonical) {
       return `快捷键冲突：「${SHORTCUT_FIELD_LABELS[other]}」已使用 ${formatShortcutDisplay(canonical, isWin)}`
@@ -439,35 +528,13 @@ export function withDefaultShortcuts<T extends Partial<AppConfig>>(
   isWin: boolean = isWindowsPlatform(),
 ): T & Required<Pick<AppConfig, ShortcutField>> {
   const defaults = getDefaultShortcuts(isWin)
-  return {
-    ...raw,
-    globalShortcut:
-      raw.globalShortcut === undefined ? defaults.globalShortcut : raw.globalShortcut,
-    quickPhraseShortcut:
-      raw.quickPhraseShortcut === undefined
-        ? defaults.quickPhraseShortcut
-        : raw.quickPhraseShortcut,
-    scratchpadShortcut:
-      raw.scratchpadShortcut === undefined
-        ? defaults.scratchpadShortcut
-        : raw.scratchpadShortcut,
-    screenshotShortcut:
-      raw.screenshotShortcut === undefined ? defaults.screenshotShortcut : raw.screenshotShortcut,
-    colorPickerShortcut:
-      raw.colorPickerShortcut === undefined
-        ? defaults.colorPickerShortcut
-        : raw.colorPickerShortcut,
-    keepAwakeShortcut:
-      raw.keepAwakeShortcut === undefined ? defaults.keepAwakeShortcut : raw.keepAwakeShortcut,
-    plainPasteShortcut:
-      raw.plainPasteShortcut === undefined
-        ? defaults.plainPasteShortcut
-        : raw.plainPasteShortcut,
-    prevTabShortcut:
-      raw.prevTabShortcut === undefined ? defaults.prevTabShortcut : raw.prevTabShortcut,
-    nextTabShortcut:
-      raw.nextTabShortcut === undefined ? defaults.nextTabShortcut : raw.nextTabShortcut,
+  const merged: Record<string, unknown> = { ...raw }
+  for (const field of ALL_SHORTCUT_FIELDS) {
+    if (raw[field] === undefined) {
+      merged[field] = defaults[field]
+    }
   }
+  return merged as T & Required<Pick<AppConfig, ShortcutField>>
 }
 
 export function extractDigitSlotNum(e: KeyboardEvent): number | null {
