@@ -154,6 +154,8 @@ func IsTemporaryClipboardFilePath(p string) bool {
 		"/messagetemp/",
 		"/imagetemp/",
 		"/nt_temp/",
+		"/nt_data/pic/",
+		"/nt_data/emoji/",
 		"/filestorage/temp/",
 		"/com.apple.sharingd/",
 		"/clipgear/staged_files/",
@@ -163,6 +165,9 @@ func IsTemporaryClipboardFilePath(p string) bool {
 		}
 	}
 	for _, appKey := range []string{
+		"com.tencent.qq",
+		"tencent files",
+		"nt_qq",
 		"com.tencent.xinwechat",
 		"xwechat_files",
 		"uuremote",
@@ -173,6 +178,20 @@ func IsTemporaryClipboardFilePath(p string) bool {
 			(strings.Contains(norm, "/temp/") || strings.Contains(norm, "/cache/") || strings.Contains(norm, "/caches/")) {
 			return true
 		}
+	}
+	// IM 聊天图片缓存目录（严格排除 FileRecv / nt_data/File / FileStorage/File / msg/file 等真实接收文件目录）
+	if (strings.Contains(norm, "tencent files") || strings.Contains(norm, "com.tencent.qq")) &&
+		(strings.Contains(norm, "/image/c2c/") || strings.Contains(norm, "/image/group")) {
+		return true
+	}
+	if strings.Contains(norm, "/filestorage/msgattach/") &&
+		(strings.Contains(norm, "/image/") || strings.Contains(norm, "/thumb/")) {
+		return true
+	}
+	if (strings.Contains(norm, "com.tencent.xinwechat") || strings.Contains(norm, "xwechat_files")) &&
+		strings.Contains(norm, "/msg/attach/") &&
+		(strings.Contains(norm, "/img/") || strings.Contains(norm, "/image/")) {
+		return true
 	}
 	return false
 }

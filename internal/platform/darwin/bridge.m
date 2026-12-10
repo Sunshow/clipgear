@@ -76,12 +76,18 @@ CGPasteboardSnapshot cg_read_pasteboard(const char *self_marker_uti) {
 
             NSDictionary *urlOpts = @{NSPasteboardURLReadingFileURLsOnlyKey: @YES};
             NSArray<NSURL *> *urls = [pb readObjectsForClasses:@[[NSURL class]] options:urlOpts];
+            NSURL *singleFileURL = nil;
             if (urls && [urls count] > 0) {
                 out.file_paths = (char **)calloc([urls count], sizeof(char *));
                 size_t idx = 0;
                 for (NSURL *u in urls) {
                     if ([u isFileURL] && u.path) {
                         out.file_paths[idx++] = dup_nsstring(u.path);
+                        if (idx == 1) {
+                            singleFileURL = u;
+                        } else {
+                            singleFileURL = nil;
+                        }
                     }
                 }
                 out.file_count = idx;
@@ -92,10 +98,15 @@ CGPasteboardSnapshot cg_read_pasteboard(const char *self_marker_uti) {
                 @"public.html",
                 @"public.rtf",
                 @"public.png",
+                @"public.jpeg",
+                @"com.compuserve.gif",
+                @"org.webmproject.webp",
+                @"com.microsoft.bmp",
                 @"public.tiff"
             ];
-            out.formats = (CGFormatEntry *)calloc([wantedUTIs count], sizeof(CGFormatEntry));
+            out.formats = (CGFormatEntry *)calloc([wantedUTIs count] + 1, sizeof(CGFormatEntry));
             size_t fIdx = 0;
+            BOOL hasImageFormat = NO;
             for (NSString *uti in wantedUTIs) {
                 NSData *data = [pb dataForType:uti];
                 if (data && [data length] > 0) {
@@ -107,6 +118,72 @@ CGPasteboardSnapshot cg_read_pasteboard(const char *self_marker_uti) {
                         out.formats[fIdx].bytes = buf;
                         out.formats[fIdx].len = n;
                         fIdx++;
+                        if ([uti isEqualToString:@"public.png"] ||
+                            [uti isEqualToString:@"public.jpeg"] ||
+                            [uti isEqualToString:@"com.compuserve.gif"] ||
+                            [uti isEqualToString:@"org.webmproject.webp"] ||
+                            [uti isEqualToString:@"com.microsoft.bmp"] ||
+                            [uti isEqualToString:@"public.tiff"]) {
+                            hasImageFormat = YES;
+                        }
+                    }
+                }
+            }
+
+            // 兼容沙盒化 IM 客户端（如 QQ NT / 微信）仅向剪贴板写入容器内缓存图片 file:// URL 的场景：
+            // 仅当 NSPasteboard 主动附带安全作用域授权（startAccessingSecurityScopedResource == YES）时，
+            // 在释放 NSURL 前即时读取其授权图片字节，避免脱离 pasteboard 后因 macOS App Data TCC 限制无法二次打开容器文件。
+            if (!hasImageFormat && out.file_count == 1 && singleFileURL != nil && singleFileURL.path != nil) {
+                NSString *lowerPath = [singleFileURL.path lowercaseString];
+                BOOL isContainerImageCache =
+                    [lowerPath containsString:@"/library/containers/"] &&
+                    ([lowerPath containsString:@"/nt_data/pic/"] ||
+                     [lowerPath containsString:@"/nt_data/emoji/"] ||
+                     [lowerPath containsString:@"/nt_temp/"] ||
+                     [lowerPath containsString:@"/temp/"] ||
+                     [lowerPath containsString:@"/cache/"] ||
+                     [lowerPath containsString:@"/caches/"] ||
+                     [lowerPath containsString:@"/msg/attach/"]);
+                NSString *inferredUTI = nil;
+                if (isContainerImageCache) {
+                    NSString *ext = [[lowerPath pathExtension] lowercaseString];
+                    if ([ext isEqualToString:@"png"]) {
+                        inferredUTI = @"public.png";
+                    } else if ([ext isEqualToString:@"jpg"] || [ext isEqualToString:@"jpeg"]) {
+                        inferredUTI = @"public.jpeg";
+                    } else if ([ext isEqualToString:@"gif"]) {
+                        inferredUTI = @"com.compuserve.gif";
+                    } else if ([ext isEqualToString:@"webp"]) {
+                        inferredUTI = @"org.webmproject.webp";
+                    } else if ([ext isEqualToString:@"bmp"]) {
+                        inferredUTI = @"com.microsoft.bmp";
+                    } else if ([ext isEqualToString:@"tif"] || [ext isEqualToString:@"tiff"]) {
+                        inferredUTI = @"public.tiff";
+                    }
+                }
+                if (inferredUTI != nil && [singleFileURL startAccessingSecurityScopedResource]) {
+                    @try {
+                        NSNumber *isRegular = nil;
+                        NSNumber *fileSize = nil;
+                        [singleFileURL getResourceValue:&isRegular forKey:NSURLIsRegularFileKey error:nil];
+                        [singleFileURL getResourceValue:&fileSize forKey:NSURLFileSizeKey error:nil];
+                        unsigned long long sz = fileSize ? [fileSize unsignedLongLongValue] : 0;
+                        if (isRegular && [isRegular boolValue] && sz > 0 && sz <= (50ULL * 1024ULL * 1024ULL)) {
+                            NSData *data = [NSData dataWithContentsOfURL:singleFileURL options:0 error:nil];
+                            if (data && [data length] > 0 && [data length] <= (50ULL * 1024ULL * 1024ULL)) {
+                                size_t n = (size_t)[data length];
+                                unsigned char *buf = (unsigned char *)malloc(n);
+                                if (buf) {
+                                    memcpy(buf, [data bytes], n);
+                                    out.formats[fIdx].uti = dup_nsstring(inferredUTI);
+                                    out.formats[fIdx].bytes = buf;
+                                    out.formats[fIdx].len = n;
+                                    fIdx++;
+                                }
+                            }
+                        }
+                    } @finally {
+                        [singleFileURL stopAccessingSecurityScopedResource];
                     }
                 }
             }

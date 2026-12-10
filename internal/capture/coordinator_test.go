@@ -411,6 +411,60 @@ func TestClassifySnapshotWithSource_DistinguishesImageCopyWithTempFileFromFinder
 	if !ok || resFinder.PrimaryType != model.TypeFile || resFinder.PreviewMeta["firstName"] != "banner.png" {
 		t.Fatalf("expected Finder file copy to remain TypeFile, got ok=%v %+v", ok, resFinder)
 	}
+
+	// 3. macOS QQ NT 复制聊天图片：同时携带 nt_data/Pic 路径、public.tiff 以及文件名纯文本兜底 -> 归一为 TypeImage
+	qqPicPath := "/Users/sunshow/Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ/nt_qq_d5ba61483ee369a3c6432aec3fa569e8/nt_data/Pic/2026-12/Ori/fa580bcabb4a169c3758f4982abf192d.png"
+	qqApp := platform.AppInfo{BundleID: "com.tencent.qq", Name: "QQ"}
+	qqTiffSnap := platform.RawSnapshot{
+		FileURLs: []string{qqPicPath},
+		Formats: []platform.FormatData{
+			{UTI: "public.tiff", Bytes: []byte("qq-tiff-bitmap")},
+			{UTI: "public.utf8-plain-text", Bytes: []byte("QQ_1796885736842.png")},
+			{UTI: "public.html", Bytes: []byte(`<img src="file://` + qqPicPath + `">`)},
+		},
+	}
+	resQQ, ok, _ := capture.ClassifySnapshotWithSource(qqTiffSnap, qqApp, 50*1024*1024, 5*1024*1024)
+	if !ok || resQQ.PrimaryType != model.TypeImage || string(resQQ.RawImageBytes) != "qq-tiff-bitmap" {
+		t.Fatalf("expected QQ NT chat image with nt_data/Pic + TIFF + filename text classified as TypeImage, got ok=%v %+v", ok, resQQ)
+	}
+
+	// 4. QQ 复制携带 public.jpeg 位图与路径 -> 归一为 TypeImage
+	qqJpegSnap := platform.RawSnapshot{
+		FileURLs: []string{qqPicPath},
+		Formats: []platform.FormatData{
+			{UTI: "public.jpeg", Bytes: []byte("qq-jpeg-bitmap")},
+			{UTI: "public.utf8-plain-text", Bytes: []byte("fa580bcabb4a169c3758f4982abf192d.png")},
+		},
+	}
+	resQQJpeg, ok, _ := capture.ClassifySnapshotWithSource(qqJpegSnap, qqApp, 50*1024*1024, 5*1024*1024)
+	if !ok || resQQJpeg.PrimaryType != model.TypeImage || string(resQQJpeg.RawImageBytes) != "qq-jpeg-bitmap" {
+		t.Fatalf("expected QQ NT chat image with public.jpeg classified as TypeImage, got ok=%v %+v", ok, resQQJpeg)
+	}
+
+	// 5. QQ 接收文件目录（nt_data/File）下仅带图标 TIFF 时，保留为 TypeFile
+	qqReceivedFileSnap := platform.RawSnapshot{
+		FileURLs: []string{"/Users/sunshow/Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ/nt_qq_1/nt_data/File/2026-12/design.png"},
+		Formats: []platform.FormatData{
+			{UTI: "public.tiff", Bytes: []byte("file-icon-tiff")},
+		},
+	}
+	resQQFile, ok, _ := capture.ClassifySnapshotWithSource(qqReceivedFileSnap, qqApp, 50*1024*1024, 5*1024*1024)
+	if !ok || resQQFile.PrimaryType != model.TypeFile {
+		t.Fatalf("expected QQ received file under nt_data/File to remain TypeFile, got ok=%v %+v", ok, resQQFile)
+	}
+
+	// 6. QQ 聊天图片夹带真实用户文本时，不盲目丢弃文本强转为纯图片
+	qqMixedSnap := platform.RawSnapshot{
+		FileURLs: []string{qqPicPath},
+		Formats: []platform.FormatData{
+			{UTI: "public.tiff", Bytes: []byte("qq-tiff-bitmap")},
+			{UTI: "public.utf8-plain-text", Bytes: []byte("请看这张截图里的报错")},
+		},
+	}
+	resQQMixed, ok, _ := capture.ClassifySnapshotWithSource(qqMixedSnap, qqApp, 50*1024*1024, 5*1024*1024)
+	if !ok || resQQMixed.PrimaryType != model.TypeFile {
+		t.Fatalf("expected QQ snapshot with real user text not blindly promoted to TypeImage, got ok=%v %+v", ok, resQQMixed)
+	}
 }
 
 func TestCoordinator_FlushNowTriggersImmediatePollAndDrainsSnapshot(t *testing.T) {

@@ -15,6 +15,7 @@ import (
 	_ "image/png"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -282,7 +283,8 @@ func (s *DefaultService) Ingest(ctx context.Context, p capture.IngestPayload) er
 				maxImgBytes = 50 * 1024 * 1024
 			}
 			if fileStatInfos[0].size <= maxImgBytes {
-				if candList, _, okRead := readRegularFilesWithinLimit(normFiles[:1], maxImgBytes); okRead && len(candList) == 1 {
+				candList, _, readErr := readRegularFilesWithinLimit(normFiles[:1], maxImgBytes)
+				if readErr == nil && len(candList) == 1 {
 					if isValidRasterImageBytes(candList[0]) {
 						p.PrimaryType = model.TypeImage
 						p.RawImageBytes = candList[0]
@@ -293,6 +295,9 @@ func (s *DefaultService) Ingest(ctx context.Context, p capture.IngestPayload) er
 						sum := sha256.Sum256(candList[0])
 						singleFileRawSHA256 = hex.EncodeToString(sum[:])
 					}
+				} else if errors.Is(readErr, os.ErrPermission) {
+					slog.Warn("cannot read temporary clipboard image file due to permission restriction",
+						"sourceApp", p.SourceApp.BundleID, "path", normFiles[0], "err", readErr)
 				}
 			}
 		}
@@ -327,8 +332,10 @@ func (s *DefaultService) Ingest(ctx context.Context, p capture.IngestPayload) er
 			maxSyncBytes := int64(cfg.MaxFileSyncSizeMB) * 1024 * 1024
 			if statTotalBytes <= maxSyncBytes {
 				var actualTotal int64
-				fileDataList, actualTotal, readSyncedFilesOK = readRegularFilesWithinLimit(normFiles, maxSyncBytes)
-				if readSyncedFilesOK {
+				var readErr error
+				fileDataList, actualTotal, readErr = readRegularFilesWithinLimit(normFiles, maxSyncBytes)
+				if readErr == nil {
+					readSyncedFilesOK = true
 					statTotalBytes = actualTotal
 				}
 			}
@@ -646,9 +653,9 @@ func statWithTimeout(path string, timeout time.Duration) (exists bool, isDir boo
 	}
 }
 
-func readRegularFilesWithinLimit(paths []string, maxTotalBytes int64) ([][]byte, int64, bool) {
+func readRegularFilesWithinLimit(paths []string, maxTotalBytes int64) ([][]byte, int64, error) {
 	if maxTotalBytes <= 0 || len(paths) == 0 {
-		return nil, 0, false
+		return nil, 0, errors.New("invalid read limit or empty paths")
 	}
 	out := make([][]byte, 0, len(paths))
 	remaining := maxTotalBytes
@@ -656,23 +663,29 @@ func readRegularFilesWithinLimit(paths []string, maxTotalBytes int64) ([][]byte,
 	for _, p := range paths {
 		f, err := os.Open(p)
 		if err != nil {
-			return nil, 0, false
+			return nil, 0, err
 		}
 		st, statErr := f.Stat()
 		if statErr != nil || !st.Mode().IsRegular() || st.Size() > remaining {
 			_ = f.Close()
-			return nil, 0, false
+			if statErr != nil {
+				return nil, 0, statErr
+			}
+			return nil, 0, errors.New("file is not regular or exceeds size limit")
 		}
 		data, readErr := io.ReadAll(io.LimitReader(f, remaining+1))
 		_ = f.Close()
-		if readErr != nil || int64(len(data)) > remaining {
-			return nil, 0, false
+		if readErr != nil {
+			return nil, 0, readErr
+		}
+		if int64(len(data)) > remaining {
+			return nil, 0, errors.New("file exceeds remaining size limit")
 		}
 		out = append(out, data)
 		total += int64(len(data))
 		remaining -= int64(len(data))
 	}
-	return out, total, true
+	return out, total, nil
 }
 
 func (s *DefaultService) isSyncedFileFormatCached(sf model.SyncedFileMeta, formatByUTI map[string]store.FormatRecord) bool {

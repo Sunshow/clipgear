@@ -1101,7 +1101,57 @@ func TestHistoryService_PromotesTempClipboardImages_DedupsReencodedPixels_AndSup
 		t.Fatalf("expected Finder PNG copy preserved as TypeFile, got %+v", filesRes2.Items)
 	}
 
-	// 5. 验证 AutoRelay 登记 relay 指纹后，第三方远控软件剥离 self-write 回写相同内容被直接拦截
+	// 5. 验证 QQ NT 仅提供 nt_data/Pic 缓存路径（无原生位图格式）时，可读图片文件自动升级为 TypeImage；
+	//    而非图片文件（或由 Finder 复制）严格保持 TypeFile
+	img3 := image.NewNRGBA(image.Rect(0, 0, 18, 18))
+	img3.SetNRGBA(4, 4, color.NRGBA{R: 15, G: 210, B: 110, A: 255})
+	var png3 bytes.Buffer
+	_ = png.Encode(&png3, img3)
+
+	qqPicDir := filepath.Join(tmp, "nt_qq_test", "nt_data", "Pic", "2026-12", "Ori")
+	if err := os.MkdirAll(qqPicDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll(qqPicDir) error = %v", err)
+	}
+	qqPicFile := filepath.Join(qqPicDir, "fa580bcabb4a169c3758f4982abf192d.png")
+	if err := os.WriteFile(qqPicFile, png3.Bytes(), 0o644); err != nil {
+		t.Fatalf("WriteFile(qqPicFile) error = %v", err)
+	}
+	qqApp := platform.AppInfo{BundleID: "com.tencent.qq", Name: "QQ"}
+	if err := svc.Ingest(ctx, capture.IngestPayload{
+		PrimaryType: model.TypeFile,
+		FileURLs:    []string{qqPicFile},
+		PreviewMeta: map[string]any{},
+		SourceApp:   qqApp,
+	}); err != nil {
+		t.Fatalf("Ingest QQ nt_data/Pic file error = %v", err)
+	}
+	imgsRes3, _ := svc.ListItems(ctx, model.ListQuery{Filter: model.FilterImage, Limit: 10})
+	if len(imgsRes3.Items) != 3 {
+		t.Fatalf("expected 3 TypeImage items after QQ nt_data/Pic promotion, got %d", len(imgsRes3.Items))
+	}
+
+	qqRecvDir := filepath.Join(tmp, "nt_qq_test", "nt_data", "File", "2026-12")
+	if err := os.MkdirAll(qqRecvDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll(qqRecvDir) error = %v", err)
+	}
+	qqRecvDoc := filepath.Join(qqRecvDir, "received-note.txt")
+	if err := os.WriteFile(qqRecvDoc, []byte("plain document content"), 0o644); err != nil {
+		t.Fatalf("WriteFile(qqRecvDoc) error = %v", err)
+	}
+	if err := svc.Ingest(ctx, capture.IngestPayload{
+		PrimaryType: model.TypeFile,
+		FileURLs:    []string{qqRecvDoc},
+		PreviewMeta: map[string]any{},
+		SourceApp:   qqApp,
+	}); err != nil {
+		t.Fatalf("Ingest QQ nt_data/File doc error = %v", err)
+	}
+	filesRes3, _ := svc.ListItems(ctx, model.ListQuery{Filter: model.FilterFile, Limit: 10})
+	if len(filesRes3.Items) != 2 || !strings.Contains(filesRes3.Items[0].PreviewMeta, `"firstName":"received-note.txt"`) {
+		t.Fatalf("expected QQ non-image file preserved as TypeFile, got %+v", filesRes3.Items)
+	}
+
+	// 6. 验证 AutoRelay 登记 relay 指纹后，第三方远控软件剥离 self-write 回写相同内容被直接拦截
 	st.RecordClipboardEcho([]string{"relay:" + model.HashText("relayed-from-other-device")}, 5*time.Second)
 	if err := svc.Ingest(ctx, capture.IngestPayload{
 		PrimaryType: model.TypeText,

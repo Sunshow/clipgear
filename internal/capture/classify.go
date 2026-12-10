@@ -197,6 +197,49 @@ func extractRTFColors(rtfBytes []byte) map[string]any {
 	return meta
 }
 
+func crossPlatformBaseName(raw string) string {
+	s := strings.TrimRight(strings.TrimSpace(raw), `/\`)
+	if s == "" {
+		return ""
+	}
+	if idx := strings.LastIndexAny(s, `/\`); idx >= 0 {
+		s = s[idx+1:]
+	}
+	return s
+}
+
+func isFileURLFallbackPlainText(plainText string, filePath string, isTempPath bool) bool {
+	trimmed := strings.TrimSpace(plainText)
+	if trimmed == "" {
+		return true
+	}
+	if strings.ContainsAny(trimmed, "\r\n") {
+		return false
+	}
+	base := crossPlatformBaseName(filePath)
+	if base != "" && strings.EqualFold(trimmed, base) {
+		return true
+	}
+	if strings.EqualFold(trimmed, filePath) {
+		return true
+	}
+	if ext := filepath.Ext(base); ext != "" && strings.EqualFold(trimmed, strings.TrimSuffix(base, ext)) {
+		return true
+	}
+	if strings.HasPrefix(strings.ToLower(trimmed), "file://") {
+		if u, err := url.Parse(trimmed); err == nil && u.Path != "" {
+			if strings.EqualFold(u.Path, filePath) || strings.EqualFold(strings.TrimPrefix(u.Path, "/"), filePath) {
+				return true
+			}
+		}
+	}
+	// QQ NT 等聊天客户端复制缓存图片时，可能额外写入合成图片文件名（如 QQ_1792375700752.png）作为纯文本兜底
+	if isTempPath && !strings.ContainsAny(trimmed, " \t/\\") && model.HasImageFileExtension(trimmed) {
+		return true
+	}
+	return false
+}
+
 // ClassifySnapshot 执行纯内存分类，绝不触发任何磁盘 I/O
 func ClassifySnapshot(snap platform.RawSnapshot, maxBlobBytes int64, maxTextBytes int64) (payload IngestPayload, ok bool, droppedOversize bool) {
 	return ClassifySnapshotWithSource(snap, platform.AppInfo{}, maxBlobBytes, maxTextBytes)
@@ -212,7 +255,8 @@ func ClassifySnapshotWithSource(
 	var plainText string
 	var hasPlain bool
 	var sawNonEmptyRawText bool
-	var pngBytes []byte
+	var directImgBytes []byte
+	var directImgPriority int
 	var tiffBytes []byte
 	var extraFormats []platform.FormatData
 	var htmlBytes, rtfBytes []byte
@@ -236,7 +280,19 @@ func ClassifySnapshotWithSource(
 			}
 		case "public.png":
 			if int64(len(f.Bytes)) <= maxBlobBytes {
-				pngBytes = f.Bytes
+				if directImgPriority < 2 {
+					directImgBytes = f.Bytes
+					directImgPriority = 2
+				}
+			} else {
+				oversized = true
+			}
+		case "public.jpeg", "com.compuserve.gif", "org.webmproject.webp", "com.microsoft.bmp":
+			if int64(len(f.Bytes)) <= maxBlobBytes {
+				if directImgPriority < 1 {
+					directImgBytes = f.Bytes
+					directImgPriority = 1
+				}
 			} else {
 				oversized = true
 			}
@@ -265,7 +321,7 @@ func ClassifySnapshotWithSource(
 		}
 	}
 
-	imgBytes := pngBytes
+	imgBytes := directImgBytes
 	if len(imgBytes) == 0 {
 		imgBytes = tiffBytes
 	}
@@ -284,23 +340,26 @@ func ClassifySnapshotWithSource(
 		normFiles := model.NormalizeFilePaths(filtered)
 		if len(normFiles) > 0 {
 			first := normFiles[0]
-			// 非文件管理器下复制单张图片时，许多应用（微信/QQ/Telegram/Electron/通用剪贴板）会同时写入原生图片位图与临时文件路径，
-			// 且不会像 Finder 那样写入文件名纯文本：此时直接按纯图片采集，避免把临时缓存文件误录为 TypeFile。
-			if len(normFiles) == 1 && !sawNonEmptyRawText && !model.IsFileManagerApp(srcApp.BundleID, srcApp.Name) {
+			// 非文件管理器下复制单张图片时，许多应用（微信/QQ/Telegram/Electron/通用剪贴板）会同时写入原生图片位图与缓存/临时文件路径，
+			// 部分客户端（如 macOS QQ NT）还会附带文件名纯文本兜底：此时直接按纯图片采集，避免把缓存图片误录为 TypeFile。
+			if len(normFiles) == 1 && !model.IsFileManagerApp(srcApp.BundleID, srcApp.Name) {
 				isTempPath := model.IsTemporaryClipboardFilePath(first)
-				if len(pngBytes) > 0 && (isTempPath || model.HasImageFileExtension(first)) {
-					return IngestPayload{
-						PrimaryType:   model.TypeImage,
-						RawImageBytes: pngBytes,
-						PreviewMeta:   map[string]any{},
-					}, true, oversized
-				}
-				if len(tiffBytes) > 0 && isTempPath {
-					return IngestPayload{
-						PrimaryType:   model.TypeImage,
-						RawImageBytes: tiffBytes,
-						PreviewMeta:   map[string]any{},
-					}, true, oversized
+				allowPlainText := !sawNonEmptyRawText || (hasPlain && isFileURLFallbackPlainText(plainText, first, isTempPath))
+				if allowPlainText {
+					if len(directImgBytes) > 0 && (isTempPath || model.HasImageFileExtension(first)) {
+						return IngestPayload{
+							PrimaryType:   model.TypeImage,
+							RawImageBytes: directImgBytes,
+							PreviewMeta:   map[string]any{},
+						}, true, oversized
+					}
+					if len(tiffBytes) > 0 && isTempPath {
+						return IngestPayload{
+							PrimaryType:   model.TypeImage,
+							RawImageBytes: tiffBytes,
+							PreviewMeta:   map[string]any{},
+						}, true, oversized
+					}
 				}
 			}
 

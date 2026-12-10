@@ -185,6 +185,11 @@ func TestTemporaryClipboardFileAndPixelHashHelpers(t *testing.T) {
 		"/private/var/folders/9v/xx/T/shot.png",
 		`C:\Users\demo\AppData\Local\Temp\clip.png`,
 		`C:\Users\demo\Documents\WeChat Files\wxid_1\FileStorage\MessageTemp\abc.jpg`,
+		`C:\Users\demo\Documents\WeChat Files\wxid_1\FileStorage\MsgAttach\a1b2\Image\2026-12\pic.jpg`,
+		"/Users/demo/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/u1/msg/attach/a1/Img/pic.png",
+		"/Users/sunshow/Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ/nt_qq_d5ba61483ee369a3c6432aec3fa569e8/nt_data/Pic/2026-12/Ori/fa580bcabb4a169c3758f4982abf192d.png",
+		`C:\Users\demo\Documents\Tencent Files\10001\nt_qq\nt_data\Pic\2026-12\Ori\fa580bcabb4a169c3758f4982abf192d.png`,
+		"/Users/sunshow/Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ/nt_qq_1/nt_data/Emoji/abc.gif",
 		"/Users/demo/Library/Application Support/ClipGear/staged_files/item1/photo.png",
 	}
 	for _, p := range tempPaths {
@@ -197,6 +202,9 @@ func TestTemporaryClipboardFileAndPixelHashHelpers(t *testing.T) {
 		"/Users/demo/Projects/clipgear/logo.png",
 		`D:\Assets\20261205_banner.png`,
 		`C:\Users\demo\Documents\WeChat Files\wxid_1\FileStorage\File\2026-12\design.png`,
+		"/Users/demo/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/u1/msg/file/2026-12/design.png",
+		"/Users/sunshow/Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ/nt_qq_1/nt_data/File/2026-12/design.png",
+		`C:\Users\demo\Documents\Tencent Files\10001\FileRecv\design.png`,
 	}
 	for _, p := range normalPaths {
 		if model.IsTemporaryClipboardFilePath(p) {
