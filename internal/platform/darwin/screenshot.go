@@ -30,25 +30,7 @@ func (a *Adapter) RequestScreenCapturePermission() bool {
 	if C.cg_is_screen_capture_trusted() != 0 {
 		return true
 	}
-
-	var cID *C.char
-	var cPath *C.char
-	C.cg_current_app_bundle(&cID, &cPath)
-	if cID != nil {
-		defer C.free(unsafe.Pointer(cID))
-	}
-	if cPath != nil {
-		defer C.free(unsafe.Pointer(cPath))
-	}
-	bundlePath := strings.TrimSpace(C.GoString(cPath))
-	if bundlePath != "" {
-		if _, err := os.Stat(lsregisterBin); err == nil {
-			ctxLS, cancelLS := context.WithTimeout(context.Background(), 2*time.Second)
-			_ = exec.CommandContext(ctxLS, lsregisterBin, "-f", bundlePath).Run()
-			cancelLS()
-		}
-	}
-
+	refreshCurrentBundleLaunchServices()
 	return C.cg_request_screen_capture_permission() != 0
 }
 

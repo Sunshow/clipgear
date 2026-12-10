@@ -43,3 +43,10 @@ func spawnDetachedRelaunch() error {
 	go func() { _ = cmd.Wait() }()
 	return nil
 }
+
+func spawnDetachedPermissionResetAndRelaunch(service string) error {
+	if _, err := validateTCCResetService(service); err != nil {
+		return err
+	}
+	return spawnDetachedRelaunch()
+}

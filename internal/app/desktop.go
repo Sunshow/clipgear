@@ -1079,7 +1079,49 @@ func (d *DesktopApp) setupInitialShortcut() {
 				})
 			}
 		}
+		if reqSvc := parseReopenSettingsRequestArg(os.Args[1:]); reqSvc != "" {
+			d.handlePostResetPermissionRequest(reqSvc)
+		}
 	})
+}
+
+func validateTCCResetService(service string) (string, error) {
+	switch strings.TrimSpace(service) {
+	case "Accessibility":
+		return "Accessibility", nil
+	case "ScreenCapture":
+		return "ScreenCapture", nil
+	default:
+		return "", errors.New("不支持的权限重置类型")
+	}
+}
+
+func parseReopenSettingsRequestArg(args []string) string {
+	const prefix = "--reopen-settings-request="
+	for _, arg := range args {
+		if strings.HasPrefix(arg, prefix) {
+			if svc, err := validateTCCResetService(strings.TrimPrefix(arg, prefix)); err == nil {
+				return svc
+			}
+		}
+	}
+	return ""
+}
+
+func (d *DesktopApp) handlePostResetPermissionRequest(service string) {
+	// 在刚重启的全新进程（尚未执行过任何 Preflight 缓存）中直接发起原生授权申请，
+	// 确保 macOS 正常弹出授权提示并将新签名的 ClipGear 自动写入系统设置权限列表。
+	switch service {
+	case "ScreenCapture":
+		if d.screenshotMgr != nil {
+			_ = d.screenshotMgr.RequestPermission()
+		}
+	case "Accessibility":
+		if d.winInt != nil && !d.winInt.IsAccessibilityTrusted(true) {
+			_ = d.winInt.OpenAccessibilitySettings()
+		}
+	}
+	d.OpenSettingsTab("general")
 }
 
 func (d *DesktopApp) ToggleKeepAwakeFromShortcut() {
@@ -1599,6 +1641,18 @@ func (d *DesktopApp) StartColorPicker(fromUI bool) {
 
 func (d *DesktopApp) RestartApp() error {
 	if err := spawnDetachedRelaunch(); err != nil {
+		return err
+	}
+	d.Quit()
+	return nil
+}
+
+func (d *DesktopApp) ResetPermissionAndRestart(service string) error {
+	cleanSvc, err := validateTCCResetService(service)
+	if err != nil {
+		return err
+	}
+	if err := spawnDetachedPermissionResetAndRelaunch(cleanSvc); err != nil {
 		return err
 	}
 	d.Quit()

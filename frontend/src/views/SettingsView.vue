@@ -484,6 +484,15 @@ async function onRestartApp() {
   }
 }
 
+async function onResetPermissionAndRestart(service: 'Accessibility' | 'ScreenCapture') {
+  if (!props.api.resetPermissionAndRestart) return
+  try {
+    await props.api.resetPermissionAndRestart(service)
+  } catch (err) {
+    reportError(err)
+  }
+}
+
 const hasSavedMissingInputSource = computed(() => {
   const curId = cfg.value?.popupInputSourceId
   if (!curId) return false
@@ -952,7 +961,7 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <div class="p-3 rounded-xl border border-black/10 dark:border-white/10 flex items-center justify-between">
+        <div class="p-3 rounded-xl border border-black/10 dark:border-white/10 flex items-center justify-between gap-3">
           <div>
             <div class="font-medium">{{ isWin ? '自动粘贴（系统输入模拟）' : '自动粘贴（辅助功能权限）' }}</div>
             <div class="text-neutral-500 mt-0.5">
@@ -963,11 +972,22 @@ onUnmounted(() => {
                 {{ axTrusted ? '已授权：支持自动发送 ⌘V 粘贴' : '未授权：当前仅写回剪贴板，需手动 ⌘V' }}
               </template>
             </div>
+            <div v-if="!isWin && !axTrusted" class="text-[11px] text-neutral-400 mt-1">
+              更换签名升级后已勾选仍不生效？
+              <button
+                type="button"
+                data-testid="reset-ax-permission-btn"
+                class="text-blue-600 dark:text-blue-400 hover:underline"
+                @click="onResetPermissionAndRestart('Accessibility')"
+              >
+                重置旧授权记录并重启
+              </button>
+            </div>
           </div>
           <button
             v-if="!isWin && !axTrusted"
             type="button"
-            class="px-3 py-1.5 rounded-lg bg-blue-600 text-white"
+            class="px-3 py-1.5 rounded-lg bg-blue-600 text-white shrink-0"
             @click="onRequestAccessibility"
           >
             前往系统设置授权
@@ -1007,11 +1027,23 @@ onUnmounted(() => {
                 {{ scTrusted ? '屏幕录制权限已就绪' : '需要屏幕录制权限' }}
               </div>
               <div class="text-[11px] text-neutral-500 mt-0.5">
-                {{
-                  scTrusted
-                    ? '已支持全屏、区域框选及无遮挡独立窗体图层捕获'
-                    : '请点击右侧「前往授权」跳转勾选（覆盖升级后点击可自动刷新旧授权记录），勾选后重启生效'
-                }}
+                <template v-if="scTrusted">
+                  已支持全屏、区域框选及无遮挡独立窗体图层捕获
+                </template>
+                <template v-else>
+                  macOS 首次勾选「屏幕录制」授权后，需重启 ClipGear 方可生效。
+                  <span class="text-neutral-400">
+                    已勾选仍无效？
+                    <button
+                      type="button"
+                      data-testid="reset-sc-permission-btn"
+                      class="text-blue-600 dark:text-blue-400 hover:underline"
+                      @click="onResetPermissionAndRestart('ScreenCapture')"
+                    >
+                      重置旧授权记录并重启
+                    </button>
+                  </span>
+                </template>
               </div>
             </div>
             <div v-if="!scTrusted" class="flex items-center gap-1.5 shrink-0">
@@ -1086,11 +1118,23 @@ onUnmounted(() => {
                 {{ scTrusted ? '屏幕录制权限已就绪' : '需要屏幕录制权限' }}
               </div>
               <div class="text-[11px] text-neutral-500 mt-0.5">
-                {{
-                  scTrusted
-                    ? '已支持读取屏幕像素色值与放大镜实时预览'
-                    : '请点击右侧「前往授权」跳转勾选（覆盖升级后点击可自动刷新旧授权记录），勾选后重启生效'
-                }}
+                <template v-if="scTrusted">
+                  已支持读取屏幕像素色值与放大镜实时预览
+                </template>
+                <template v-else>
+                  macOS 首次勾选「屏幕录制」授权后，需重启 ClipGear 方可生效。
+                  <span class="text-neutral-400">
+                    已勾选仍无效？
+                    <button
+                      type="button"
+                      data-testid="reset-cp-permission-btn"
+                      class="text-blue-600 dark:text-blue-400 hover:underline"
+                      @click="onResetPermissionAndRestart('ScreenCapture')"
+                    >
+                      重置旧授权记录并重启
+                    </button>
+                  </span>
+                </template>
               </div>
             </div>
             <div v-if="!scTrusted" class="flex items-center gap-1.5 shrink-0">

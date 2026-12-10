@@ -215,8 +215,9 @@ type mockWinCtrl struct {
 	rebindScratchErr error
 	saveFilePath     string
 	selectDirPath    string
-	saveDialogErr    error
-	lastDefaultFile  string
+	saveDialogErr     error
+	lastDefaultFile   string
+	resetPermServices []string
 }
 
 func (m *mockWinCtrl) HidePopup() {
@@ -302,6 +303,13 @@ func (m *mockWinCtrl) RestartApp() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.restartCount++
+	return nil
+}
+
+func (m *mockWinCtrl) ResetPermissionAndRestart(service string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.resetPermServices = append(m.resetPermServices, service)
 	return nil
 }
 
@@ -622,32 +630,43 @@ func TestClipGearBinding_FacadeWorkflows_AndConfigGuards(t *testing.T) {
 		t.Fatalf("unexpected window controller state: %+v", winCtrl)
 	}
 
+	// 默认权限请求走 100% 纯原生路径（绝不在运行态进程内执行 tccutil reset，确保首次安装正常弹出系统提示并自动写入系统设置列表）
 	plat.SetAccessibilityTrusted(false)
 	if binding.GetAccessibilityStatus() {
 		t.Fatal("expected accessibility status false")
 	}
-	if binding.RequestAccessibilityPermission() || plat.resetAXCount != 1 || plat.openedAXSetting != 1 {
-		t.Fatalf("expected RequestAccessibilityPermission false with resetAXCount=1 openedAXSetting=1, got reset=%d opened=%d", plat.resetAXCount, plat.openedAXSetting)
+	if binding.RequestAccessibilityPermission() || plat.resetAXCount != 0 || plat.openedAXSetting != 1 {
+		t.Fatalf("expected RequestAccessibilityPermission false with zero in-process reset (resetAXCount=0) and openedAXSetting=1, got reset=%d opened=%d", plat.resetAXCount, plat.openedAXSetting)
 	}
 	plat.SetAccessibilityTrusted(true)
-	if !binding.RequestAccessibilityPermission() || plat.resetAXCount != 1 || plat.openedAXSetting != 1 {
-		t.Fatalf("expected already-trusted RequestAccessibilityPermission to skip reset and settings, got reset=%d opened=%d", plat.resetAXCount, plat.openedAXSetting)
+	if !binding.RequestAccessibilityPermission() || plat.resetAXCount != 0 || plat.openedAXSetting != 1 {
+		t.Fatalf("expected already-trusted RequestAccessibilityPermission to skip settings, got reset=%d opened=%d", plat.resetAXCount, plat.openedAXSetting)
 	}
 
-	// 屏幕录制授权自愈：未授权时首次请求自动执行一次 TCC 重置清理旧证书残留；同一进程内重复请求不再重复重置，防止误清重启前刚勾选的授权
 	plat.SetScreenCaptureTrusted(false)
 	if binding.GetScreenCaptureStatus() {
 		t.Fatal("expected screen capture status false")
 	}
-	if binding.RequestScreenCapturePermission() || plat.resetSCCount != 1 || plat.openedSCSetting != 1 {
-		t.Fatalf("expected 1st RequestScreenCapturePermission false with resetSCCount=1 openedSCSetting=1, got reset=%d opened=%d", plat.resetSCCount, plat.openedSCSetting)
-	}
-	if binding.RequestScreenCapturePermission() || plat.resetSCCount != 1 || plat.openedSCSetting != 2 {
-		t.Fatalf("expected 2nd in-process RequestScreenCapturePermission to skip duplicate TCC reset (resetSCCount=1, openedSCSetting=2), got reset=%d opened=%d", plat.resetSCCount, plat.openedSCSetting)
+	if binding.RequestScreenCapturePermission() || plat.resetSCCount != 0 || plat.openedSCSetting != 1 {
+		t.Fatalf("expected RequestScreenCapturePermission false with zero in-process reset (resetSCCount=0) and openedSCSetting=1, got reset=%d opened=%d", plat.resetSCCount, plat.openedSCSetting)
 	}
 	plat.SetScreenCaptureTrusted(true)
-	if !binding.RequestScreenCapturePermission() || plat.resetSCCount != 1 || plat.openedSCSetting != 2 {
-		t.Fatalf("expected already-trusted RequestScreenCapturePermission to skip reset and settings, got reset=%d opened=%d", plat.resetSCCount, plat.openedSCSetting)
+	if !binding.RequestScreenCapturePermission() || plat.resetSCCount != 0 || plat.openedSCSetting != 1 {
+		t.Fatalf("expected already-trusted RequestScreenCapturePermission to skip settings, got reset=%d opened=%d", plat.resetSCCount, plat.openedSCSetting)
+	}
+
+	// 独立退出后重置旧授权通道：严格校验服务名白名单并委派给 WindowController
+	if err := binding.ResetPermissionAndRestart("InvalidService"); err == nil {
+		t.Fatal("expected ResetPermissionAndRestart to reject invalid service")
+	}
+	if err := binding.ResetPermissionAndRestart("ScreenCapture"); err != nil {
+		t.Fatalf("ResetPermissionAndRestart(ScreenCapture) error = %v", err)
+	}
+	if err := binding.ResetPermissionAndRestart("Accessibility"); err != nil {
+		t.Fatalf("ResetPermissionAndRestart(Accessibility) error = %v", err)
+	}
+	if len(winCtrl.resetPermServices) != 2 || winCtrl.resetPermServices[0] != "ScreenCapture" || winCtrl.resetPermServices[1] != "Accessibility" {
+		t.Fatalf("unexpected resetPermServices: %+v", winCtrl.resetPermServices)
 	}
 
 	// 统计、最近来源应用、压测与清理

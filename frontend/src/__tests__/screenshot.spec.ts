@@ -137,6 +137,7 @@ function createMockAPI(initialCfg: Partial<AppConfig> = {}) {
     revokeSyncDevice: vi.fn(async () => {}),
     getAccessibilityStatus: vi.fn(async () => true),
     requestAccessibilityPermission: vi.fn(async () => true),
+    resetPermissionAndRestart: vi.fn(async () => {}),
     getScreenCaptureStatus: vi.fn(async () => scTrusted),
     requestScreenCapturePermission: vi.fn(async () => scTrusted),
     startScreenshot: vi.fn(async () => {}),
@@ -222,6 +223,9 @@ describe('Screenshot Feature (Opt-in Permission, Entry Points & Overlay)', () =>
     expect(api.requestScreenCapturePermission).toHaveBeenCalledTimes(1)
     expect(settings.find('[data-testid="screencapture-permission-row"]').exists()).toBe(true)
     expect(settings.find('[data-testid="restart-for-screencapture-btn"]').exists()).toBe(true)
+    const resetBtn = settings.get('[data-testid="reset-sc-permission-btn"]')
+    await resetBtn.trigger('click')
+    expect(api.resetPermissionAndRestart).toHaveBeenCalledWith('ScreenCapture')
 
     // 快捷键页默认截图快捷键为空（未设置），不抢占常用软件快捷键
     await settings

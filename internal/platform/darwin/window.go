@@ -198,12 +198,36 @@ func SolvePopupOrigin(screens []ScreenGeom, statusWins []StatusWinGeom, q PopupL
 	return int(cx), int(cy)
 }
 
-func (a *Adapter) IsAccessibilityTrusted(promptUser bool) bool {
-	p := 0
-	if promptUser {
-		p = 1
+func refreshCurrentBundleLaunchServices() {
+	var cID *C.char
+	var cPath *C.char
+	C.cg_current_app_bundle(&cID, &cPath)
+	if cID != nil {
+		defer C.free(unsafe.Pointer(cID))
 	}
-	return C.cg_is_accessibility_trusted(C.int(p)) != 0
+	if cPath != nil {
+		defer C.free(unsafe.Pointer(cPath))
+	}
+	bundlePath := strings.TrimSpace(C.GoString(cPath))
+	if bundlePath == "" {
+		return
+	}
+	if _, err := os.Stat(lsregisterBin); err == nil {
+		ctxLS, cancelLS := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = exec.CommandContext(ctxLS, lsregisterBin, "-f", bundlePath).Run()
+		cancelLS()
+	}
+}
+
+func (a *Adapter) IsAccessibilityTrusted(promptUser bool) bool {
+	if !promptUser {
+		return C.cg_is_accessibility_trusted(0) != 0
+	}
+	if C.cg_is_accessibility_trusted(0) != 0 {
+		return true
+	}
+	refreshCurrentBundleLaunchServices()
+	return C.cg_is_accessibility_trusted(1) != 0
 }
 
 func (a *Adapter) OpenAccessibilitySettings() error {

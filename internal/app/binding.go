@@ -58,6 +58,7 @@ type WindowController interface {
 	RebindColorPickerShortcut(oldShortcut, newShortcut string) error
 	RebindKeepAwakeShortcut(oldShortcut, newShortcut string) error
 	RestartApp() error
+	ResetPermissionAndRestart(service string) error
 	Quit()
 }
 
@@ -846,6 +847,17 @@ func (b *ClipGearBinding) RestartApp() error {
 	return b.winCtrl.RestartApp()
 }
 
+func (b *ClipGearBinding) ResetPermissionAndRestart(service string) error {
+	cleanSvc, err := validateTCCResetService(service)
+	if err != nil {
+		return err
+	}
+	if b.winCtrl == nil {
+		return errors.New("window controller is unavailable")
+	}
+	return b.winCtrl.ResetPermissionAndRestart(cleanSvc)
+}
+
 func (b *ClipGearBinding) ListInputSources() ([]model.InputSourceInfo, error) {
 	if imMgr, ok := b.winInt.(platform.InputSourceManager); ok {
 		return imMgr.ListInputSources()
@@ -1084,10 +1096,6 @@ func (b *ClipGearBinding) RevokeSyncDevice(deviceID string) error {
 	return ctrl.RevokeDevice(context.Background(), deviceID)
 }
 
-type accessibilityResetter interface {
-	ResetAccessibilityPermission() error
-}
-
 func (b *ClipGearBinding) GetAccessibilityStatus() bool {
 	return b.winInt.IsAccessibilityTrusted(false)
 }
@@ -1095,9 +1103,6 @@ func (b *ClipGearBinding) GetAccessibilityStatus() bool {
 func (b *ClipGearBinding) RequestAccessibilityPermission() bool {
 	if b.winInt.IsAccessibilityTrusted(false) {
 		return true
-	}
-	if resetter, ok := b.winInt.(accessibilityResetter); ok {
-		_ = resetter.ResetAccessibilityPermission()
 	}
 	if b.winInt.IsAccessibilityTrusted(true) {
 		return true

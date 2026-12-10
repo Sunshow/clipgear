@@ -775,3 +775,37 @@ func TestDesktopApp_PreShowPopupHookAndIdempotentPopupHiddenEvent(t *testing.T) 
 		t.Fatalf("expected exactly one popup:hidden after HidePopup + blur, got %v", eventsLog)
 	}
 }
+
+func TestDesktopApp_PostResetPermissionStartupRequestAndArgParsing(t *testing.T) {
+	if got := parseReopenSettingsRequestArg([]string{"--foo", "--reopen-settings-request=ScreenCapture"}); got != "ScreenCapture" {
+		t.Fatalf("expected ScreenCapture, got %q", got)
+	}
+	if got := parseReopenSettingsRequestArg([]string{"--reopen-settings-request=Accessibility"}); got != "Accessibility" {
+		t.Fatalf("expected Accessibility, got %q", got)
+	}
+	if got := parseReopenSettingsRequestArg([]string{"--reopen-settings-request=All"}); got != "" {
+		t.Fatalf("expected invalid service to be ignored, got %q", got)
+	}
+
+	cfgMgr, err := config.NewFileManager(t.TempDir() + "/config.json")
+	if err != nil {
+		t.Fatalf("NewFileManager() error = %v", err)
+	}
+	mockPlat := platform.NewMockPlatform()
+	mockPlat.SetScreenCaptureTrusted(false)
+	mockPlat.SetAccessibilityTrusted(false)
+
+	d := &DesktopApp{
+		cfgMgr:        cfgMgr,
+		winInt:        mockPlat,
+		screenshotMgr: NewScreenshotManager(cfgMgr, mockPlat, mockPlat, nil),
+	}
+
+	d.handlePostResetPermissionRequest("ScreenCapture")
+	if mockPlat.ScreenCaptureRequestCalls != 1 {
+		t.Fatalf("expected ScreenCaptureRequestCalls=1 on post-reset startup, got %d", mockPlat.ScreenCaptureRequestCalls)
+	}
+	if tab := d.ConsumePendingSettingsTab(); tab != "general" {
+		t.Fatalf("expected pending settings tab 'general', got %q", tab)
+	}
+}
