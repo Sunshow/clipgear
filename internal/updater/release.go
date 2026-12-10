@@ -288,9 +288,6 @@ func DownloadAndVerifyAsset(
 		return fmt.Errorf("创建更新缓存目录失败: %w", err)
 	}
 
-	partPath := destPath + ".part"
-	_ = os.Remove(partPath)
-
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL, nil)
 	if err != nil {
 		return err
@@ -315,10 +312,11 @@ func DownloadAndVerifyAsset(
 		return fmt.Errorf("更新包体积异常 (%d 字节)", totalBytes)
 	}
 
-	outFile, err := os.OpenFile(partPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	outFile, err := os.CreateTemp(filepath.Dir(destPath), filepath.Base(destPath)+".part-*")
 	if err != nil {
 		return fmt.Errorf("创建临时更新文件失败: %w", err)
 	}
+	partPath := outFile.Name()
 
 	cleanupPart := func() {
 		_ = outFile.Close()
@@ -388,6 +386,11 @@ func DownloadAndVerifyAsset(
 			_ = os.Remove(partPath)
 			return fmt.Errorf("更新包 SHA-256 校验不匹配 (期望 %s，实际 %s)", expectedSHA256, actualSHA)
 		}
+	}
+
+	if ctx.Err() != nil {
+		_ = os.Remove(partPath)
+		return ctx.Err()
 	}
 
 	_ = os.Remove(destPath)

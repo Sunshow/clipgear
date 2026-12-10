@@ -109,6 +109,7 @@ type Service struct {
 	latestAsset    *SelectedAsset
 	checkDone      chan struct{}
 	lastCheckErr   error
+	downloadGen    uint64
 	downloadCancel context.CancelFunc
 	started        bool
 	runCtx         context.Context
@@ -385,6 +386,8 @@ func (s *Service) StartDownloadAndInstall() (model.UpdateStatus, error) {
 		parentCtx = s.runCtx
 	}
 	dlCtx, dlCancel := context.WithCancel(parentCtx)
+	s.downloadGen++
+	gen := s.downloadGen
 	s.downloadCancel = dlCancel
 
 	selected := *s.latestAsset
@@ -399,16 +402,18 @@ func (s *Service) StartDownloadAndInstall() (model.UpdateStatus, error) {
 
 	go func() {
 		defer s.wg.Done()
-		s.executeDownloadAndInstall(dlCtx, selected)
+		s.executeDownloadAndInstall(dlCtx, gen, selected)
 	}()
 
 	return snap, nil
 }
 
-func (s *Service) executeDownloadAndInstall(ctx context.Context, selected SelectedAsset) {
+func (s *Service) executeDownloadAndInstall(ctx context.Context, gen uint64, selected SelectedAsset) {
 	defer func() {
 		s.mu.Lock()
-		s.downloadCancel = nil
+		if s.downloadGen == gen {
+			s.downloadCancel = nil
+		}
 		s.mu.Unlock()
 	}()
 
@@ -420,7 +425,7 @@ func (s *Service) executeDownloadAndInstall(ctx context.Context, selected Select
 		s.currentVersion,
 	)
 	if err != nil {
-		s.failOrCancelDownload(ctx, err)
+		s.failOrCancelDownload(ctx, gen, err)
 		return
 	}
 
@@ -435,7 +440,7 @@ func (s *Service) executeDownloadAndInstall(ctx context.Context, selected Select
 		s.currentVersion,
 		func(downloaded, total int64) {
 			s.mu.Lock()
-			if s.status.State != model.UpdateStateDownloading {
+			if s.downloadGen != gen || s.status.State != model.UpdateStateDownloading {
 				s.mu.Unlock()
 				return
 			}
@@ -453,11 +458,15 @@ func (s *Service) executeDownloadAndInstall(ctx context.Context, selected Select
 		},
 	)
 	if err != nil {
-		s.failOrCancelDownload(ctx, err)
+		s.failOrCancelDownload(ctx, gen, err)
 		return
 	}
 
 	s.mu.Lock()
+	if s.downloadGen != gen {
+		s.mu.Unlock()
+		return
+	}
 	if ctx.Err() != nil {
 		s.status.State = model.UpdateStateAvailable
 		s.status.DownloadedBytes = 0
@@ -474,13 +483,21 @@ func (s *Service) executeDownloadAndInstall(ctx context.Context, selected Select
 	s.mu.Unlock()
 
 	s.mu.Lock()
+	if s.downloadGen != gen {
+		s.mu.Unlock()
+		return
+	}
 	s.status.State = model.UpdateStateInstalling
 	s.emitStatusLocked()
 	s.mu.Unlock()
 
 	if err := s.installer.InstallAndRestart(ctx, destPath, s.updatesDir, s.triggerQuit); err != nil {
-		_ = os.Remove(destPath)
 		s.mu.Lock()
+		if s.downloadGen != gen {
+			s.mu.Unlock()
+			return
+		}
+		_ = os.Remove(destPath)
 		s.status.State = model.UpdateStateError
 		s.status.LastError = fmt.Sprintf("安装更新失败: %v", err)
 		s.emitStatusLocked()
@@ -488,9 +505,12 @@ func (s *Service) executeDownloadAndInstall(ctx context.Context, selected Select
 	}
 }
 
-func (s *Service) failOrCancelDownload(ctx context.Context, err error) {
+func (s *Service) failOrCancelDownload(ctx context.Context, gen uint64, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.downloadGen != gen {
+		return
+	}
 	if ctx.Err() != nil || errors.Is(err, context.Canceled) {
 		s.status.State = model.UpdateStateAvailable
 		s.status.DownloadedBytes = 0
@@ -506,6 +526,7 @@ func (s *Service) failOrCancelDownload(ctx context.Context, err error) {
 
 func (s *Service) CancelDownload() model.UpdateStatus {
 	s.mu.Lock()
+	s.downloadGen++
 	dlCancel := s.downloadCancel
 	s.downloadCancel = nil
 	if s.status.State == model.UpdateStateDownloading {
