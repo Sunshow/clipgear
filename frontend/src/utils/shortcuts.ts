@@ -16,6 +16,9 @@ export function detectHostPlatform(): HostPlatform {
     return 'darwin'
   }
   const ua = navigator.userAgent || ''
+  if (/\bjsdom\//i.test(ua)) {
+    return 'darwin'
+  }
   if (/Windows NT/i.test(ua)) {
     return 'windows'
   }

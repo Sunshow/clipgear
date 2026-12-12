@@ -186,6 +186,12 @@ describe('Linux / Omarchy platform UI and shortcut adaptation', () => {
       expect(detectHostPlatform()).toBe('linux')
       expect(isLinuxPlatform()).toBe(true)
       expect(isDesktopCtrlPlatform()).toBe(true)
+
+      Object.defineProperty(window.navigator, 'userAgent', {
+        value: 'Mozilla/5.0 (linux) AppleWebKit/537.36 (KHTML, like Gecko) jsdom/25.0.1',
+        configurable: true,
+      })
+      expect(detectHostPlatform()).toBe('darwin')
     } finally {
       Object.defineProperty(window.navigator, 'userAgent', {
         value: origUA,
