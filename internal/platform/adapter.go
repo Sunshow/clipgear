@@ -143,6 +143,15 @@ type WindowLayoutController interface {
 	PerformWindowAction(action model.WindowAction, opts model.WindowActionOptions) (model.WindowActionResult, error)
 }
 
+// GlobalShortcutProvider allows a platform adapter (such as Linux under Hyprland Wayland)
+// to register global shortcuts natively with the compositor rather than relying solely on
+// XDG GlobalShortcuts Portal (which ignores preferred triggers without manual hyprland.conf rules).
+type GlobalShortcutProvider interface {
+	HandlesGlobalShortcuts() bool
+	RegisterGlobalShortcut(shortcut string, actionID string, callback func()) error
+	UnregisterGlobalShortcut(shortcut string, actionID string) error
+}
+
 // InputSourcesMatch checks whether the active input source state already satisfies targetID.
 // Supports exact IDs (macOS TIS IDs) as well as Windows composite tokens ("winstate:<hkl>:<open>:<conv>").
 func InputSourcesMatch(currentID, targetID string) bool {
@@ -195,6 +204,26 @@ func InputSourcesMatch(currentID, targetID string) bool {
 				return false
 			}
 			return hklVal == uint32(tVal64)
+		}
+	}
+
+	// Linux Fcitx5 composite state tokens: "fcitxstate:<state>:<imName>" where state is "1" (inactive/ASCII) or "2" (active).
+	if strings.HasPrefix(curLower, "fcitxstate:") {
+		parts := strings.SplitN(cur[len("fcitxstate:"):], ":", 2)
+		stateTok := strings.TrimSpace(parts[0])
+		imName := ""
+		if len(parts) == 2 {
+			imName = strings.TrimSpace(parts[1])
+		}
+		switch tgtLower {
+		case "fcitx:en", "fcitx:inactive":
+			return stateTok == "1" || strings.HasPrefix(strings.ToLower(imName), "keyboard-")
+		case "fcitx:zh", "fcitx:active":
+			return stateTok == "2" && !strings.HasPrefix(strings.ToLower(imName), "keyboard-")
+		}
+		if strings.HasPrefix(tgtLower, "fcitxim:") {
+			wantIM := strings.TrimSpace(tgt[len("fcitxim:"):])
+			return strings.EqualFold(imName, wantIM)
 		}
 	}
 

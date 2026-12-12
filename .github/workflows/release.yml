@@ -11,13 +11,14 @@ on:
         required: false
         default: '0.7.0-dev'
       platform:
-        description: '目标构建平台（仅打 Windows 包可选 windows）'
+        description: '目标构建平台（可单独打 windows / linux / macos 包）'
         required: false
         type: choice
         default: 'all'
         options:
           - 'all'
           - 'windows'
+          - 'linux'
           - 'macos'
 
 permissions:
@@ -244,9 +245,99 @@ jobs:
             build/bin/checksums_windows.txt
           if-no-files-found: error
 
+  release-linux:
+    name: Build Linux Tarball (${{ matrix.arch }})
+    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'linux'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install GTK4 & WebKitGTK 6.0 system build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            pkg-config \
+            libgtk-4-dev \
+            libwebkitgtk-6.0-dev
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+          cache-dependency-path: 'frontend/pnpm-lock.yaml'
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+
+      - name: Resolve release version
+        id: meta
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            RAW_VER="${{ inputs.version }}"
+          else
+            RAW_VER="${GITHUB_REF_NAME}"
+          fi
+          CLEAN_VER="${RAW_VER#v}"
+          echo "version=${CLEAN_VER}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release version: ${CLEAN_VER}"
+
+      - name: Install frontend dependencies
+        run: pnpm --dir frontend install --frozen-lockfile
+
+      - name: Run frontend & Linux native backend tests
+        run: |
+          pnpm --dir frontend test
+          VITE_APP_VERSION="${{ steps.meta.outputs.version }}" pnpm --dir frontend build
+          go test -short -count=1 ./...
+
+      - name: Build Linux ${{ matrix.arch }} release archive
+        run: |
+          VER="${{ steps.meta.outputs.version }}"
+          mkdir -p build/bin
+          go run build/linux/gen_icon.go -size 256 build/bin/com.sunshow.clipgear.png
+          bash build/linux/package_linux.sh "${{ matrix.arch }}" "${VER}" build/bin/com.sunshow.clipgear.png
+          rm -f build/bin/com.sunshow.clipgear.png
+          cd build/bin && sha256sum "ClipGear_${VER}_linux_${{ matrix.arch }}.tar.gz" > "checksums_linux_${{ matrix.arch }}.txt"
+          cat "checksums_linux_${{ matrix.arch }}.txt"
+          {
+            echo "### Linux ${{ matrix.arch }} Artifact (v${VER})"
+            echo '```text'
+            cat "checksums_linux_${{ matrix.arch }}.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Linux ${{ matrix.arch }} workflow artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ClipGear-${{ steps.meta.outputs.version }}-linux-${{ matrix.arch }}
+          path: |
+            build/bin/ClipGear_${{ steps.meta.outputs.version }}_linux_${{ matrix.arch }}.tar.gz
+            build/bin/checksums_linux_${{ matrix.arch }}.txt
+          if-no-files-found: error
+
   publish-release:
     name: Publish GitHub Release
-    needs: [release-macos, release-windows]
+    needs: [release-macos, release-windows, release-linux]
     if: startsWith(github.ref, 'refs/tags/v') && (github.event_name != 'workflow_dispatch' || inputs.platform == 'all')
     runs-on: ubuntu-latest
 
@@ -260,7 +351,7 @@ jobs:
       - name: Generate unified SHA-256 checksums
         run: |
           cd dist-release
-          rm -f checksums.txt checksums_windows.txt
+          rm -f checksums.txt checksums_windows.txt checksums_linux*.txt
           sha256sum ClipGear_* | sort -k 2 > checksums.txt
           cat checksums.txt
 

@@ -7,10 +7,11 @@ import SyncSettingsPanel from '../components/SyncSettingsPanel.vue'
 import WindowMgmtSettingsPanel from '../components/WindowMgmtSettingsPanel.vue'
 import {
   CORE_SHORTCUT_FIELDS,
+  detectHostPlatform,
   formatShortcutDisplay,
   getDefaultShortcuts,
+  isDesktopCtrlPlatform,
   isPrimaryModifierOnly,
-  isWindowsPlatform,
   recordShortcutFromEvent,
   SIZEUP_PRESET_SHORTCUTS,
   validateShortcutCandidate,
@@ -55,8 +56,11 @@ const props = withDefaults(defineProps<{ api?: BackendAPI }>(), {
   api: () => defaultBackendAPI,
 })
 
-const isWin = isWindowsPlatform()
-const defaultShortcuts = getDefaultShortcuts(isWin)
+const hostPlatform = detectHostPlatform()
+const isWin = isDesktopCtrlPlatform()
+const isLinux = hostPlatform === 'linux'
+const isMac = hostPlatform === 'darwin'
+const defaultShortcuts = getDefaultShortcuts(hostPlatform)
 
 const CUSTOMIZABLE_SHORTCUTS: Array<{
   field: CoreShortcutField
@@ -187,7 +191,7 @@ function normalizeConfig(raw: AppConfig): AppConfig {
   const maxFileSync = Number(raw.maxFileSyncSizeMB)
   const prefetchFile = Number(raw.autoPrefetchFileMaxMB)
   return {
-    ...withDefaultShortcuts(raw, isWin),
+    ...withDefaultShortcuts(raw, hostPlatform),
     screenshotEnabled: Boolean(raw.screenshotEnabled),
     colorPickerEnabled: Boolean(raw.colorPickerEnabled),
     colorPickerFormat:
@@ -424,7 +428,7 @@ function onApplySizeUpPreset() {
   }
   for (const field of WINDOW_SHORTCUT_FIELDS) {
     const candidate = SIZEUP_PRESET_SHORTCUTS[field]
-    const conflict = validateShortcutCandidate(field, candidate, draft, isWin)
+    const conflict = validateShortcutCandidate(field, candidate, draft, hostPlatform)
     if (conflict) {
       shortcutError.value = conflict
       return
@@ -468,7 +472,7 @@ function onRecordKey(e: KeyboardEvent) {
   const combo = recordShortcutFromEvent(e)
   if (!combo) return
 
-  const conflictMsg = validateShortcutCandidate(field, combo, cfg.value, isWin)
+  const conflictMsg = validateShortcutCandidate(field, combo, cfg.value, hostPlatform)
   if (conflictMsg) {
     shortcutError.value = conflictMsg
     recordingField.value = null
@@ -982,7 +986,13 @@ onUnmounted(() => {
 
         <label class="flex items-center gap-2">
           <input v-model="cfg.launchAtLogin" type="checkbox" @change="saveConfig" />
-          <span>{{ isWin ? '登录 Windows 时自动启动' : '登录 macOS 时自动启动' }}</span>
+          <span>{{
+            isLinux
+              ? '登录 Linux 桌面时自动启动'
+              : hostPlatform === 'windows'
+                ? '登录 Windows 时自动启动'
+                : '登录 macOS 时自动启动'
+          }}</span>
         </label>
 
         <label class="flex items-center gap-2">
@@ -1041,16 +1051,29 @@ onUnmounted(() => {
 
         <div class="p-3 rounded-xl border border-black/10 dark:border-white/10 flex items-center justify-between gap-3">
           <div>
-            <div class="font-medium">{{ isWin ? '自动粘贴（系统输入模拟）' : '自动粘贴（辅助功能权限）' }}</div>
+            <div class="font-medium">{{
+              isLinux
+                ? '自动粘贴（Hyprland / 输入模拟）'
+                : hostPlatform === 'windows'
+                  ? '自动粘贴（系统输入模拟）'
+                  : '自动粘贴（辅助功能权限）'
+            }}</div>
             <div class="text-neutral-500 mt-0.5">
-              <template v-if="isWin">
+              <template v-if="isLinux">
+                {{
+                  axTrusted
+                    ? '已就绪：支持自动切回原窗口粘贴（终端自动发送 Ctrl+Shift+V，常规应用发送 Ctrl+V）'
+                    : '未检测到输入模拟后端（Hyprland 原生支持；其他 Wayland 可安装 wtype/ydotool，X11 可安装 xdotool）'
+                }}
+              </template>
+              <template v-else-if="hostPlatform === 'windows'">
                 已就绪：支持自动切回原窗口发送 Ctrl+V（管理员提权窗口受系统保护需手动 Ctrl+V）
               </template>
               <template v-else>
                 {{ axTrusted ? '已授权：支持自动发送 ⌘V 粘贴' : '未授权：当前仅写回剪贴板，需手动 ⌘V' }}
               </template>
             </div>
-            <div v-if="!isWin && !axTrusted" class="text-[11px] text-neutral-400 mt-1">
+            <div v-if="isMac && !axTrusted" class="text-[11px] text-neutral-400 mt-1">
               更换签名升级后已勾选仍不生效？
               <button
                 type="button"
@@ -1063,7 +1086,7 @@ onUnmounted(() => {
             </div>
           </div>
           <button
-            v-if="!isWin && !axTrusted"
+            v-if="isMac && !axTrusted"
             type="button"
             class="px-3 py-1.5 rounded-lg bg-blue-600 text-white shrink-0"
             @click="onRequestAccessibility"
@@ -1093,7 +1116,7 @@ onUnmounted(() => {
           </label>
 
           <div
-            v-if="cfg.screenshotEnabled && !isWin"
+            v-if="cfg.screenshotEnabled && isMac"
             data-testid="screencapture-permission-row"
             class="pt-2 border-t border-black/8 dark:border-white/10 flex items-center justify-between gap-3"
           >
@@ -1184,7 +1207,7 @@ onUnmounted(() => {
           </div>
 
           <div
-            v-if="cfg.colorPickerEnabled && !cfg.screenshotEnabled && !isWin"
+            v-if="cfg.colorPickerEnabled && !cfg.screenshotEnabled && isMac"
             data-testid="colorpicker-permission-row"
             class="pt-2 border-t border-black/8 dark:border-white/10 flex items-center justify-between gap-3"
           >
@@ -1288,6 +1311,7 @@ onUnmounted(() => {
         v-if="activeTab === 'winmgmt'"
         :cfg="cfg"
         :is-win="isWin"
+        :platform="hostPlatform"
         :ax-trusted="axTrusted"
         :recording-field="recordingField"
         :shortcut-error="shortcutError"
@@ -1354,7 +1378,7 @@ onUnmounted(() => {
                 {{
                   recordingField === item.field
                     ? '请按下组合键...'
-                    : formatShortcutDisplay(cfg[item.field], isWin) || '未设置'
+                    : formatShortcutDisplay(cfg[item.field], hostPlatform) || '未设置'
                 }}
               </button>
               <button
@@ -1488,7 +1512,13 @@ onUnmounted(() => {
 
         <div>
           <div class="font-medium mb-1">
-            {{ isWin ? '忽略的应用黑名单（进程名 / Bundle ID）' : '忽略的应用黑名单（Bundle ID）' }}
+            {{
+              isLinux
+                ? '忽略的应用黑名单（窗口 Class / Desktop ID）'
+                : hostPlatform === 'windows'
+                  ? '忽略的应用黑名单（进程名 / Bundle ID）'
+                  : '忽略的应用黑名单（Bundle ID）'
+            }}
           </div>
           <div class="flex gap-2 mb-2">
             <select
@@ -1512,9 +1542,11 @@ onUnmounted(() => {
             <input
               v-model="customBundleInput"
               :placeholder="
-                isWin
-                  ? '手动输入进程名，如 1password.exe 或 notepad.exe'
-                  : '手动输入 Bundle ID，如 com.apple.keychainaccess'
+                isLinux
+                  ? '手动输入窗口 Class，如 1password 或 org.keepassxc.KeePassXC'
+                  : hostPlatform === 'windows'
+                    ? '手动输入进程名，如 1password.exe 或 notepad.exe'
+                    : '手动输入 Bundle ID，如 com.apple.keychainaccess'
               "
               spellcheck="false"
               autocorrect="off"

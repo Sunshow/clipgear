@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	stdsync "sync"
 	"sync/atomic"
 	"time"
@@ -21,7 +23,102 @@ import (
 	"clipgear/internal/store"
 	"clipgear/internal/sync"
 	"clipgear/internal/updater"
+	"clipgear/pkg/model"
 )
+
+type ipcSingleInstanceAcquirer interface {
+	AcquireSingleInstanceWithIPC(dataRoot string, initialForwardCmd string, onCommand func(cmd string)) (release func(), alreadyRunning bool)
+}
+
+func parseDesktopCLIArgs(args []string) (ipcCmd string, isTransientIPC bool, handledExit bool) {
+	if len(args) == 0 {
+		return "", false, false
+	}
+	first := strings.TrimSpace(args[0])
+	switch first {
+	case "-v", "--version", "version":
+		fmt.Printf("ClipGear v%s\n", model.Version)
+		return "", false, true
+	case "-h", "--help", "help":
+		fmt.Println(`ClipGear - Cross-platform Local-first Clipboard Manager
+
+Usage:
+  clipgear                     Start background tray daemon (or show popup if already running)
+  clipgear toggle              Toggle clipboard popup (ideal for Hyprland bindings.conf)
+  clipgear show | hide         Show or hide clipboard popup
+  clipgear phrases             Toggle Quick Phrases popup
+  clipgear scratchpad          Toggle Scratchpad window
+  clipgear screenshot          Start screen capture overlay
+  clipgear color-picker        Start screen color picker
+  clipgear keep-awake          Toggle sleep inhibition
+  clipgear settings            Open Preferences window
+  clipgear win-action <action> Trigger window layout action (e.g. left_half, right_half, maximize, center)
+  clipgear quit                Quit running ClipGear instance`)
+		return "", false, true
+	case "toggle":
+		return "toggle", false, false
+	case "show":
+		return "show", false, false
+	case "hide":
+		return "hide", true, false
+	case "phrases", "toggle-phrases":
+		return "phrases", false, false
+	case "scratchpad", "toggle-scratchpad":
+		return "scratchpad", false, false
+	case "screenshot":
+		return "screenshot", true, false
+	case "color-picker", "colorpicker":
+		return "colorpicker", true, false
+	case "keep-awake", "toggle-keep-awake", "keepawake":
+		return "keepawake", true, false
+	case "settings":
+		return "settings", false, false
+	case "quit":
+		return "quit", true, false
+	case "win-action":
+		if len(args) >= 2 && strings.TrimSpace(args[1]) != "" {
+			return "win:" + strings.TrimSpace(args[1]), true, false
+		}
+	}
+	if strings.HasPrefix(first, "--ipc=") {
+		return strings.TrimSpace(strings.TrimPrefix(first, "--ipc=")), true, false
+	}
+	return "", false, false
+}
+
+func dispatchDesktopIPCCommand(d *app.DesktopApp, rawCmd string) {
+	if d == nil {
+		return
+	}
+	cmd := strings.TrimSpace(rawCmd)
+	switch cmd {
+	case "", "show":
+		d.ShowPopup()
+	case "hide":
+		d.HidePopup()
+	case "toggle", "global":
+		d.TogglePopup()
+	case "phrases", "toggle-phrases":
+		d.TogglePhrasesPopup()
+	case "scratchpad", "toggle-scratchpad":
+		d.ToggleScratchpadPopup()
+	case "screenshot":
+		d.StartScreenshot(false)
+	case "colorpicker", "color-picker":
+		d.StartColorPicker(false)
+	case "keepawake", "keep-awake", "toggle-keep-awake":
+		d.ToggleKeepAwakeFromShortcut()
+	case "settings":
+		d.OpenSettings()
+	case "quit":
+		d.Quit()
+	default:
+		if strings.HasPrefix(cmd, "win:") {
+			action := model.WindowAction(strings.TrimSpace(strings.TrimPrefix(cmd, "win:")))
+			d.TriggerWindowAction(action, false)
+		}
+	}
+}
 
 type desktopPlatform interface {
 	platform.ClipboardProvider
@@ -68,6 +165,11 @@ func waitWithTimeout(fn func(), timeout time.Duration) bool {
 }
 
 func main() {
+	cliCmd, isTransientIPC, handledExit := parseDesktopCLIArgs(os.Args[1:])
+	if handledExit {
+		return
+	}
+
 	frontendFS, err := clipgear.FrontendDistFS()
 	if err != nil {
 		log.Fatalf("load embedded frontend dist: %v", err)
@@ -79,12 +181,23 @@ func main() {
 
 	plat := newDesktopPlatform()
 	var activeDesktop atomic.Pointer[app.DesktopApp]
-	releaseSingleInstance, alreadyRunning := plat.AcquireSingleInstance(paths.Root, func() {
-		if d := activeDesktop.Load(); d != nil {
-			d.ShowPopup()
-		}
-	})
+	var releaseSingleInstance func()
+	var alreadyRunning bool
+	if ipcPlat, ok := plat.(ipcSingleInstanceAcquirer); ok {
+		releaseSingleInstance, alreadyRunning = ipcPlat.AcquireSingleInstanceWithIPC(paths.Root, cliCmd, func(cmd string) {
+			dispatchDesktopIPCCommand(activeDesktop.Load(), cmd)
+		})
+	} else {
+		releaseSingleInstance, alreadyRunning = plat.AcquireSingleInstance(paths.Root, func() {
+			dispatchDesktopIPCCommand(activeDesktop.Load(), cliCmd)
+		})
+	}
 	if alreadyRunning {
+		return
+	}
+	if isTransientIPC {
+		// Command such as `clipgear quit` / `--ipc=...` arrived when no daemon was running; exit cleanly without spawning a new daemon.
+		releaseSingleInstance()
 		return
 	}
 	defer releaseSingleInstance()
@@ -147,6 +260,11 @@ func main() {
 				log.Printf("timed out waiting for update service shutdown")
 			}
 			_ = sqliteStore.Close()
+			if closer, ok := any(plat).(io.Closer); ok {
+				_ = closer.Close()
+			} else if closer, ok := any(plat).(interface{ Close() }); ok {
+				closer.Close()
+			}
 			releaseSingleInstance()
 			closeLog()
 		})
@@ -180,6 +298,11 @@ func main() {
 	histSvc.StartBackgroundWorkers(ctx)
 	coord := capture.NewCoordinator(cfgMgr, plat, plat, histSvc, 250)
 	desktop.SetPreShowPopupHook(coord.FlushNow)
+	if cliCmd != "" {
+		desktop.SetInitialStartupAction(func() {
+			dispatchDesktopIPCCommand(desktop, cliCmd)
+		})
+	}
 	coordWg.Add(1)
 	go func() {
 		defer coordWg.Done()

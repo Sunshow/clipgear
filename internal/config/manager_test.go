@@ -408,6 +408,31 @@ func TestSyncedSettingsExtractApplyAndOSIsolation(t *testing.T) {
 	if winCfg.LaunchAtLogin || winCfg.PauseCapture || winCfg.DeviceName != "Win Workstation" {
 		t.Fatalf("expected local-only fields preserved, got %+v", winCfg)
 	}
+
+	// Verify Linux settings sync branch ("linux") is isolated from both darwin and windows
+	if gotKey := config.NormalizeSettingsOSKey("linux"); gotKey != "linux" {
+		t.Fatalf("NormalizeSettingsOSKey(linux) = %q, want linux", gotKey)
+	}
+	linuxCfg := config.DefaultConfigForOS("linux")
+	if linuxCfg.GlobalShortcut != "Alt+Shift+V" || linuxCfg.PlainPasteShortcut != "Ctrl+Enter" {
+		t.Fatalf("unexpected linux default shortcuts: %+v", linuxCfg)
+	}
+	linuxCfg.GlobalShortcut = "Shift+Super+V"
+	linuxCfg.PopupInputSourceID = "fcitx:en"
+	_, linuxOSPart := linuxCfg.ExtractSyncedSettings("linux")
+
+	triPayload := syncproto.UserSettingsPayload{
+		Common: common,
+		ByOS: map[string]syncproto.OSSpecificSettings{
+			"darwin": macOSPart,
+			"linux":  linuxOSPart,
+		},
+	}
+	freshLinux := config.DefaultConfigForOS("linux")
+	freshLinux.ApplySyncedSettings(triPayload, "linux")
+	if freshLinux.GlobalShortcut != "Shift+Super+V" || freshLinux.PopupInputSourceID != "fcitx:en" || freshLinux.Theme != "dark" {
+		t.Fatalf("expected linux branch & common applied cleanly, got %+v", freshLinux)
+	}
 }
 
 func TestWindowMgmtConfigDefaultsNormalizationAndSync(t *testing.T) {

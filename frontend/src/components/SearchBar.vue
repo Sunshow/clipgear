@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref } from 'vue'
-import { isWindowsPlatform } from '../utils/shortcuts'
+import { isDesktopCtrlPlatform } from '../utils/shortcuts'
 
 defineProps<{
   modelValue: string
@@ -16,7 +16,7 @@ defineProps<{
   keepAwakeHint?: string
 }>()
 
-const isWin = isWindowsPlatform()
+const isWin = isDesktopCtrlPlatform()
 
 const emit = defineEmits<{
   (e: 'update:modelValue', v: string): void

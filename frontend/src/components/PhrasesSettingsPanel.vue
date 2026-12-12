@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { defaultBackendAPI, type BackendAPI } from '../api/bridge'
-import { isWindowsPlatform } from '../utils/shortcuts'
+import { isDesktopCtrlPlatform } from '../utils/shortcuts'
 import type { PhraseGroup, PhraseSlot } from '../types/models'
 
 const props = withDefaults(defineProps<{ api?: BackendAPI }>(), {
@@ -13,7 +13,7 @@ const emit = defineEmits<{
   (e: 'error', err: unknown): void
 }>()
 
-const isWin = isWindowsPlatform()
+const isWin = isDesktopCtrlPlatform()
 
 const groups = ref<PhraseGroup[]>([])
 const activeGroupId = ref('')

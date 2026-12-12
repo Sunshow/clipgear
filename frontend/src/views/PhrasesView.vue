@@ -3,9 +3,10 @@ import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import { defaultBackendAPI, type BackendAPI } from '../api/bridge'
 import { useTheme } from '../composables/useTheme'
 import {
+  detectHostPlatform,
   extractDigitSlotNum,
+  isDesktopCtrlPlatform,
   isPrimaryModifierOnly,
-  isWindowsPlatform,
   matchesPhraseGroupSwitch,
   matchesShortcut,
   resolvePhraseSlotKeyAction,
@@ -19,7 +20,8 @@ const props = withDefaults(defineProps<{ api?: BackendAPI }>(), {
   api: () => defaultBackendAPI,
 })
 
-const isWin = isWindowsPlatform()
+const hostPlatform = detectHostPlatform()
+const isWin = isDesktopCtrlPlatform()
 
 const config = ref<AppConfig | null>(null)
 const groups = ref<PhraseGroup[]>([])
@@ -51,7 +53,7 @@ let unmounted = false
 const themeMode = computed(() => config.value?.theme ?? 'system')
 useTheme(themeMode)
 
-const effectiveShortcuts = computed(() => withDefaultShortcuts(config.value ?? {}, isWin))
+const effectiveShortcuts = computed(() => withDefaultShortcuts(config.value ?? {}, hostPlatform))
 
 function makeEmptySlots(groupId: string): PhraseSlot[] {
   return Array.from({ length: 10 }, (_, idx) => ({

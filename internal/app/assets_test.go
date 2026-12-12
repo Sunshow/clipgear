@@ -599,7 +599,7 @@ func TestClipGearBinding_FacadeWorkflows_AndConfigGuards(t *testing.T) {
 		t.Fatal("expected duplicate custom shortcut error, got nil")
 	}
 	reservedAttempt := origCfg
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == "windows" || runtime.GOOS == "linux" {
 		reservedAttempt.PlainPasteShortcut = "Ctrl+F"
 	} else {
 		reservedAttempt.PlainPasteShortcut = "Super+F"
@@ -608,7 +608,7 @@ func TestClipGearBinding_FacadeWorkflows_AndConfigGuards(t *testing.T) {
 		t.Fatal("expected reserved popup shortcut error, got nil")
 	}
 	sysReservedAttempt := origCfg
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == "windows" || runtime.GOOS == "linux" {
 		sysReservedAttempt.GlobalShortcut = "Ctrl+Q"
 	} else {
 		sysReservedAttempt.GlobalShortcut = "Super+Q"

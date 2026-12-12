@@ -512,11 +512,20 @@ var reservedPopupShortcutsWin = map[string]string{
 	"Ctrl+9":         "快速粘贴第 9 项",
 }
 
+var reservedSystemShortcutsLinux = map[string]string{
+	"Ctrl+Q": "退出应用",
+	"Ctrl+,": "打开偏好设置",
+}
+
 func reservedShortcutsForOS(goos string) (sys map[string]string, popup map[string]string) {
-	if goos == "windows" {
+	switch goos {
+	case "windows":
 		return reservedSystemShortcutsWin, reservedPopupShortcutsWin
+	case "linux":
+		return reservedSystemShortcutsLinux, reservedPopupShortcutsWin
+	default:
+		return reservedSystemShortcutsMac, reservedPopupShortcutsMac
 	}
-	return reservedSystemShortcutsMac, reservedPopupShortcutsMac
 }
 
 func canonicalizeShortcut(raw string) string {

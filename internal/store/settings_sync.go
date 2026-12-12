@@ -75,6 +75,17 @@ func saveUserSettingsStateTx(ctx context.Context, tx *sql.Tx, payload syncproto.
 	return nil
 }
 
+func normalizeStoredSyncOSKey(osKey string) string {
+	switch osKey {
+	case "windows":
+		return "windows"
+	case "linux":
+		return "linux"
+	default:
+		return "darwin"
+	}
+}
+
 func (s *SQLiteStore) RecordLocalSettingsChange(
 	ctx context.Context,
 	osKey string,
@@ -86,9 +97,7 @@ func (s *SQLiteStore) RecordLocalSettingsChange(
 	if nowMs <= 0 {
 		nowMs = time.Now().UnixMilli()
 	}
-	if osKey != "windows" {
-		osKey = "darwin"
-	}
+	osKey = normalizeStoredSyncOSKey(osKey)
 
 	tx, err := s.writeDB.BeginTx(ctx, nil)
 	if err != nil {
@@ -135,9 +144,7 @@ func (s *SQLiteStore) SeedInitialSettingsIfUnset(
 	if nowMs <= 0 {
 		nowMs = time.Now().UnixMilli()
 	}
-	if osKey != "windows" {
-		osKey = "darwin"
-	}
+	osKey = normalizeStoredSyncOSKey(osKey)
 
 	tx, err := s.writeDB.BeginTx(ctx, nil)
 	if err != nil {

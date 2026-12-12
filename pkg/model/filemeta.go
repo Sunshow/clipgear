@@ -52,7 +52,12 @@ func IsFileManagerApp(bundleID, appName string) bool {
 		"com.eltima.cmd1",
 		"info.filesmanager.files",
 		"com.jinghaoshe.qspace",
-		"com.jinghaoshe.qspace.pro":
+		"com.jinghaoshe.qspace.pro",
+		"org.gnome.nautilus",
+		"org.gnome.files",
+		"org.kde.dolphin",
+		"io.elementary.files",
+		"org.xfce.thunar":
 		return true
 	}
 	exeBase := strings.ToLower(crossPlatformBaseName(id))
@@ -66,11 +71,21 @@ func IsFileManagerApp(bundleID, appName string) bool {
 		"onecommander.exe",
 		"everything.exe",
 		"q-dir.exe",
-		"freecommander.exe":
+		"freecommander.exe",
+		"nautilus",
+		"thunar",
+		"dolphin",
+		"nemo",
+		"caja",
+		"pcmanfm",
+		"pcmanfm-qt",
+		"spacefm",
+		"krusader",
+		"doublecmd":
 		return true
 	}
 	switch strings.ToLower(strings.TrimSpace(appName)) {
-	case "finder", "访达", "windows explorer", "file explorer", "文件资源管理器":
+	case "finder", "访达", "windows explorer", "file explorer", "文件资源管理器", "files", "nautilus", "thunar", "dolphin", "文件":
 		return true
 	}
 	return false

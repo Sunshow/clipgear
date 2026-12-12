@@ -4,6 +4,7 @@ import {
   formatShortcutDisplay,
   SIZEUP_PRESET_SHORTCUTS,
   WINDOW_SHORTCUT_FIELDS,
+  type HostPlatform,
   type ShortcutField,
   type WindowShortcutField,
 } from '../utils/shortcuts'
@@ -12,10 +13,16 @@ import type { AppConfig } from '../types/models'
 const props = defineProps<{
   cfg: AppConfig
   isWin: boolean
+  platform?: HostPlatform
   axTrusted: boolean
   recordingField: ShortcutField | null
   shortcutError: string
 }>()
+
+const effectivePlatform = computed<HostPlatform>(() => {
+  if (props.platform) return props.platform
+  return props.isWin ? 'windows' : 'darwin'
+})
 
 const emit = defineEmits<{
   (e: 'toggle-enabled'): void
@@ -200,7 +207,7 @@ function applyCenterPreset(w: number, h: number) {
 
       <!-- macOS 辅助功能授权状态提示 -->
       <div
-        v-if="cfg.windowMgmtEnabled && !isWin"
+        v-if="cfg.windowMgmtEnabled && effectivePlatform === 'darwin'"
         data-testid="winmgmt-ax-permission-row"
         class="pt-2 border-t border-black/8 dark:border-white/10 flex items-center justify-between gap-3"
       >
@@ -411,7 +418,7 @@ function applyCenterPreset(w: number, h: number) {
               {{
                 recordingField === item.field
                   ? '请按下组合键...'
-                  : formatShortcutDisplay(cfg[item.field], isWin) || '未设置'
+                  : formatShortcutDisplay(cfg[item.field], effectivePlatform) || '未设置'
               }}
             </button>
             <button

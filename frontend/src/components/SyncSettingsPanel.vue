@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onActivated, onMounted, onUnmounted, ref } from 'vue'
 import { defaultBackendAPI, type BackendAPI } from '../api/bridge'
-import { isWindowsPlatform } from '../utils/shortcuts'
+import { detectHostPlatform, isDesktopCtrlPlatform } from '../utils/shortcuts'
 import PasswordInput from './PasswordInput.vue'
 import type {
   AppConfig,
@@ -15,7 +15,20 @@ const props = withDefaults(defineProps<{ api?: BackendAPI }>(), {
   api: () => defaultBackendAPI,
 })
 
-const isWin = isWindowsPlatform()
+const hostPlatform = detectHostPlatform()
+const isWin = isDesktopCtrlPlatform()
+const deviceNamePlaceholder =
+  hostPlatform === 'windows'
+    ? 'Windows PC'
+    : hostPlatform === 'linux'
+      ? 'Omarchy Workstation'
+      : 'MacBook Pro'
+const credentialStoreLabel =
+  hostPlatform === 'windows'
+    ? ' Windows 凭据管理器'
+    : hostPlatform === 'linux'
+      ? '系统密钥环'
+      : '系统钥匙串'
 
 const emit = defineEmits<{
   (e: 'configUpdated', cfg: AppConfig): void
@@ -895,7 +908,7 @@ onUnmounted(() => {
               v-model="deviceNameInput"
               data-testid="sync-input-device-name"
               type="text"
-              :placeholder="isWin ? 'Windows PC' : 'MacBook Pro'"
+              :placeholder="deviceNamePlaceholder"
               spellcheck="false"
               autocorrect="off"
               autocapitalize="off"
@@ -1078,7 +1091,7 @@ onUnmounted(() => {
           </div>
           <div class="text-[11px] text-neutral-500">
             请输入该账号的端到端同步主密码以解封云端密钥环（Epoch #{{ syncStatus.vaultEpoch }}），解锁后将安全保存在{{
-              isWin ? ' Windows 凭据管理器' : '系统钥匙串'
+              credentialStoreLabel
             }}中。
           </div>
           <div class="flex gap-2">
@@ -1272,7 +1285,7 @@ onUnmounted(() => {
           <div>
             <div class="font-medium">同步应用偏好设置</div>
             <div class="text-[11px] text-neutral-500">
-              加密同步主题、保留策略与过滤列表；快捷键与输入法按 macOS / Windows 独立同步，开机自启等本机项不同步
+              加密同步主题、保留策略与过滤列表；快捷键与输入法按 macOS / Windows / Linux 独立同步，开机自启等本机项不同步
             </div>
           </div>
           <input

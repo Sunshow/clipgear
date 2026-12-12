@@ -95,12 +95,31 @@ func DefaultConfigForOS(goos string) AppConfig {
 	prevTabSc := "Shift+Super+["
 	nextTabSc := "Shift+Super+]"
 	plainPasteSc := "Super+Enter"
-	if goos == "windows" {
+	if goos == "windows" || goos == "linux" {
 		globalSc = "Alt+Shift+V"
 		quickPhraseSc = "Alt+Shift+K"
 		prevTabSc = "Ctrl+Shift+["
 		nextTabSc = "Ctrl+Shift+]"
 		plainPasteSc = "Ctrl+Enter"
+	}
+
+	ignoredApps := []string{
+		"com.apple.keychainaccess",
+		"com.1password.1password",
+		"com.bitwarden.desktop",
+		"1password.exe",
+		"bitwarden.exe",
+		"keepassxc.exe",
+		"keepass.exe",
+	}
+	if goos == "linux" {
+		ignoredApps = append(ignoredApps,
+			"1password",
+			"bitwarden",
+			"org.keepassxc.KeePassXC",
+			"keepassxc",
+			"org.gnome.seahorse.Application",
+		)
 	}
 
 	return AppConfig{
@@ -145,16 +164,8 @@ func DefaultConfigForOS(goos string) AppConfig {
 		MaxItems:              0,
 		MaxBlobSizeMB:         50,
 		MaxTextSizeMB:         5,
-		IgnoreConcealed:       true,
-		IgnoredAppBundleIDs: []string{
-			"com.apple.keychainaccess",
-			"com.1password.1password",
-			"com.bitwarden.desktop",
-			"1password.exe",
-			"bitwarden.exe",
-			"keepassxc.exe",
-			"keepass.exe",
-		},
+		IgnoreConcealed:     true,
+		IgnoredAppBundleIDs: ignoredApps,
 		DeviceID:              model.NewDeviceID(),
 		SyncEnabled:           false,
 		DeviceName:            defaultDeviceName(),
@@ -356,10 +367,14 @@ func (c AppConfig) EqualExceptScratchpadPos(other AppConfig) bool {
 }
 
 func NormalizeSettingsOSKey(goos string) string {
-	if goos == "windows" {
+	switch goos {
+	case "windows":
 		return "windows"
+	case "linux":
+		return "linux"
+	default:
+		return "darwin"
 	}
-	return "darwin"
 }
 
 func (c AppConfig) ExtractSyncedSettings(goos string) (syncproto.CommonSyncedSettings, syncproto.OSSpecificSettings) {

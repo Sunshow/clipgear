@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { isWindowsPlatform } from '../utils/shortcuts'
+import { isDesktopCtrlPlatform } from '../utils/shortcuts'
 import type { ClipItemSummary } from '../types/models'
 
 const props = withDefaults(
@@ -25,7 +25,7 @@ const emit = defineEmits<{
   (e: 'locate'): void
 }>()
 
-const isWin = isWindowsPlatform()
+const isWin = isDesktopCtrlPlatform()
 
 const isMultiSelected = computed(() => Boolean(props.selectionOrder && props.selectionOrder > 0))
 const displayQuickIndex = computed(() => props.showQuickIndex ?? props.index < 9)

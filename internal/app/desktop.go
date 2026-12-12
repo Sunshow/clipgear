@@ -55,8 +55,9 @@ type DesktopApp struct {
 	updateCtrl    updater.Controller
 	onShutdown    func()
 	unsubCfg      func()
-	quitWails     func()
+	quitWails            func()
 	preShowPopupFn       func()
+	initialStartupFn     func()
 	emitFn               func(eventName string, payload any)
 	setPopupPosFn        func(x, y int)
 	setScratchpadPosFn   func(x, y int)
@@ -137,6 +138,12 @@ func (d *DesktopApp) SetSyncController(ctrl sync.Controller) {
 func (d *DesktopApp) SetPreShowPopupHook(fn func()) {
 	d.mu.Lock()
 	d.preShowPopupFn = fn
+	d.mu.Unlock()
+}
+
+func (d *DesktopApp) SetInitialStartupAction(fn func()) {
+	d.mu.Lock()
+	d.initialStartupFn = fn
 	d.mu.Unlock()
 }
 
@@ -275,7 +282,7 @@ func normalizeWailsAccelerator(sc string) string {
 	return normalizeWailsAcceleratorForOS(runtime.GOOS, sc)
 }
 
-func formatShortcutWin(sc string) string {
+func formatShortcutDesktop(sc string, superLabel string) string {
 	trimmed := strings.TrimSpace(sc)
 	if trimmed == "" {
 		return ""
@@ -305,7 +312,7 @@ func formatShortcutWin(sc string) string {
 		tokens = append(tokens, "Shift")
 	}
 	if hasSuper {
-		tokens = append(tokens, "Win")
+		tokens = append(tokens, superLabel)
 	}
 	key := strings.TrimSpace(parts[len(parts)-1])
 	switch strings.ToLower(key) {
@@ -339,11 +346,19 @@ func formatShortcutWin(sc string) string {
 	return strings.Join(tokens, "+")
 }
 
+func formatShortcutWin(sc string) string {
+	return formatShortcutDesktop(sc, "Win")
+}
+
 func formatShortcutForOS(goos, sc string) string {
-	if goos == "darwin" {
+	switch goos {
+	case "darwin":
 		return formatShortcutMac(sc)
+	case "linux":
+		return formatShortcutDesktop(sc, "Super")
+	default:
+		return formatShortcutWin(sc)
 	}
-	return formatShortcutWin(sc)
 }
 
 func formatShortcutMac(sc string) string {
@@ -626,6 +641,11 @@ func NewDesktopApp(
 			ActivationPolicy: application.ActivationPolicyAccessory,
 		},
 		Windows: winOpts,
+		Linux: application.LinuxOptions{
+			DisableQuitOnLastWindowClosed: true,
+			ApplicationID:                 model.AppBundleID,
+			ProgramName:                   model.AppBundleID,
+		},
 	})
 	d.quitWails = func() {
 		if d.wailsApp != nil {
@@ -671,6 +691,9 @@ func (d *DesktopApp) setupWindows() {
 			HiddenOnTaskbar:                   true,
 			DisableMenu:                       true,
 		},
+		Linux: application.LinuxWindow{
+			WindowIsTranslucent: true,
+		},
 	})
 
 	d.popupWin.OnWindowEvent(events.Common.WindowLostFocus, func(_ *application.WindowEvent) {
@@ -710,6 +733,9 @@ func (d *DesktopApp) setupWindows() {
 			HiddenOnTaskbar:                   true,
 			DisableMenu:                       true,
 		},
+		Linux: application.LinuxWindow{
+			WindowIsTranslucent: true,
+		},
 	})
 
 	d.phrasesWin.OnWindowEvent(events.Common.WindowLostFocus, func(_ *application.WindowEvent) {
@@ -748,6 +774,9 @@ func (d *DesktopApp) setupWindows() {
 			DisableFramelessWindowDecorations: true,
 			HiddenOnTaskbar:                   true,
 			DisableMenu:                       true,
+		},
+		Linux: application.LinuxWindow{
+			WindowIsTranslucent: true,
 		},
 	})
 
@@ -823,7 +852,7 @@ func (d *DesktopApp) closeSettingsWindow() {
 func (d *DesktopApp) setupTray(iconBytes []byte) {
 	tray := d.wailsApp.SystemTray.New()
 	d.tray = tray
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == "windows" || runtime.GOOS == "linux" {
 		if len(iconBytes) == 0 {
 			iconBytes = makeWindowsTrayIconPNG()
 		}
@@ -1138,6 +1167,13 @@ func (d *DesktopApp) setupInitialShortcut() {
 		if reqSvc := parseReopenSettingsRequestArg(os.Args[1:]); reqSvc != "" {
 			d.handlePostResetPermissionRequest(reqSvc)
 		}
+		d.mu.Lock()
+		initFn := d.initialStartupFn
+		d.initialStartupFn = nil
+		d.mu.Unlock()
+		if initFn != nil {
+			initFn()
+		}
 	})
 }
 
@@ -1192,23 +1228,37 @@ func (d *DesktopApp) ToggleKeepAwakeFromShortcut() {
 	}
 }
 
+func (d *DesktopApp) registerGlobalShortcut(rawSc string, actionID string, fn func()) error {
+	if gsp, ok := d.winInt.(platform.GlobalShortcutProvider); ok && gsp.HandlesGlobalShortcuts() {
+		return gsp.RegisterGlobalShortcut(rawSc, actionID, fn)
+	}
+	return d.wailsApp.GlobalShortcut.Register(normalizeWailsAccelerator(rawSc), fn)
+}
+
+func (d *DesktopApp) unregisterGlobalShortcut(rawSc string, actionID string) {
+	if gsp, ok := d.winInt.(platform.GlobalShortcutProvider); ok && gsp.HandlesGlobalShortcuts() {
+		_ = gsp.UnregisterGlobalShortcut(rawSc, actionID)
+		return
+	}
+	_ = d.wailsApp.GlobalShortcut.Unregister(normalizeWailsAccelerator(rawSc))
+}
+
 func (d *DesktopApp) RebindKeepAwakeShortcut(oldSc, newSc string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
 	if oldSc != "" {
-		_ = d.wailsApp.GlobalShortcut.Unregister(normalizeWailsAccelerator(oldSc))
+		d.unregisterGlobalShortcut(oldSc, "keepawake")
 	}
 	if strings.TrimSpace(newSc) == "" {
 		d.boundKeepAwakeShortcut = ""
 		return nil
 	}
-	acc := normalizeWailsAccelerator(newSc)
-	if err := d.wailsApp.GlobalShortcut.Register(acc, func() {
+	if err := d.registerGlobalShortcut(newSc, "keepawake", func() {
 		d.ToggleKeepAwakeFromShortcut()
 	}); err != nil {
 		if oldSc != "" {
-			_ = d.wailsApp.GlobalShortcut.Register(normalizeWailsAccelerator(oldSc), func() {
+			_ = d.registerGlobalShortcut(oldSc, "keepawake", func() {
 				d.ToggleKeepAwakeFromShortcut()
 			})
 		}
@@ -1266,19 +1316,19 @@ func (d *DesktopApp) RebindWindowActionShortcut(action model.WindowAction, oldSc
 		d.boundWindowShortcuts = make(map[model.WindowAction]string, len(windowShortcutSpecs))
 	}
 
+	actionID := "win:" + string(action)
 	if oldSc != "" {
-		_ = d.wailsApp.GlobalShortcut.Unregister(normalizeWailsAccelerator(oldSc))
+		d.unregisterGlobalShortcut(oldSc, actionID)
 	}
 	if strings.TrimSpace(newSc) == "" {
 		delete(d.boundWindowShortcuts, action)
 		return nil
 	}
-	acc := normalizeWailsAccelerator(newSc)
-	if err := d.wailsApp.GlobalShortcut.Register(acc, func() {
+	if err := d.registerGlobalShortcut(newSc, actionID, func() {
 		d.TriggerWindowAction(action, false)
 	}); err != nil {
 		if oldSc != "" {
-			_ = d.wailsApp.GlobalShortcut.Register(normalizeWailsAccelerator(oldSc), func() {
+			_ = d.registerGlobalShortcut(oldSc, actionID, func() {
 				d.TriggerWindowAction(action, false)
 			})
 		}
@@ -1293,18 +1343,17 @@ func (d *DesktopApp) RebindScreenshotShortcut(oldSc, newSc string) error {
 	defer d.mu.Unlock()
 
 	if oldSc != "" {
-		_ = d.wailsApp.GlobalShortcut.Unregister(normalizeWailsAccelerator(oldSc))
+		d.unregisterGlobalShortcut(oldSc, "screenshot")
 	}
 	if strings.TrimSpace(newSc) == "" {
 		d.boundScreenshotShortcut = ""
 		return nil
 	}
-	acc := normalizeWailsAccelerator(newSc)
-	if err := d.wailsApp.GlobalShortcut.Register(acc, func() {
+	if err := d.registerGlobalShortcut(newSc, "screenshot", func() {
 		d.StartScreenshot(false)
 	}); err != nil {
 		if oldSc != "" {
-			_ = d.wailsApp.GlobalShortcut.Register(normalizeWailsAccelerator(oldSc), func() {
+			_ = d.registerGlobalShortcut(oldSc, "screenshot", func() {
 				d.StartScreenshot(false)
 			})
 		}
@@ -1319,18 +1368,17 @@ func (d *DesktopApp) RebindColorPickerShortcut(oldSc, newSc string) error {
 	defer d.mu.Unlock()
 
 	if oldSc != "" {
-		_ = d.wailsApp.GlobalShortcut.Unregister(normalizeWailsAccelerator(oldSc))
+		d.unregisterGlobalShortcut(oldSc, "colorpicker")
 	}
 	if strings.TrimSpace(newSc) == "" {
 		d.boundColorPickerShortcut = ""
 		return nil
 	}
-	acc := normalizeWailsAccelerator(newSc)
-	if err := d.wailsApp.GlobalShortcut.Register(acc, func() {
+	if err := d.registerGlobalShortcut(newSc, "colorpicker", func() {
 		d.StartColorPicker(false)
 	}); err != nil {
 		if oldSc != "" {
-			_ = d.wailsApp.GlobalShortcut.Register(normalizeWailsAccelerator(oldSc), func() {
+			_ = d.registerGlobalShortcut(oldSc, "colorpicker", func() {
 				d.StartColorPicker(false)
 			})
 		}
@@ -1345,18 +1393,17 @@ func (d *DesktopApp) RebindQuickPhraseShortcut(oldSc, newSc string) error {
 	defer d.mu.Unlock()
 
 	if oldSc != "" {
-		_ = d.wailsApp.GlobalShortcut.Unregister(normalizeWailsAccelerator(oldSc))
+		d.unregisterGlobalShortcut(oldSc, "phrases")
 	}
 	if strings.TrimSpace(newSc) == "" {
 		d.boundQuickPhraseShortcut = ""
 		return nil
 	}
-	acc := normalizeWailsAccelerator(newSc)
-	if err := d.wailsApp.GlobalShortcut.Register(acc, func() {
+	if err := d.registerGlobalShortcut(newSc, "phrases", func() {
 		d.TogglePhrasesPopup()
 	}); err != nil {
 		if oldSc != "" {
-			_ = d.wailsApp.GlobalShortcut.Register(normalizeWailsAccelerator(oldSc), func() {
+			_ = d.registerGlobalShortcut(oldSc, "phrases", func() {
 				d.TogglePhrasesPopup()
 			})
 		}
@@ -1371,18 +1418,17 @@ func (d *DesktopApp) RebindScratchpadShortcut(oldSc, newSc string) error {
 	defer d.mu.Unlock()
 
 	if oldSc != "" {
-		_ = d.wailsApp.GlobalShortcut.Unregister(normalizeWailsAccelerator(oldSc))
+		d.unregisterGlobalShortcut(oldSc, "scratchpad")
 	}
 	if strings.TrimSpace(newSc) == "" {
 		d.boundScratchpadShortcut = ""
 		return nil
 	}
-	acc := normalizeWailsAccelerator(newSc)
-	if err := d.wailsApp.GlobalShortcut.Register(acc, func() {
+	if err := d.registerGlobalShortcut(newSc, "scratchpad", func() {
 		d.ToggleScratchpadPopup()
 	}); err != nil {
 		if oldSc != "" {
-			_ = d.wailsApp.GlobalShortcut.Register(normalizeWailsAccelerator(oldSc), func() {
+			_ = d.registerGlobalShortcut(oldSc, "scratchpad", func() {
 				d.ToggleScratchpadPopup()
 			})
 		}
@@ -1492,6 +1538,9 @@ func (d *DesktopApp) ensureScreenshotWindow() *application.WebviewWindow {
 			DisableFramelessWindowDecorations: true,
 			HiddenOnTaskbar:                   true,
 			DisableMenu:                       true,
+		},
+		Linux: application.LinuxWindow{
+			WindowIsTranslucent: true,
 		},
 	})
 	win.RegisterHook(events.Common.WindowClosing, func(e *application.WindowEvent) {
@@ -1656,6 +1705,9 @@ func (d *DesktopApp) ensureColorPickerWindow() *application.WebviewWindow {
 			HiddenOnTaskbar:                   true,
 			DisableMenu:                       true,
 		},
+		Linux: application.LinuxWindow{
+			WindowIsTranslucent: true,
+		},
 	})
 	win.RegisterHook(events.Common.WindowClosing, func(e *application.WindowEvent) {
 		d.HideColorPickerOverlay()
@@ -1801,19 +1853,18 @@ func (d *DesktopApp) RebindGlobalShortcut(oldSc, newSc string) error {
 	defer d.mu.Unlock()
 
 	if oldSc != "" {
-		_ = d.wailsApp.GlobalShortcut.Unregister(normalizeWailsAccelerator(oldSc))
+		d.unregisterGlobalShortcut(oldSc, "global")
 	}
 	if strings.TrimSpace(newSc) == "" {
 		d.boundGlobalShortcut = ""
 		d.shortcutConflict = ""
 		return nil
 	}
-	acc := normalizeWailsAccelerator(newSc)
-	if err := d.wailsApp.GlobalShortcut.Register(acc, func() {
+	if err := d.registerGlobalShortcut(newSc, "global", func() {
 		d.TogglePopup()
 	}); err != nil {
 		if oldSc != "" {
-			_ = d.wailsApp.GlobalShortcut.Register(normalizeWailsAccelerator(oldSc), func() {
+			_ = d.registerGlobalShortcut(oldSc, "global", func() {
 				d.TogglePopup()
 			})
 		}
@@ -1822,6 +1873,10 @@ func (d *DesktopApp) RebindGlobalShortcut(oldSc, newSc string) error {
 	d.boundGlobalShortcut = newSc
 	d.shortcutConflict = ""
 	return nil
+}
+
+type namedFloatingPanelConfigurer interface {
+	ConfigureFloatingPanelNamed(nativeWindowPtr uintptr, title string, x, y, w, h int) error
 }
 
 type trayPopupOriginComputer interface {
@@ -1949,7 +2004,9 @@ func (d *DesktopApp) showPopupInternal(fromTrayClick bool) {
 		}
 	}
 
+	var targetX, targetY int
 	setPos := func(x, y int) {
+		targetX, targetY = x, y
 		if d.setPopupPosFn != nil {
 			d.setPopupPosFn(x, y)
 		}
@@ -1983,7 +2040,11 @@ func (d *DesktopApp) showPopupInternal(fromTrayClick bool) {
 	if d.popupWin != nil {
 		if nw := d.popupWin.NativeWindow(); nw != nil {
 			nwPtr = uintptr(nw)
-			_ = d.winInt.ConfigureFloatingPanel(nwPtr)
+			if namedCfg, ok := d.winInt.(namedFloatingPanelConfigurer); ok {
+				_ = namedCfg.ConfigureFloatingPanelNamed(nwPtr, "ClipGear", targetX, targetY, PopupWidth, PopupHeight)
+			} else {
+				_ = d.winInt.ConfigureFloatingPanel(nwPtr)
+			}
 		}
 		d.popupWin.Show()
 		d.popupWin.Focus()
@@ -2074,7 +2135,9 @@ func (d *DesktopApp) ShowPhrasesPopup() {
 
 	// 快捷短语面板无唤醒搜索框（1~0 / 方向键 / 回车直接触发，编辑槽位时用户恰需保留原中文输入法），
 	// 不在此处切换输入法，避免关闭面板触发 ⌘V 的瞬间因 TISSelectInputSource 唤醒第三方输入法阻塞目标窗口事件流。
+	var phraseX, phraseY int
 	if x, y, err := d.winInt.ComputePopupOrigin(platform.PopupPosition(cfg.PopupPosition), PhrasesPopupWidth, PhrasesPopupHeight); err == nil {
+		phraseX, phraseY = x, y
 		if d.phrasesWin != nil {
 			d.phrasesWin.SetPosition(x, y)
 		}
@@ -2083,7 +2146,11 @@ func (d *DesktopApp) ShowPhrasesPopup() {
 	if d.phrasesWin != nil {
 		if nw := d.phrasesWin.NativeWindow(); nw != nil {
 			nwPtr = uintptr(nw)
-			_ = d.winInt.ConfigureFloatingPanel(nwPtr)
+			if namedCfg, ok := d.winInt.(namedFloatingPanelConfigurer); ok {
+				_ = namedCfg.ConfigureFloatingPanelNamed(nwPtr, "ClipGear Quick Phrases", phraseX, phraseY, PhrasesPopupWidth, PhrasesPopupHeight)
+			} else {
+				_ = d.winInt.ConfigureFloatingPanel(nwPtr)
+			}
 		}
 		d.phrasesWin.Show()
 		d.phrasesWin.Focus()
@@ -2445,6 +2512,8 @@ func (d *DesktopApp) ShowScratchpadPopup() {
 	}
 	d.suppressScratchpadBlurUntil.Store(time.Now().Add(180 * time.Millisecond).UnixMilli())
 
+	var scratchX, scratchY int
+	var haveScratchPos bool
 	if !alreadyVisible {
 		d.mu.Lock()
 		d.ensureScratchpadPosLoadedLocked()
@@ -2461,9 +2530,11 @@ func (d *DesktopApp) ShowScratchpadPopup() {
 				ScratchpadPopupHeight,
 				d.screenWorkAreas(),
 			)
+			scratchX, scratchY, haveScratchPos = clampedX, clampedY, true
 			d.applyScratchpadPosition(clampedX, clampedY)
 		} else if d.winInt != nil {
 			if x, y, err := d.winInt.ComputePopupOrigin(platform.PopupPosition(cfg.PopupPosition), ScratchpadPopupWidth, ScratchpadPopupHeight); err == nil {
+				scratchX, scratchY, haveScratchPos = x, y, true
 				d.applyScratchpadPosition(x, y)
 			}
 		}
@@ -2472,7 +2543,11 @@ func (d *DesktopApp) ShowScratchpadPopup() {
 	if d.scratchpadWin != nil {
 		if nw := d.scratchpadWin.NativeWindow(); nw != nil {
 			nwPtr = uintptr(nw)
-			_ = d.winInt.ConfigureFloatingPanel(nwPtr)
+			if namedCfg, ok := d.winInt.(namedFloatingPanelConfigurer); ok && haveScratchPos {
+				_ = namedCfg.ConfigureFloatingPanelNamed(nwPtr, "ClipGear Scratchpad", scratchX, scratchY, ScratchpadPopupWidth, ScratchpadPopupHeight)
+			} else {
+				_ = d.winInt.ConfigureFloatingPanel(nwPtr)
+			}
 		}
 		d.scratchpadWin.Show()
 		d.scratchpadWin.Focus()

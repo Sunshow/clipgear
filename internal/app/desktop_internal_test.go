@@ -295,6 +295,27 @@ func TestNormalizeWailsAcceleratorAndFormatShowMenuLabel(t *testing.T) {
 		t.Fatal("expected Ctrl+F to be rejected as reserved popup shortcut on Windows")
 	}
 
+	// Linux / Omarchy formatting & shortcut validation (uses "Super" instead of "Win", allows Super+V if free in WM)
+	if got := formatShortcutForOS("linux", "Shift+Super+V"); got != "Shift+Super+V" {
+		t.Fatalf("formatShortcutForOS(linux, Shift+Super+V) = %q, want Shift+Super+V", got)
+	}
+	if got := formatShowMenuLabelForOS("linux", "Alt+Shift+V"); got != "显示 ClipGear (Alt+Shift+V)" {
+		t.Fatalf("formatShowMenuLabelForOS(linux, Alt+Shift+V) = %q", got)
+	}
+	linuxCfg := config.DefaultConfigForOS("linux")
+	if err := validateAndNormalizeShortcutsForOS("linux", &linuxCfg); err != nil {
+		t.Fatalf("expected default Linux shortcuts to pass validation, got %v", err)
+	}
+	linuxCfg.GlobalShortcut = "Shift+Super+V"
+	if err := validateAndNormalizeShortcutsForOS("linux", &linuxCfg); err != nil {
+		t.Fatalf("expected Shift+Super+V to pass Linux validation, got %v", err)
+	}
+	linuxSysReserved := config.DefaultConfigForOS("linux")
+	linuxSysReserved.GlobalShortcut = "Ctrl+Q"
+	if err := validateAndNormalizeShortcutsForOS("linux", &linuxSysReserved); err == nil {
+		t.Fatal("expected Ctrl+Q to be rejected as reserved shortcut on Linux")
+	}
+
 	// Verify Windows colored tray icon PNG generator produces valid PNG
 	winTrayPNG := makeWindowsTrayIconPNG()
 	if len(winTrayPNG) < 8 || !bytes.Equal(winTrayPNG[:8], []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}) {

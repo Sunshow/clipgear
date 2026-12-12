@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { defaultBackendAPI, type BackendAPI } from '../api/bridge'
-import { isPrimaryModifierOnly, isWindowsPlatform } from '../utils/shortcuts'
+import { isDesktopCtrlPlatform, isPrimaryModifierOnly } from '../utils/shortcuts'
 import type {
   ScreenshotSelectionInput,
   ScreenshotSessionInfo,
@@ -23,7 +23,7 @@ const props = withDefaults(defineProps<{ api?: BackendAPI }>(), {
   api: () => defaultBackendAPI,
 })
 
-const isWin = isWindowsPlatform()
+const isWin = isDesktopCtrlPlatform()
 
 const rootEl = ref<HTMLElement | null>(null)
 const session = ref<ScreenshotSessionInfo | null>(null)

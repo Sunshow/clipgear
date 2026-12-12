@@ -1,9 +1,16 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import type { ClipItemDetail } from '../types/models'
-import { isWindowsPlatform } from '../utils/shortcuts'
+import { detectHostPlatform, isDesktopCtrlPlatform } from '../utils/shortcuts'
 
-const isWin = isWindowsPlatform()
+const hostPlatform = detectHostPlatform()
+const isWin = isDesktopCtrlPlatform()
+const revealInFolderLabel =
+  hostPlatform === 'windows'
+    ? '在资源管理器中显示'
+    : hostPlatform === 'linux'
+      ? '在文件管理器中显示'
+      : '在 Finder 中显示'
 
 const props = defineProps<{
   detail: ClipItemDetail
@@ -130,7 +137,7 @@ const totalFileBytes = computed(() => {
           class="px-2 py-0.5 text-xs rounded bg-neutral-500/12 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-500/22"
           @click="emit('revealItem', -1)"
         >
-          {{ isWin ? '在资源管理器中显示' : '在 Finder 中显示' }}
+          {{ revealInFolderLabel }}
         </button>
         <button
           v-if="canSaveAs && !editing"
@@ -249,7 +256,7 @@ const totalFileBytes = computed(() => {
               <button
                 type="button"
                 data-testid="preview-file-reveal-btn"
-                :title="isWin ? '在资源管理器中显示' : '在 Finder 中显示'"
+                :title="revealInFolderLabel"
                 class="px-1.5 py-0.5 text-[10px] rounded bg-neutral-500/12 text-neutral-700 dark:text-neutral-300 hover:bg-neutral-500/22"
                 @click="emit('revealItem', idx)"
               >

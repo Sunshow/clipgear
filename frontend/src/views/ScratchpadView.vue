@@ -3,8 +3,9 @@ import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import { defaultBackendAPI, type BackendAPI } from '../api/bridge'
 import { useTheme } from '../composables/useTheme'
 import {
+  detectHostPlatform,
+  isDesktopCtrlPlatform,
   isPrimaryModifierOnly,
-  isWindowsPlatform,
   matchesShortcut,
   withDefaultShortcuts,
 } from '../utils/shortcuts'
@@ -18,7 +19,8 @@ const props = withDefaults(defineProps<{ api?: BackendAPI }>(), {
   api: () => defaultBackendAPI,
 })
 
-const isWin = isWindowsPlatform()
+const hostPlatform = detectHostPlatform()
+const isWin = isDesktopCtrlPlatform()
 
 const config = ref<AppConfig | null>(null)
 const notes = ref<ScratchNote[]>([])
@@ -43,7 +45,7 @@ let unmounted = false
 const themeMode = computed(() => config.value?.theme ?? 'system')
 useTheme(themeMode)
 
-const effectiveShortcuts = computed(() => withDefaultShortcuts(config.value ?? {}, isWin))
+const effectiveShortcuts = computed(() => withDefaultShortcuts(config.value ?? {}, hostPlatform))
 
 const activeNote = computed<ScratchNote | null>(() => {
   if (!notes.value.length) return null

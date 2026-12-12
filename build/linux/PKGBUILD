@@ -1,0 +1,92 @@
+# Maintainer: Sunshow <https://github.com/Sunshow/clipgear>
+# Arch Linux / Omarchy (Hyprland + Wayland + UWSM) PKGBUILD
+# Local build from repository:
+#   cd build/linux && makepkg -si
+
+pkgname=clipgear
+pkgver=0.7.0
+pkgrel=1
+pkgdesc="Cross-platform local-first clipboard manager with native Hyprland/Omarchy Wayland support and zero-knowledge E2EE sync"
+arch=('x86_64' 'aarch64')
+url="https://github.com/Sunshow/clipgear"
+license=('MIT')
+depends=(
+  'gtk4'
+  'webkitgtk-6.0'
+  'wl-clipboard'
+)
+optdepends=(
+  'grim: native Wayland/Hyprland screen capture and screen color picker'
+  'libsecret: Freedesktop D-Bus Secret Service keyring integration'
+  'fcitx5: automatic input method switching on popup wake'
+  'wtype: fallback Wayland keystroke simulation outside Hyprland'
+)
+makedepends=(
+  'go'
+  'nodejs'
+  'pnpm'
+  'pkgconf'
+  'gcc'
+)
+options=('!lto')
+
+_resolve_repo_root() {
+  if [[ -f "${startdir}/../../go.mod" && -d "${startdir}/../../cmd/desktop" ]]; then
+    (cd "${startdir}/../.." && pwd)
+    return 0
+  fi
+  if [[ -d "${srcdir}/clipgear-${pkgver}" ]]; then
+    echo "${srcdir}/clipgear-${pkgver}"
+    return 0
+  fi
+  echo "Unable to locate ClipGear source tree" >&2
+  return 1
+}
+
+prepare() {
+  local repo_root
+  repo_root="$(_resolve_repo_root)"
+  rm -rf "${srcdir}/build-src"
+  mkdir -p "${srcdir}/build-src"
+  tar -C "${repo_root}" \
+    --exclude='.git' \
+    --exclude='bin' \
+    --exclude='build/bin' \
+    --exclude='build/linux/pkg' \
+    --exclude='build/linux/src' \
+    --exclude='frontend/node_modules' \
+    --exclude='frontend/dist' \
+    -cf - . | tar -C "${srcdir}/build-src" -xf -
+}
+
+build() {
+  cd "${srcdir}/build-src"
+
+  pnpm --dir frontend install --frozen-lockfile
+  VITE_APP_VERSION="${pkgver}" pnpm --dir frontend build
+
+  export CGO_CPPFLAGS="${CPPFLAGS}"
+  export CGO_CFLAGS="${CFLAGS}"
+  export CGO_CXXFLAGS="${CXXFLAGS}"
+  export CGO_LDFLAGS="${LDFLAGS}"
+  export CGO_ENABLED=1
+
+  go build \
+    -buildmode=pie \
+    -trimpath \
+    -mod=readonly \
+    -modcacherw \
+    -ldflags="-linkmode=external -s -w -X clipgear/pkg/model.Version=${pkgver}" \
+    -o bin/clipgear \
+    ./cmd/desktop
+
+  go run build/linux/gen_icon.go -size 256 build/bin/com.sunshow.clipgear.png
+}
+
+package() {
+  cd "${srcdir}/build-src"
+  DESTDIR="${pkgdir}" PREFIX="/usr" bash build/linux/install.sh \
+    --bin bin/clipgear \
+    --desktop build/linux/com.sunshow.clipgear.desktop \
+    --icon build/bin/com.sunshow.clipgear.png
+}

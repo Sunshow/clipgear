@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -124,7 +125,9 @@ func (c *Coordinator) handleSnapshot(ctx context.Context, snap platform.RawSnaps
 			srcApp = *info
 		}
 	}
-	if srcApp.BundleID != "" && slices.Contains(cfg.IgnoredAppBundleIDs, srcApp.BundleID) {
+	if srcApp.BundleID != "" && slices.ContainsFunc(cfg.IgnoredAppBundleIDs, func(ig string) bool {
+		return strings.EqualFold(strings.TrimSpace(ig), strings.TrimSpace(srcApp.BundleID))
+	}) {
 		return
 	}
 

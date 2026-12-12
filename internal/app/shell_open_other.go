@@ -3,9 +3,14 @@
 package app
 
 import (
+	"context"
 	"errors"
+	"net/url"
 	"path/filepath"
 	"runtime"
+	"time"
+
+	"github.com/godbus/dbus/v5"
 )
 
 func platformOpenBrowserURL(openCmd string, cleanURL string) error {
@@ -52,5 +57,35 @@ func platformRevealLocalPaths(openCmd string, absPaths []string) error {
 		}
 		return startAndReapCommand("open", args...)
 	}
+	if runtime.GOOS == "linux" {
+		if revealViaFreedesktopFileManager(absPaths) == nil {
+			return nil
+		}
+	}
 	return startAndReapCommand("xdg-open", filepath.Dir(first))
+}
+
+func revealViaFreedesktopFileManager(absPaths []string) error {
+	uris := make([]string, 0, len(absPaths))
+	for _, p := range absPaths {
+		clean := filepath.Clean(p)
+		if clean == "" || clean == "." {
+			continue
+		}
+		u := url.URL{Scheme: "file", Path: filepath.ToSlash(clean)}
+		uris = append(uris, u.String())
+	}
+	if len(uris) == 0 {
+		return errors.New("empty file URI list")
+	}
+	conn, err := dbus.ConnectSessionBus()
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+	defer cancel()
+	obj := conn.Object("org.freedesktop.FileManager1", dbus.ObjectPath("/org/freedesktop/FileManager1"))
+	return obj.CallWithContext(ctx, "org.freedesktop.FileManager1.ShowItems", 0, uris, "").Err
 }

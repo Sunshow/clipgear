@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=ClipGear
+GenericName=Clipboard Manager
+GenericName[zh_CN]=剪贴板管理工具
+Comment=Cross-platform local-first clipboard manager
+Comment[zh_CN]=跨平台本地优先高性能剪贴板管理工具
+Exec=clipgear
+TryExec=clipgear
+Icon=com.sunshow.clipgear
+Terminal=false
+Categories=Utility;
+Keywords=clipboard;paste;history;wayland;hyprland;omarchy;
+StartupWMClass=com.sunshow.clipgear
+StartupNotify=false

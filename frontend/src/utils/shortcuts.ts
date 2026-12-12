@@ -1,6 +1,6 @@
 import type { AppConfig } from '../types/models'
 
-export type HostPlatform = 'darwin' | 'windows'
+export type HostPlatform = 'darwin' | 'windows' | 'linux'
 
 let platformOverride: HostPlatform | null = null
 
@@ -8,22 +8,55 @@ export function setPlatformOverrideForTest(platform: HostPlatform | null): void 
   platformOverride = platform
 }
 
-export function isWindowsPlatform(): boolean {
+export function detectHostPlatform(): HostPlatform {
   if (platformOverride) {
-    return platformOverride === 'windows'
+    return platformOverride
   }
   if (typeof navigator === 'undefined') {
-    return false
+    return 'darwin'
   }
   const ua = navigator.userAgent || ''
-  return /Windows NT/i.test(ua)
+  if (/Windows NT/i.test(ua)) {
+    return 'windows'
+  }
+  if (/\bLinux\b/i.test(ua) && !/\bAndroid\b/i.test(ua)) {
+    return 'linux'
+  }
+  return 'darwin'
+}
+
+export function isWindowsPlatform(): boolean {
+  return detectHostPlatform() === 'windows'
+}
+
+export function isLinuxPlatform(): boolean {
+  return detectHostPlatform() === 'linux'
+}
+
+export function isMacPlatform(): boolean {
+  return detectHostPlatform() === 'darwin'
+}
+
+export function isDesktopCtrlPlatform(): boolean {
+  return detectHostPlatform() !== 'darwin'
+}
+
+function resolvePlatformArg(arg?: HostPlatform | boolean): HostPlatform {
+  if (typeof arg === 'string') {
+    return arg
+  }
+  if (typeof arg === 'boolean') {
+    return arg ? 'windows' : 'darwin'
+  }
+  return detectHostPlatform()
 }
 
 export function isPrimaryModifierOnly(
   e: KeyboardEvent,
-  isWin: boolean = isWindowsPlatform(),
+  platformOrIsWin?: HostPlatform | boolean,
 ): boolean {
-  if (isWin) {
+  const plat = resolvePlatformArg(platformOrIsWin)
+  if (plat !== 'darwin') {
     return Boolean(e.ctrlKey) && !e.metaKey && !e.altKey && !e.shiftKey
   }
   return Boolean(e.metaKey) && !e.ctrlKey && !e.altKey && !e.shiftKey
@@ -143,10 +176,17 @@ export const WINDOWS_DEFAULT_SHORTCUTS: Record<ShortcutField, string> = {
   ...EMPTY_WINDOW_SHORTCUTS,
 }
 
+export const LINUX_DEFAULT_SHORTCUTS: Record<ShortcutField, string> = {
+  ...WINDOWS_DEFAULT_SHORTCUTS,
+}
+
 export function getDefaultShortcuts(
-  isWin: boolean = isWindowsPlatform(),
+  platformOrIsWin?: HostPlatform | boolean,
 ): Record<ShortcutField, string> {
-  return isWin ? WINDOWS_DEFAULT_SHORTCUTS : DEFAULT_SHORTCUTS
+  const plat = resolvePlatformArg(platformOrIsWin)
+  if (plat === 'windows') return WINDOWS_DEFAULT_SHORTCUTS
+  if (plat === 'linux') return LINUX_DEFAULT_SHORTCUTS
+  return DEFAULT_SHORTCUTS
 }
 
 export const SHORTCUT_FIELD_LABELS: Record<ShortcutField, string> = {
@@ -277,6 +317,11 @@ const RESERVED_SYSTEM_SHORTCUTS_WIN: Record<string, string> = {
   'Ctrl+Q': '退出应用',
   'Ctrl+,': '打开偏好设置',
   'Super+V': 'Windows 系统剪贴板历史',
+}
+
+const RESERVED_SYSTEM_SHORTCUTS_LINUX: Record<string, string> = {
+  'Ctrl+Q': '退出应用',
+  'Ctrl+,': '打开偏好设置',
 }
 
 const RESERVED_POPUP_SHORTCUTS_WIN: Record<string, string> = {
@@ -452,16 +497,17 @@ const KEY_DISPLAY_MAP_WIN: Record<string, string> = {
 
 export function formatShortcutDisplay(
   shortcut: string | undefined | null,
-  isWin: boolean = isWindowsPlatform(),
+  platformOrIsWin?: HostPlatform | boolean,
 ): string {
   const parsed = parseShortcut(shortcut)
   if (!parsed) return ''
-  if (isWin) {
+  const plat = resolvePlatformArg(platformOrIsWin)
+  if (plat !== 'darwin') {
     const tokens: string[] = []
     if (parsed.ctrl) tokens.push('Ctrl')
     if (parsed.alt) tokens.push('Alt')
     if (parsed.shift) tokens.push('Shift')
-    if (parsed.superKey) tokens.push('Win')
+    if (parsed.superKey) tokens.push(plat === 'linux' ? 'Super' : 'Win')
     tokens.push(KEY_DISPLAY_MAP_WIN[parsed.key] ?? parsed.key)
     return tokens.join('+')
   }
@@ -493,30 +539,36 @@ export function validateShortcutCandidate(
   field: ShortcutField,
   candidate: string,
   currentCfg: Partial<Pick<AppConfig, ShortcutField>>,
-  isWin: boolean = isWindowsPlatform(),
+  platformOrIsWin?: HostPlatform | boolean,
 ): string | null {
   const canonical = canonicalizeShortcut(candidate)
   if (!canonical) return null
 
-  const sysMap = isWin ? RESERVED_SYSTEM_SHORTCUTS_WIN : RESERVED_SYSTEM_SHORTCUTS_MAC
-  const popupMap = isWin ? RESERVED_POPUP_SHORTCUTS_WIN : RESERVED_POPUP_SHORTCUTS_MAC
+  const plat = resolvePlatformArg(platformOrIsWin)
+  const sysMap =
+    plat === 'windows'
+      ? RESERVED_SYSTEM_SHORTCUTS_WIN
+      : plat === 'linux'
+        ? RESERVED_SYSTEM_SHORTCUTS_LINUX
+        : RESERVED_SYSTEM_SHORTCUTS_MAC
+  const popupMap = plat !== 'darwin' ? RESERVED_POPUP_SHORTCUTS_WIN : RESERVED_POPUP_SHORTCUTS_MAC
 
   const sysReserved = sysMap[canonical]
   if (sysReserved) {
-    return `快捷键 ${formatShortcutDisplay(canonical, isWin)} 已被系统功能「${sysReserved}」保留`
+    return `快捷键 ${formatShortcutDisplay(canonical, plat)} 已被系统功能「${sysReserved}」保留`
   }
 
   if (POPUP_SCOPED_SHORTCUT_FIELDS.has(field)) {
     const popupReserved = popupMap[canonical]
     if (popupReserved) {
-      return `快捷键 ${formatShortcutDisplay(canonical, isWin)} 已被弹窗内置功能「${popupReserved}」占用`
+      return `快捷键 ${formatShortcutDisplay(canonical, plat)} 已被弹窗内置功能「${popupReserved}」占用`
     }
   }
 
   for (const other of ALL_SHORTCUT_FIELDS) {
     if (other === field) continue
     if (canonicalizeShortcut(currentCfg[other]) === canonical) {
-      return `快捷键冲突：「${SHORTCUT_FIELD_LABELS[other]}」已使用 ${formatShortcutDisplay(canonical, isWin)}`
+      return `快捷键冲突：「${SHORTCUT_FIELD_LABELS[other]}」已使用 ${formatShortcutDisplay(canonical, plat)}`
     }
   }
 
@@ -525,9 +577,9 @@ export function validateShortcutCandidate(
 
 export function withDefaultShortcuts<T extends Partial<AppConfig>>(
   raw: T,
-  isWin: boolean = isWindowsPlatform(),
+  platformOrIsWin?: HostPlatform | boolean,
 ): T & Required<Pick<AppConfig, ShortcutField>> {
-  const defaults = getDefaultShortcuts(isWin)
+  const defaults = getDefaultShortcuts(platformOrIsWin)
   const merged: Record<string, unknown> = { ...raw }
   for (const field of ALL_SHORTCUT_FIELDS) {
     if (raw[field] === undefined) {
@@ -565,7 +617,7 @@ export function isOptionOnlyModifier(e: KeyboardEvent): boolean {
 export function matchesPhraseGroupSwitch(
   e: KeyboardEvent,
   quickPhraseShortcut: string | undefined | null,
-  _isWin: boolean = isWindowsPlatform(),
+  _platformOrIsWin?: HostPlatform | boolean,
 ): number | null {
   const slotNum = extractDigitSlotNum(e)
   if (slotNum === null || slotNum < 1 || slotNum > 9) {
@@ -591,13 +643,14 @@ export interface PhraseSlotKeyAction {
 export function resolvePhraseSlotKeyAction(
   e: KeyboardEvent,
   quickPhraseShortcut: string | undefined | null,
-  isWin: boolean = isWindowsPlatform(),
+  platformOrIsWin?: HostPlatform | boolean,
 ): PhraseSlotKeyAction | null {
+  const plat = resolvePlatformArg(platformOrIsWin)
   const slotNum = extractDigitSlotNum(e)
   if (slotNum === null) {
     return null
   }
-  if (matchesPhraseGroupSwitch(e, quickPhraseShortcut, isWin) !== null) {
+  if (matchesPhraseGroupSwitch(e, quickPhraseShortcut, plat) !== null) {
     return null
   }
   // 单纯按住 Option/Alt + 数字 固定为「仅粘贴不回车」
@@ -609,7 +662,7 @@ export function resolvePhraseSlotKeyAction(
     return { slotNum, autoSubmit: true }
   }
   // macOS 上按 ⌘ + 1~0 与主剪贴板面板肌肉记忆一致，直接触发对应槽位发送
-  if (!isWin && isPrimaryModifierOnly(e, false)) {
+  if (plat === 'darwin' && isPrimaryModifierOnly(e, 'darwin')) {
     return { slotNum, autoSubmit: true }
   }
   // 兼容用户按下唤起热键（如 ⇧⌘K 或 Alt+Shift+K）后手指尚未完全松开修饰键就立即按 1~0 的连贯操作

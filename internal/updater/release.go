@@ -1,9 +1,11 @@
 package updater
 
 import (
+	"archive/tar"
 	"archive/zip"
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -81,16 +83,24 @@ func SelectReleaseAsset(assets []ReleaseAsset, goos, goarch string, winPreferSet
 
 	var checksumsURL string
 	var winChecksumFallback string
+	var linuxChecksumFallback string
 	for _, a := range assets {
 		lower := strings.ToLower(strings.TrimSpace(a.Name))
 		if lower == "checksums.txt" {
 			checksumsURL = a.BrowserDownloadURL
 		} else if lower == "checksums_windows.txt" {
 			winChecksumFallback = a.BrowserDownloadURL
+		} else if lower == "checksums_linux.txt" {
+			linuxChecksumFallback = a.BrowserDownloadURL
 		}
 	}
-	if checksumsURL == "" && goos == "windows" {
-		checksumsURL = winChecksumFallback
+	if checksumsURL == "" {
+		switch goos {
+		case "windows":
+			checksumsURL = winChecksumFallback
+		case "linux":
+			checksumsURL = linuxChecksumFallback
+		}
 	}
 
 	switch goos {
@@ -136,6 +146,31 @@ func SelectReleaseAsset(assets []ReleaseAsset, goos, goarch string, winPreferSet
 			if setupMatch != nil {
 				return SelectedAsset{Asset: *setupMatch, ChecksumsURL: checksumsURL}, true
 			}
+		}
+	case "linux":
+		var tarGzMatch *ReleaseAsset
+		var appImageMatch *ReleaseAsset
+		for i := range assets {
+			a := &assets[i]
+			lower := strings.ToLower(strings.TrimSpace(a.Name))
+			if !strings.Contains(lower, "linux") || !matchesArchToken(lower, archLabel) {
+				continue
+			}
+			if strings.HasSuffix(lower, ".tar.gz") || strings.HasSuffix(lower, ".tgz") {
+				if tarGzMatch == nil {
+					tarGzMatch = a
+				}
+			} else if strings.HasSuffix(lower, ".appimage") {
+				if appImageMatch == nil {
+					appImageMatch = a
+				}
+			}
+		}
+		if tarGzMatch != nil {
+			return SelectedAsset{Asset: *tarGzMatch, ChecksumsURL: checksumsURL}, true
+		}
+		if appImageMatch != nil {
+			return SelectedAsset{Asset: *appImageMatch, ChecksumsURL: checksumsURL}, true
 		}
 	}
 	return SelectedAsset{}, false
@@ -470,4 +505,78 @@ func ExtractExeFromPortableZip(zipPath, destExePath string) error {
 		return err
 	}
 	return out.Close()
+}
+
+// ExtractBinaryFromLinuxTarGz extracts the `clipgear` ELF executable from a Linux .tar.gz archive
+// to destBinPath, verifying the standard \x7fELF magic header and guarding against tar-slip traversal.
+func ExtractBinaryFromLinuxTarGz(tarGzPath, destBinPath string) error {
+	f, err := os.Open(tarGzPath)
+	if err != nil {
+		return fmt.Errorf("打开 Linux 更新包失败: %w", err)
+	}
+	defer f.Close()
+
+	gzr, err := gzip.NewReader(f)
+	if err != nil {
+		return fmt.Errorf("解压 Linux 更新包失败: %w", err)
+	}
+	defer gzr.Close()
+
+	tr := tar.NewReader(gzr)
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return fmt.Errorf("读取 Linux 更新归档失败: %w", err)
+		}
+		if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA {
+			continue
+		}
+		base := strings.ToLower(filepath.Base(strings.ReplaceAll(hdr.Name, `\`, `/`)))
+		if base != "clipgear" {
+			continue
+		}
+		if hdr.Size <= 4 || hdr.Size > maxPackageBytes {
+			return errors.New("Linux 更新包内可执行文件大小异常")
+		}
+
+		if err := os.MkdirAll(filepath.Dir(destBinPath), 0o755); err != nil {
+			return err
+		}
+		out, err := os.OpenFile(destBinPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o755)
+		if err != nil {
+			return fmt.Errorf("创建新版本可执行文件失败: %w", err)
+		}
+
+		elfMagic := make([]byte, 4)
+		if _, err := io.ReadFull(tr, elfMagic); err != nil || !bytes.Equal(elfMagic, []byte{0x7f, 'E', 'L', 'F'}) {
+			_ = out.Close()
+			_ = os.Remove(destBinPath)
+			return errors.New("更新包中的可执行文件不是有效的 Linux ELF 程序")
+		}
+		if _, err := out.Write(elfMagic); err != nil {
+			_ = out.Close()
+			_ = os.Remove(destBinPath)
+			return err
+		}
+		if _, err := io.Copy(out, io.LimitReader(tr, maxPackageBytes)); err != nil {
+			_ = out.Close()
+			_ = os.Remove(destBinPath)
+			return err
+		}
+		if err := out.Chmod(0o755); err != nil {
+			_ = out.Close()
+			_ = os.Remove(destBinPath)
+			return err
+		}
+		if err := out.Sync(); err != nil {
+			_ = out.Close()
+			_ = os.Remove(destBinPath)
+			return err
+		}
+		return out.Close()
+	}
+	return errors.New("Linux 更新归档中未找到可执行文件 clipgear")
 }

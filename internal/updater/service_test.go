@@ -1,8 +1,10 @@
 package updater_test
 
 import (
+	"archive/tar"
 	"archive/zip"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -111,6 +113,8 @@ func TestSelectReleaseAsset_ChecksumsAndPathHelpers(t *testing.T) {
 		{Name: "ClipGear_0.2.0_windows_x64.zip", BrowserDownloadURL: "https://example.com/win-x64.zip", Size: 210},
 		{Name: "ClipGear_0.2.0_windows_arm64_setup.exe", BrowserDownloadURL: "https://example.com/win-arm64-setup.exe", Size: 220},
 		{Name: "ClipGear_0.2.0_windows_arm64.zip", BrowserDownloadURL: "https://example.com/win-arm64.zip", Size: 230},
+		{Name: "ClipGear_0.2.0_linux_x64.tar.gz", BrowserDownloadURL: "https://example.com/linux-x64.tar.gz", Size: 180},
+		{Name: "ClipGear_0.2.0_linux_arm64.tar.gz", BrowserDownloadURL: "https://example.com/linux-arm64.tar.gz", Size: 175},
 		{Name: "checksums.txt", BrowserDownloadURL: "https://example.com/checksums.txt", Size: 50},
 	}
 
@@ -133,6 +137,34 @@ func TestSelectReleaseAsset_ChecksumsAndPathHelpers(t *testing.T) {
 	winArmSetup, ok := updater.SelectReleaseAsset(assets, "windows", "arm64", true)
 	if !ok || winArmSetup.Asset.Name != "ClipGear_0.2.0_windows_arm64_setup.exe" {
 		t.Fatalf("expected arm64 _setup.exe, got %+v", winArmSetup)
+	}
+	linuxX64, ok := updater.SelectReleaseAsset(assets, "linux", "amd64", false)
+	if !ok || linuxX64.Asset.Name != "ClipGear_0.2.0_linux_x64.tar.gz" || linuxX64.ChecksumsURL == "" {
+		t.Fatalf("expected linux x64 .tar.gz, got ok=%v %+v", ok, linuxX64)
+	}
+	linuxArm, ok := updater.SelectReleaseAsset(assets, "linux", "arm64", false)
+	if !ok || linuxArm.Asset.Name != "ClipGear_0.2.0_linux_arm64.tar.gz" {
+		t.Fatalf("expected linux arm64 .tar.gz, got ok=%v %+v", ok, linuxArm)
+	}
+
+	// Verify ExtractBinaryFromLinuxTarGz validates ELF magic header
+	tarDir := t.TempDir()
+	validTar := filepath.Join(tarDir, "valid_linux.tar.gz")
+	elfPayload := append([]byte{0x7f, 'E', 'L', 'F'}, []byte("fake-elf-body")...)
+	writeTestLinuxTarGz(t, validTar, "ClipGear/clipgear", elfPayload)
+	extractedBin := filepath.Join(tarDir, "out", "clipgear")
+	if err := updater.ExtractBinaryFromLinuxTarGz(validTar, extractedBin); err != nil {
+		t.Fatalf("ExtractBinaryFromLinuxTarGz(valid): %v", err)
+	}
+	gotELF, err := os.ReadFile(extractedBin)
+	if err != nil || !bytes.Equal(gotELF, elfPayload) {
+		t.Fatalf("extracted ELF mismatch: err=%v got=%x", err, gotELF)
+	}
+
+	badTar := filepath.Join(tarDir, "bad_linux.tar.gz")
+	writeTestLinuxTarGz(t, badTar, "clipgear", []byte("#!/bin/sh\necho not-elf\n"))
+	if err := updater.ExtractBinaryFromLinuxTarGz(badTar, filepath.Join(tarDir, "bad_out")); err == nil {
+		t.Fatal("expected ExtractBinaryFromLinuxTarGz to reject non-ELF binary")
 	}
 
 	sumA := strings.Repeat("a", 64)
@@ -159,6 +191,32 @@ func TestSelectReleaseAsset_ChecksumsAndPathHelpers(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(tmpDir, "Uninstall.exe"), []byte("MZ"), 0o755)
 	if !updater.IsWindowsSetupInstall(fakeExe) {
 		t.Fatal("expected directory with Uninstall.exe to return true")
+	}
+}
+
+func writeTestLinuxTarGz(t *testing.T, outPath string, entryName string, payload []byte) {
+	t.Helper()
+	var buf bytes.Buffer
+	gzw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gzw)
+	if err := tw.WriteHeader(&tar.Header{
+		Name: entryName,
+		Mode: 0o755,
+		Size: int64(len(payload)),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gzw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(outPath, buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
 	}
 }
 

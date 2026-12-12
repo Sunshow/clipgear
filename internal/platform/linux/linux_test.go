@@ -1,0 +1,852 @@
+//go:build linux
+
+package linux_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"image"
+	"image/color"
+	"image/png"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"clipgear/internal/platform"
+	linuxplat "clipgear/internal/platform/linux"
+	"clipgear/pkg/model"
+)
+
+func makeTestPNG(w, h int, c color.NRGBA) []byte {
+	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.SetNRGBA(x, y, c)
+		}
+	}
+	var buf bytes.Buffer
+	_ = png.Encode(&buf, img)
+	return buf.Bytes()
+}
+
+// mockHyprlandServer simulates Hyprland's .socket.sock IPC protocol.
+type mockHyprlandServer struct {
+	t          *testing.T
+	sockPath   string
+	ln         net.Listener
+	mu         sync.Mutex
+	activeWin  map[string]any
+	clients    []map[string]any
+	monitors   []map[string]any
+	cursor     map[string]int
+	binds      []map[string]any
+	dispatches []string
+	keywords   []string
+}
+
+func startMockHyprlandServer(t *testing.T) *mockHyprlandServer {
+	t.Helper()
+	// Use /tmp short directory so Unix socket path stays well below 108-byte sun_path limit.
+	shortDir, err := os.MkdirTemp("/tmp", "cg-hypr-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(shortDir) })
+
+	sockPath := filepath.Join(shortDir, "s.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("Listen unix: %v", err)
+	}
+	srv := &mockHyprlandServer{
+		t:        t,
+		sockPath: sockPath,
+		ln:       ln,
+		cursor:   map[string]int{"x": 400, "y": 300},
+		monitors: []map[string]any{
+			{
+				"id":              0,
+				"name":            "DP-1",
+				"width":           3840,
+				"height":          2160,
+				"scale":           2.0,
+				"x":               0,
+				"y":               0,
+				"activeWorkspace": map[string]any{"id": 1, "name": "1"},
+				"reserved":        []int{0, 32, 0, 0}, // Omarchy top Waybar 32px
+				"transform":       0,
+				"focused":         true,
+			},
+			{
+				"id":              1,
+				"name":            "HDMI-A-1",
+				"width":           1920,
+				"height":          1080,
+				"scale":           1.0,
+				"x":               1920,
+				"y":               0,
+				"activeWorkspace": map[string]any{"id": 2, "name": "2"},
+				"reserved":        []int{0, 32, 0, 0},
+				"transform":       0,
+				"focused":         false,
+			},
+		},
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	go srv.acceptLoop()
+	return srv
+}
+
+func (s *mockHyprlandServer) acceptLoop() {
+	for {
+		conn, err := s.ln.Accept()
+		if err != nil {
+			return
+		}
+		go s.handleConn(conn)
+	}
+}
+
+func (s *mockHyprlandServer) handleConn(conn net.Conn) {
+	defer conn.Close()
+	raw, err := io.ReadAll(conn)
+	if err != nil {
+		return
+	}
+	cmd := strings.TrimSpace(string(raw))
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	switch {
+	case cmd == "j/activewindow":
+		if s.activeWin == nil {
+			_, _ = conn.Write([]byte("{}"))
+			return
+		}
+		b, _ := json.Marshal(s.activeWin)
+		_, _ = conn.Write(b)
+	case cmd == "j/clients":
+		b, _ := json.Marshal(s.clients)
+		_, _ = conn.Write(b)
+	case cmd == "j/monitors":
+		b, _ := json.Marshal(s.monitors)
+		_, _ = conn.Write(b)
+	case cmd == "j/cursorpos":
+		b, _ := json.Marshal(s.cursor)
+		_, _ = conn.Write(b)
+	case cmd == "j/binds":
+		b, _ := json.Marshal(s.binds)
+		_, _ = conn.Write(b)
+	case cmd == "j/devices":
+		_, _ = conn.Write([]byte(`{"keyboards":[{"name":"main-kb","layout":"us","active_keymap":"English (US)","main":true}]}`))
+	case strings.HasPrefix(cmd, "dispatch "):
+		arg := strings.TrimPrefix(cmd, "dispatch ")
+		s.dispatches = append(s.dispatches, arg)
+		// Update mock client workspace if movetoworkspacesilent was dispatched so minimize-all/restore works end-to-end!
+		if strings.HasPrefix(arg, "movetoworkspacesilent ") {
+			rest := strings.TrimPrefix(arg, "movetoworkspacesilent ")
+			parts := strings.SplitN(rest, ",address:", 2)
+			if len(parts) == 2 {
+				wsSpec := strings.TrimSpace(parts[0])
+				addr := strings.TrimSpace(parts[1])
+				for i := range s.clients {
+					if s.clients[i]["address"] == addr {
+						if strings.HasPrefix(wsSpec, "special:") {
+							s.clients[i]["workspace"] = map[string]any{"id": -99, "name": wsSpec}
+						} else {
+							var wsID int
+							_, _ = fmt.Sscanf(wsSpec, "%d", &wsID)
+							s.clients[i]["workspace"] = map[string]any{"id": wsID, "name": wsSpec}
+						}
+					}
+				}
+			}
+		}
+		_, _ = conn.Write([]byte("ok"))
+	case strings.HasPrefix(cmd, "keyword "):
+		s.keywords = append(s.keywords, strings.TrimPrefix(cmd, "keyword "))
+		_, _ = conn.Write([]byte("ok"))
+	default:
+		_, _ = conn.Write([]byte("ok"))
+	}
+}
+
+// mockWaylandDCServer simulates a Wayland compositor advertising ext_data_control_manager_v1.
+type mockWaylandDCServer struct {
+	sockPath string
+	ln       *net.UnixListener
+
+	mu             sync.Mutex
+	clientConn     *net.UnixConn
+	deviceObjID    uint32
+	nextOfferID    uint32
+	extPayloads    map[string][]byte
+	clientSources  map[uint32][]string
+	selectedSource uint32
+}
+
+func startMockWaylandDCServer(t *testing.T) *mockWaylandDCServer {
+	t.Helper()
+	shortDir, err := os.MkdirTemp("/tmp", "cg-wl-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(shortDir) })
+
+	sockPath := filepath.Join(shortDir, "wl-0")
+	addr, err := net.ResolveUnixAddr("unix", sockPath)
+	if err != nil {
+		t.Fatalf("ResolveUnixAddr: %v", err)
+	}
+	ln, err := net.ListenUnix("unix", addr)
+	if err != nil {
+		t.Fatalf("ListenUnix: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	srv := &mockWaylandDCServer{
+		sockPath:      sockPath,
+		ln:            ln,
+		nextOfferID:   0xff000001,
+		clientSources: make(map[uint32][]string),
+	}
+	go srv.acceptLoop()
+	return srv
+}
+
+func wlEncodeStr(buf *bytes.Buffer, s string) {
+	n := uint32(len(s) + 1)
+	var b [4]byte
+	binary.LittleEndian.PutUint32(b[:], n)
+	buf.Write(b[:])
+	buf.WriteString(s)
+	buf.WriteByte(0)
+	pad := (4 - (int(n) % 4)) % 4
+	for i := 0; i < pad; i++ {
+		buf.WriteByte(0)
+	}
+}
+
+func wlDecodeStr(raw []byte) (string, int) {
+	if len(raw) < 4 {
+		return "", 0
+	}
+	n := int(binary.LittleEndian.Uint32(raw[:4]))
+	padded := ((n + 3) / 4) * 4
+	if n <= 0 || len(raw) < 4+padded {
+		return "", 4
+	}
+	s := string(bytes.TrimRight(raw[4:4+n], "\x00"))
+	return s, 4 + padded
+}
+
+func (s *mockWaylandDCServer) sendEvent(conn *net.UnixConn, objID uint32, opcode uint16, payload []byte, fd int) {
+	msg := make([]byte, 8+len(payload))
+	binary.LittleEndian.PutUint32(msg[0:4], objID)
+	binary.LittleEndian.PutUint32(msg[4:8], (uint32(len(msg))<<16)|uint32(opcode))
+	copy(msg[8:], payload)
+	var oob []byte
+	if fd >= 0 {
+		oob = syscall.UnixRights(fd)
+	}
+	_, _, _ = conn.WriteMsgUnix(msg, oob, nil)
+}
+
+func (s *mockWaylandDCServer) acceptLoop() {
+	conn, err := s.ln.AcceptUnix()
+	if err != nil {
+		return
+	}
+	s.mu.Lock()
+	s.clientConn = conn
+	s.mu.Unlock()
+	defer conn.Close()
+
+	var mgrID uint32
+	tmp := make([]byte, 16384)
+	oob := make([]byte, syscall.CmsgSpace(16*4))
+	var buf []byte
+	var fds []int
+
+	for {
+		n, oobn, _, _, err := conn.ReadMsgUnix(tmp, oob)
+		if oobn > 0 {
+			if scms, pErr := syscall.ParseSocketControlMessage(oob[:oobn]); pErr == nil {
+				for _, scm := range scms {
+					if gotFDs, fErr := syscall.ParseUnixRights(&scm); fErr == nil {
+						fds = append(fds, gotFDs...)
+					}
+				}
+			}
+		}
+		if n > 0 {
+			buf = append(buf, tmp[:n]...)
+			for len(buf) >= 8 {
+				objID := binary.LittleEndian.Uint32(buf[0:4])
+				szOp := binary.LittleEndian.Uint32(buf[4:8])
+				sz := int(szOp >> 16)
+				op := uint16(szOp & 0xffff)
+				if sz < 8 || len(buf) < sz {
+					break
+				}
+				payload := buf[8:sz]
+				buf = buf[sz:]
+
+				switch {
+				case objID == 1 && op == 1: // wl_display.get_registry
+					regID := binary.LittleEndian.Uint32(payload[0:4])
+					for idx, g := range []struct {
+						name uint32
+						ifc  string
+						ver  uint32
+					}{
+						{1, "wl_seat", 2},
+						{2, "ext_data_control_manager_v1", 1},
+					} {
+						_ = idx
+						var p bytes.Buffer
+						var u [4]byte
+						binary.LittleEndian.PutUint32(u[:], g.name)
+						p.Write(u[:])
+						wlEncodeStr(&p, g.ifc)
+						binary.LittleEndian.PutUint32(u[:], g.ver)
+						p.Write(u[:])
+						s.sendEvent(conn, regID, 0, p.Bytes(), -1)
+					}
+
+				case objID == 1 && op == 0: // wl_display.sync
+					cbID := binary.LittleEndian.Uint32(payload[0:4])
+					var u [4]byte
+					s.sendEvent(conn, cbID, 0, u[:], -1) // wl_callback.done
+					binary.LittleEndian.PutUint32(u[:], cbID)
+					s.sendEvent(conn, 1, 1, u[:], -1) // wl_display.delete_id
+
+				case objID == 2 && op == 0: // wl_registry.bind
+					gName := binary.LittleEndian.Uint32(payload[0:4])
+					_, off := wlDecodeStr(payload[4:])
+					newID := binary.LittleEndian.Uint32(payload[4+off+4 : 4+off+8])
+					if gName == 2 {
+						mgrID = newID
+					}
+
+				case mgrID != 0 && objID == mgrID && op == 1: // get_data_device
+					devID := binary.LittleEndian.Uint32(payload[0:4])
+					s.mu.Lock()
+					s.deviceObjID = devID
+					s.mu.Unlock()
+					// Initial empty selection(0)
+					var zero [4]byte
+					s.sendEvent(conn, devID, 1, zero[:], -1)
+
+				case mgrID != 0 && objID == mgrID && op == 0: // create_data_source
+					srcID := binary.LittleEndian.Uint32(payload[0:4])
+					s.mu.Lock()
+					s.clientSources[srcID] = nil
+					s.mu.Unlock()
+
+				case s.isClientSource(objID) && op == 0: // source.offer
+					mime, _ := wlDecodeStr(payload)
+					s.mu.Lock()
+					s.clientSources[objID] = append(s.clientSources[objID], mime)
+					s.mu.Unlock()
+
+				case s.isClientSource(objID) && op == 1: // source.destroy
+					s.mu.Lock()
+					delete(s.clientSources, objID)
+					s.mu.Unlock()
+					var u [4]byte
+					binary.LittleEndian.PutUint32(u[:], objID)
+					s.sendEvent(conn, 1, 1, u[:], -1)
+
+				case s.isDevice(objID) && op == 0: // device.set_selection
+					srcID := binary.LittleEndian.Uint32(payload[0:4])
+					s.mu.Lock()
+					prevSrc := s.selectedSource
+					s.selectedSource = srcID
+					s.extPayloads = nil
+					mimes := append([]string(nil), s.clientSources[srcID]...)
+					devID := s.deviceObjID
+					var offerID uint32
+					if srcID != 0 {
+						offerID = s.nextOfferID
+						s.nextOfferID++
+					}
+					s.mu.Unlock()
+
+					if prevSrc != 0 && prevSrc != srcID {
+						s.sendEvent(conn, prevSrc, 1, nil, -1) // source.cancelled
+					}
+					if offerID == 0 {
+						var zero [4]byte
+						s.sendEvent(conn, devID, 1, zero[:], -1)
+					} else {
+						var u [4]byte
+						binary.LittleEndian.PutUint32(u[:], offerID)
+						s.sendEvent(conn, devID, 0, u[:], -1) // data_offer
+						for _, m := range mimes {
+							var mb bytes.Buffer
+							wlEncodeStr(&mb, m)
+							s.sendEvent(conn, offerID, 0, mb.Bytes(), -1)
+						}
+						s.sendEvent(conn, devID, 1, u[:], -1) // selection
+					}
+
+				case objID >= 0xff000000 && op == 0: // offer.receive(mime, fd)
+					mime, _ := wlDecodeStr(payload)
+					if len(fds) > 0 {
+						fd := fds[0]
+						fds = fds[1:]
+						s.mu.Lock()
+						data := s.extPayloads[mime]
+						s.mu.Unlock()
+						f := os.NewFile(uintptr(fd), "offer-recv")
+						if f != nil {
+							_, _ = f.Write(data)
+							_ = f.Close()
+						} else {
+							_ = syscall.Close(fd)
+						}
+					}
+				}
+			}
+		}
+		if err != nil {
+			for _, fd := range fds {
+				_ = syscall.Close(fd)
+			}
+			return
+		}
+	}
+}
+
+func (s *mockWaylandDCServer) isDevice(id uint32) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.deviceObjID != 0 && s.deviceObjID == id
+}
+
+func (s *mockWaylandDCServer) isClientSource(id uint32) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.clientSources[id]
+	return ok
+}
+
+func (s *mockWaylandDCServer) PublishExternalSelection(payloads map[string][]byte) {
+	s.mu.Lock()
+	conn := s.clientConn
+	devID := s.deviceObjID
+	prevSrc := s.selectedSource
+	s.selectedSource = 0
+	s.extPayloads = payloads
+	offerID := s.nextOfferID
+	s.nextOfferID++
+	s.mu.Unlock()
+
+	if prevSrc != 0 {
+		s.sendEvent(conn, prevSrc, 1, nil, -1) // cancelled
+	}
+	var u [4]byte
+	binary.LittleEndian.PutUint32(u[:], offerID)
+	s.sendEvent(conn, devID, 0, u[:], -1)
+	for mime := range payloads {
+		var mb bytes.Buffer
+		wlEncodeStr(&mb, mime)
+		s.sendEvent(conn, offerID, 0, mb.Bytes(), -1)
+	}
+	s.sendEvent(conn, devID, 1, u[:], -1)
+}
+
+func (s *mockWaylandDCServer) RequestPasteFromClientSource(t *testing.T, mime string) []byte {
+	t.Helper()
+	s.mu.Lock()
+	conn := s.clientConn
+	srcID := s.selectedSource
+	s.mu.Unlock()
+	if srcID == 0 {
+		t.Fatal("expected client to own current selection source")
+	}
+
+	rFile, wFile, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("Pipe: %v", err)
+	}
+	defer rFile.Close()
+
+	var mb bytes.Buffer
+	wlEncodeStr(&mb, mime)
+	s.sendEvent(conn, srcID, 0, mb.Bytes(), int(wFile.Fd()))
+	_ = wFile.Close()
+
+	_ = rFile.SetReadDeadline(time.Now().Add(2 * time.Second))
+	got, err := io.ReadAll(rFile)
+	if err != nil {
+		t.Fatalf("ReadAll from client data source: %v", err)
+	}
+	return got
+}
+
+func TestWaylandDataControl_MultiMIMECopyWatchAndConcurrency(t *testing.T) {
+	wlSrv := startMockWaylandDCServer(t)
+	adapter := linuxplat.NewAdapter(
+		linuxplat.WithWaylandSocketPath(wlSrv.sockPath),
+		linuxplat.WithDataRoot(t.TempDir()),
+	)
+	defer adapter.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	watchCh, err := adapter.WatchChanges(ctx, 200)
+	if err != nil {
+		t.Fatalf("WatchChanges: %v", err)
+	}
+
+	// 1. External copy with HTML + PlainText -> event-driven snapshot arrives automatically!
+	wlSrv.PublishExternalSelection(map[string][]byte{
+		"text/plain;charset=utf-8": []byte("Hello Omarchy"),
+		"text/html":                []byte("<b>Hello Omarchy</b>"),
+	})
+
+	select {
+	case snap := <-watchCh:
+		if snap.IsEmpty || snap.IsSelfWrite || snap.IsSensitive {
+			t.Fatalf("unexpected flags on external snapshot: %+v", snap)
+		}
+		if len(snap.Formats) != 2 {
+			t.Fatalf("expected 2 formats (plain + html), got %+v", snap.Formats)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Wayland data-control push snapshot")
+	}
+
+	// 2. External sensitive password manager copy (x-kde-passwordManagerHint=secret)
+	wlSrv.PublishExternalSelection(map[string][]byte{
+		"text/plain;charset=utf-8": []byte("super-secret-pw"),
+		"x-kde-passwordManagerHint": []byte("secret"),
+	})
+	select {
+	case snap := <-watchCh:
+		if !snap.IsSensitive {
+			t.Fatalf("expected IsSensitive=true for x-kde-passwordManagerHint=secret, got %+v", snap)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for sensitive snapshot")
+	}
+
+	// 3. Optimistic concurrency mismatch check
+	if _, err := adapter.WriteFormatsIfUnchanged(999999, []platform.FormatData{
+		{UTI: "public.utf8-plain-text", Bytes: []byte("stale")},
+	}, nil, true); !errors.Is(err, platform.ErrClipboardChanged) {
+		t.Fatalf("expected ErrClipboardChanged, got %v", err)
+	}
+
+	// 4. Multi-MIME self-write (HTML + PlainText + SelfWrite marker) served simultaneously over SCM_RIGHTS!
+	cur, err := adapter.ReadCurrent()
+	if err != nil {
+		t.Fatalf("ReadCurrent: %v", err)
+	}
+	newSeq, err := adapter.WriteFormatsIfUnchanged(cur.ChangeCount, []platform.FormatData{
+		{UTI: "public.utf8-plain-text", Bytes: []byte("Multi MIME Plain")},
+		{UTI: "public.html", Bytes: []byte("<em>Multi MIME HTML</em>")},
+	}, nil, true)
+	if err != nil || newSeq <= cur.ChangeCount {
+		t.Fatalf("WriteFormatsIfUnchanged = (%d, %v), prev=%d", newSeq, err, cur.ChangeCount)
+	}
+
+	if gotPlain := string(wlSrv.RequestPasteFromClientSource(t, "text/plain;charset=utf-8")); gotPlain != "Multi MIME Plain" {
+		t.Fatalf("pasted plain = %q, want Multi MIME Plain", gotPlain)
+	}
+	if gotHTML := string(wlSrv.RequestPasteFromClientSource(t, "text/html")); gotHTML != "<em>Multi MIME HTML</em>" {
+		t.Fatalf("pasted html = %q, want <em>Multi MIME HTML</em>", gotHTML)
+	}
+
+	selfSnap, err := adapter.ReadCurrent()
+	if err != nil || !selfSnap.IsSelfWrite {
+		t.Fatalf("expected IsSelfWrite=true on self-written selection, got %+v (err=%v)", selfSnap, err)
+	}
+
+	// 5. File copy simultaneously serves BOTH Nautilus x-special/gnome-copied-files AND Chromium text/uri-list!
+	if err := adapter.WriteFormats(nil, []string{"/home/dev/My Notes.md"}, true); err != nil {
+		t.Fatalf("WriteFormats files: %v", err)
+	}
+	gotURI := string(wlSrv.RequestPasteFromClientSource(t, "text/uri-list"))
+	gotGnome := string(wlSrv.RequestPasteFromClientSource(t, "x-special/gnome-copied-files"))
+	if !strings.Contains(gotURI, "file:///home/dev/My%20Notes.md\r\n") {
+		t.Fatalf("unexpected text/uri-list: %q", gotURI)
+	}
+	if !strings.HasPrefix(gotGnome, "copy\nfile:///home/dev/My%20Notes.md") {
+		t.Fatalf("unexpected x-special/gnome-copied-files: %q", gotGnome)
+	}
+}
+
+func TestHyprlandIntegration_PasteShortcutsPopupOriginScreenshotAndWindowMgmt(t *testing.T) {
+	hypr := startMockHyprlandServer(t)
+
+	// Prepare temporary .desktop file and PNG icon for app detection & icon extraction
+	appDir := t.TempDir()
+	iconBase := t.TempDir()
+	iconDir := filepath.Join(iconBase, "hicolor", "128x128", "apps")
+	if err := os.MkdirAll(iconDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	iconBytes := makeTestPNG(16, 16, color.NRGBA{R: 30, G: 140, B: 240, A: 255})
+	if err := os.WriteFile(filepath.Join(iconDir, "ghostty.png"), iconBytes, 0o644); err != nil {
+		t.Fatalf("WriteFile icon: %v", err)
+	}
+	desktopEntry := `[Desktop Entry]
+Type=Application
+Name=Ghostty
+Name[zh_CN]=Ghostty 终端
+Icon=ghostty
+StartupWMClass=com.mitchellh.ghostty
+Exec=ghostty
+`
+	if err := os.WriteFile(filepath.Join(appDir, "com.mitchellh.ghostty.desktop"), []byte(desktopEntry), 0o644); err != nil {
+		t.Fatalf("WriteFile desktop: %v", err)
+	}
+
+	fakeScreenPNG := makeTestPNG(3840, 2160, color.NRGBA{R: 12, G: 34, B: 56, A: 255})
+
+	adapter := linuxplat.NewAdapter(
+		linuxplat.WithHyprlandSocketPath(hypr.sockPath),
+		linuxplat.WithDisableWaylandDataControl(true),
+		linuxplat.WithDesktopSearchDirs([]string{appDir}, []string{iconBase}),
+		linuxplat.WithExecutablePath("/usr/local/bin/clipgear"),
+		linuxplat.WithAutostartDir(filepath.Join(t.TempDir(), "autostart")),
+		linuxplat.WithDataRoot(t.TempDir()),
+		linuxplat.WithCommandRunner(func(name string, _ []byte, args ...string) ([]byte, error) {
+			if name == "grim" {
+				return fakeScreenPNG, nil
+			}
+			return nil, nil
+		}, func(file string) (string, error) {
+			if file == "grim" {
+				return "/usr/bin/grim", nil
+			}
+			return "", errors.New("not found")
+		}),
+	)
+	defer adapter.Close()
+
+	// 1. FrontmostApp & ExtractAppIconPNG
+	hypr.mu.Lock()
+	hypr.activeWin = map[string]any{
+		"address":      "0x55aa11",
+		"mapped":       true,
+		"hidden":       false,
+		"at":           []int{40, 60},
+		"size":         []int{900, 600},
+		"workspace":    map[string]any{"id": 1, "name": "1"},
+		"floating":     false,
+		"monitor":      0,
+		"class":        "com.mitchellh.ghostty",
+		"title":        "zsh",
+		"pid":          999999,
+	}
+	hypr.clients = []map[string]any{hypr.activeWin}
+	hypr.mu.Unlock()
+
+	front, err := adapter.FrontmostApp()
+	if err != nil || front.BundleID != "com.mitchellh.ghostty" || front.Name != "Ghostty 终端" {
+		t.Fatalf("FrontmostApp = %+v, err=%v", front, err)
+	}
+	gotIcon, err := adapter.ExtractAppIconPNG("com.mitchellh.ghostty")
+	if err != nil || len(gotIcon) == 0 {
+		t.Fatalf("ExtractAppIconPNG len=%d, err=%v", len(gotIcon), err)
+	}
+
+	// 2. CapturePreviousApp + RestoreFocusAndPasteWithOptions -> Terminal receives CTRL_SHIFT, V + Return!
+	if err := adapter.CapturePreviousApp(model.AppBundleID); err != nil {
+		t.Fatalf("CapturePreviousApp: %v", err)
+	}
+	if err := adapter.RestoreFocusAndPasteWithOptions(true, true); err != nil {
+		t.Fatalf("RestoreFocusAndPasteWithOptions: %v", err)
+	}
+	hypr.mu.Lock()
+	dispatches := append([]string(nil), hypr.dispatches...)
+	hypr.dispatches = nil
+	hypr.mu.Unlock()
+	joined := strings.Join(dispatches, " | ")
+	if !strings.Contains(joined, "focuswindow address:0x55aa11") ||
+		!strings.Contains(joined, "sendshortcut CTRL_SHIFT, V, address:0x55aa11") ||
+		!strings.Contains(joined, "sendshortcut , Return, address:0x55aa11") {
+		t.Fatalf("unexpected terminal paste dispatches: %s", joined)
+	}
+
+	// Switch active window to Chromium (GUI app) -> receives CTRL, V!
+	hypr.mu.Lock()
+	hypr.activeWin = map[string]any{
+		"address":   "0x77bb22",
+		"mapped":    true,
+		"hidden":    false,
+		"at":        []int{100, 80},
+		"size":      []int{1200, 800},
+		"workspace": map[string]any{"id": 1, "name": "1"},
+		"floating":  false,
+		"monitor":   0,
+		"class":     "chromium",
+		"title":     "Omarchy Docs",
+		"pid":       888888,
+	}
+	hypr.clients = append(hypr.clients, hypr.activeWin)
+	hypr.mu.Unlock()
+
+	_ = adapter.CapturePreviousApp(model.AppBundleID)
+	_ = adapter.RestoreFocusAndPaste(true)
+	hypr.mu.Lock()
+	guiDispatches := strings.Join(hypr.dispatches, " | ")
+	hypr.dispatches = nil
+	hypr.mu.Unlock()
+	if !strings.Contains(guiDispatches, "sendshortcut CTRL, V, address:0x77bb22") {
+		t.Fatalf("expected CTRL, V for Chromium, got: %s", guiDispatches)
+	}
+
+	// 3. ComputePopupOrigin respects 2x scale (3840x2160 -> 1920x1080 logical) & 32px top Waybar reserve!
+	px, py, err := adapter.ComputePopupOrigin(platform.PositionTray, 420, 760)
+	if err != nil {
+		t.Fatalf("ComputePopupOrigin: %v", err)
+	}
+	// Logical width=1920 => x = 1920 - 420 - 12 = 1488; top reserved=32 => y = 32 + 12 = 44
+	if px != 1488 || py != 44 {
+		t.Fatalf("ComputePopupOrigin(tray) = (%d, %d), want (1488, 44)", px, py)
+	}
+
+	// 4. Hyprland GlobalShortcut conflict detection & live keyword bind/unbind
+	hypr.mu.Lock()
+	hypr.binds = []map[string]any{
+		{
+			"modmask":     64, // SUPER
+			"submap":      "",
+			"key":         "v",
+			"description": "Universal paste",
+			"dispatcher":  "sendshortcut",
+			"arg":         "SHIFT, Insert,",
+		},
+	}
+	hypr.mu.Unlock()
+
+	if err := adapter.RegisterGlobalShortcut("Super+V", "toggle", func() {}); err == nil {
+		t.Fatal("expected conflict error when binding Super+V already owned by Omarchy Universal paste")
+	}
+
+	var triggered sync.WaitGroup
+	triggered.Add(1)
+	if err := adapter.RegisterGlobalShortcut("Alt+Shift+V", "toggle", func() {
+		triggered.Done()
+	}); err != nil {
+		t.Fatalf("RegisterGlobalShortcut(Alt+Shift+V): %v", err)
+	}
+	if !adapter.DispatchShortcutAction("toggle") {
+		t.Fatal("expected DispatchShortcutAction(toggle) to return true")
+	}
+	triggered.Wait()
+	if err := adapter.UnregisterGlobalShortcut("Alt+Shift+V", "toggle"); err != nil {
+		t.Fatalf("UnregisterGlobalShortcut: %v", err)
+	}
+
+	// 5. Screenshot CaptureActiveDisplay converts 2x HiDPI logical client rects to physical image pixels!
+	disp, err := adapter.CaptureActiveDisplay()
+	if err != nil {
+		t.Fatalf("CaptureActiveDisplay: %v", err)
+	}
+	if disp.LogicalW != 1920 || disp.LogicalH != 1080 || disp.ScaleFactor != 2.0 || len(disp.Windows) < 2 {
+		t.Fatalf("unexpected CapturedDisplay: logical=%dx%d scale=%v wins=%+v", disp.LogicalW, disp.LogicalH, disp.ScaleFactor, disp.Windows)
+	}
+	// Ghostty logical (40,60,900,600) at 2.0x => physical (80,120,1800,1200)
+	foundGhostty := false
+	for _, w := range disp.Windows {
+		if w.AppName == "Ghostty 终端" && w.X == 80 && w.Y == 120 && w.W == 1800 && w.H == 1200 {
+			foundGhostty = true
+		}
+	}
+	if !foundGhostty {
+		t.Fatalf("expected 2x physical coordinates for Ghostty window, got %+v", disp.Windows)
+	}
+
+	// 6. WindowLayoutController: LeftHalf + ToggleMinimizeAll stash & restore
+	if _, err := adapter.PerformWindowAction(model.WindowActionLeftHalf, model.WindowActionOptions{}); err != nil {
+		t.Fatalf("PerformWindowAction(LeftHalf): %v", err)
+	}
+	minRes, err := adapter.PerformWindowAction(model.WindowActionMinimizeAllToggle, model.WindowActionOptions{})
+	if err != nil || minRes.MinimizedCount != 2 {
+		t.Fatalf("ToggleMinimizeAll (stash) = (%+v, %v), want MinimizedCount=2", minRes, err)
+	}
+	resRes, err := adapter.PerformWindowAction(model.WindowActionMinimizeAllToggle, model.WindowActionOptions{})
+	if err != nil || resRes.RestoredCount != 2 {
+		t.Fatalf("ToggleMinimizeAll (restore) = (%+v, %v), want RestoredCount=2", resRes, err)
+	}
+}
+
+func TestLinuxCredentialStoreFallbackAndAutostart(t *testing.T) {
+	t.Setenv("CLIPGEAR_LINUX_FILE_KEYRING", "1")
+	dataRoot := t.TempDir()
+	autostartDir := filepath.Join(t.TempDir(), "autostart")
+
+	adapter := linuxplat.NewAdapter(
+		linuxplat.WithDataRoot(dataRoot),
+		linuxplat.WithAutostartDir(autostartDir),
+		linuxplat.WithExecutablePath("/home/dev/.local/bin/clipgear"),
+	)
+	defer adapter.Close()
+
+	// Test raw binary 32-byte VaultKey roundtrip (including NUL & non-UTF8 bytes)
+	rawSecret := []byte{0x00, 0xff, 0x10, 0x0a, 0x0d, 0x80, 0xfe, 0x42, 0x99, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66}
+	account := "https://sync.example.com|user-123"
+
+	if _, err := adapter.GetSecret(account); !errors.Is(err, platform.ErrSecretNotFound) {
+		t.Fatalf("expected ErrSecretNotFound initially, got %v", err)
+	}
+	if err := adapter.SetSecret(account, rawSecret); err != nil {
+		t.Fatalf("SetSecret: %v", err)
+	}
+
+	// Verify disk file is encrypted (never contains plaintext bytes or base64 of plaintext)
+	diskBytes, err := os.ReadFile(filepath.Join(dataRoot, ".keyring.json"))
+	if err != nil {
+		t.Fatalf("ReadFile .keyring.json: %v", err)
+	}
+	if bytes.Contains(diskBytes, rawSecret) {
+		t.Fatal("expected .keyring.json to be AEAD encrypted, found raw secret bytes")
+	}
+
+	got, err := adapter.GetSecret(account)
+	if err != nil || !bytes.Equal(got, rawSecret) {
+		t.Fatalf("GetSecret = (%x, %v), want %x", got, err, rawSecret)
+	}
+
+	if err := adapter.DeleteSecret(account); err != nil {
+		t.Fatalf("DeleteSecret: %v", err)
+	}
+	if _, err := adapter.GetSecret(account); !errors.Is(err, platform.ErrSecretNotFound) {
+		t.Fatalf("expected ErrSecretNotFound after delete, got %v", err)
+	}
+
+	// XDG Autostart .desktop lifecycle
+	if err := adapter.SetLaunchAtLogin(true); err != nil {
+		t.Fatalf("SetLaunchAtLogin(true): %v", err)
+	}
+	desktopFile := filepath.Join(autostartDir, "com.sunshow.clipgear.desktop")
+	rawDesktop, err := os.ReadFile(desktopFile)
+	if err != nil || !strings.Contains(string(rawDesktop), "Exec=/home/dev/.local/bin/clipgear") {
+		t.Fatalf("unexpected autostart desktop file: %q (err=%v)", string(rawDesktop), err)
+	}
+	if err := adapter.SetLaunchAtLogin(false); err != nil {
+		t.Fatalf("SetLaunchAtLogin(false): %v", err)
+	}
+	if _, err := os.Stat(desktopFile); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected autostart desktop file removed, err=%v", err)
+	}
+}

@@ -8,6 +8,9 @@
 bin/
 dist/
 build/bin/
+build/linux/pkg/
+build/linux/src/
+build/linux/*.pkg.tar.*
 *.syso
 *.exe
 

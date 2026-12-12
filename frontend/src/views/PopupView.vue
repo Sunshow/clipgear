@@ -8,9 +8,10 @@ import FilterTabs from '../components/FilterTabs.vue'
 import VirtualClipList from '../components/VirtualClipList.vue'
 import QuickPreviewModal from '../components/QuickPreviewModal.vue'
 import {
+  detectHostPlatform,
   formatShortcutDisplay,
+  isDesktopCtrlPlatform,
   isPrimaryModifierOnly,
-  isWindowsPlatform,
   matchesShortcut,
   withDefaultShortcuts,
 } from '../utils/shortcuts'
@@ -27,7 +28,14 @@ const props = withDefaults(defineProps<{ api?: BackendAPI }>(), {
   api: () => defaultBackendAPI,
 })
 
-const isWin = isWindowsPlatform()
+const hostPlatform = detectHostPlatform()
+const isWin = isDesktopCtrlPlatform()
+const revealInFolderLabel =
+  hostPlatform === 'windows'
+    ? '在资源管理器中显示'
+    : hostPlatform === 'linux'
+      ? '在文件管理器中显示'
+      : '在 Finder 中显示'
 
 const state = useClipboardPopup(props.api)
 const searchBarRef = ref<InstanceType<typeof SearchBar> | null>(null)
@@ -52,29 +60,29 @@ let unmounted = false
 const themeMode = computed(() => state.config.value?.theme ?? 'system')
 useTheme(themeMode)
 
-const effectiveShortcuts = computed(() => withDefaultShortcuts(state.config.value ?? {}, isWin))
+const effectiveShortcuts = computed(() => withDefaultShortcuts(state.config.value ?? {}, hostPlatform))
 const plainPasteHintLabel = computed(() => {
-  const formatted = formatShortcutDisplay(effectiveShortcuts.value.plainPasteShortcut, isWin)
+  const formatted = formatShortcutDisplay(effectiveShortcuts.value.plainPasteShortcut, hostPlatform)
   return formatted || (isWin ? 'Shift+Enter' : '⇧↩')
 })
 const phrasesHintLabel = computed(() => {
-  const formatted = formatShortcutDisplay(effectiveShortcuts.value.quickPhraseShortcut, isWin)
+  const formatted = formatShortcutDisplay(effectiveShortcuts.value.quickPhraseShortcut, hostPlatform)
   return formatted ? `快捷短语 (${formatted})` : '快捷短语'
 })
 const scratchpadHintLabel = computed(() => {
-  const formatted = formatShortcutDisplay(effectiveShortcuts.value.scratchpadShortcut, isWin)
+  const formatted = formatShortcutDisplay(effectiveShortcuts.value.scratchpadShortcut, hostPlatform)
   return formatted ? `随手记 (${formatted})` : '随手记'
 })
 const screenshotHintLabel = computed(() => {
-  const formatted = formatShortcutDisplay(effectiveShortcuts.value.screenshotShortcut, isWin)
+  const formatted = formatShortcutDisplay(effectiveShortcuts.value.screenshotShortcut, hostPlatform)
   return formatted ? `截图 (${formatted})` : '截图'
 })
 const colorPickerHintLabel = computed(() => {
-  const formatted = formatShortcutDisplay(effectiveShortcuts.value.colorPickerShortcut, isWin)
+  const formatted = formatShortcutDisplay(effectiveShortcuts.value.colorPickerShortcut, hostPlatform)
   return formatted ? `屏幕取色 (${formatted})` : '屏幕取色'
 })
 const keepAwakeHintLabel = computed(() => {
-  const formatted = formatShortcutDisplay(effectiveShortcuts.value.keepAwakeShortcut, isWin)
+  const formatted = formatShortcutDisplay(effectiveShortcuts.value.keepAwakeShortcut, hostPlatform)
   const mode = state.config.value?.keepAwakeMode ?? keepAwakeStatus.value.mode
   let base = '开启阻止休眠'
   if (keepAwakeStatus.value.active) {
@@ -1334,7 +1342,7 @@ onUnmounted(() => {
           class="w-full px-3 py-1.5 text-left hover:bg-blue-500 hover:text-white"
           @click="onContextRevealItem(contextMenu.item.id)"
         >
-          {{ isWin ? '在资源管理器中显示' : '在 Finder 中显示' }}
+          {{ revealInFolderLabel }}
         </button>
         <button
           v-if="canSaveAsItem(contextMenu.item)"
