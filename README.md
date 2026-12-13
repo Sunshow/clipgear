@@ -279,12 +279,12 @@ ClipGear/
 仓库已配置 [.github/workflows/release.yml](.github/workflows/release.yml)，支持两种使用方式：
 
 1. **按需单独打出指定平台安装包（无需打 Tag）**：
-   - 进入 GitHub 仓库 **Actions -> Release -> Run workflow**，将 `platform` 选择为 `windows`、`linux` 或 `macos`（例如 `gh workflow run release.yml -f platform=linux -f version=0.7.0-dev`）。
+   - 进入 GitHub 仓库 **Actions -> Release -> Run workflow**，将 `platform` 选择为 `windows`、`linux` 或 `macos`（例如 `gh workflow run release.yml -f platform=linux -f version=0.7.1-dev`）。
    - 构建完成后在运行页底部的 **Artifacts** 中即可下载对应平台的 `x64` / `arm64` 构建产物与 SHA-256 校验文件。
 2. **推送 `v*` 标签自动发布三平台正式版 Release**：
    - 并行运行 macOS、Windows 与 Linux 前后端全量测试门禁，自动构建 **macOS (`arm64` / `x64` `.dmg`)**、**Windows (`x64` / `arm64` `_setup.exe` + `.zip`)** 与 **Linux (`x64` / `arm64` `.tar.gz`)** 全套安装包及合并后的 `checksums.txt` 并发布 GitHub Release：
 
 ```bash
-git tag v0.7.0
-git push origin v0.7.0
+git tag v0.7.1
+git push origin v0.7.1
 ```
