@@ -47,6 +47,17 @@ void cg_set_settings_window_open(uintptr_t ns_window_ptr, int is_open);
 void cg_set_accessory_policy(void);
 void cg_activate_app_foreground(void);
 void cg_capture_previous_app(const char *self_bundle_id);
+void cg_set_tray_keep_awake_state(int active, const char *tooltip);
+int cg_render_keep_awake_tray_image_sample(
+    const unsigned char *png_bytes,
+    size_t png_len,
+    int dark_mode,
+    int *out_is_template,
+    int *out_r,
+    int *out_g,
+    int *out_b,
+    int *out_a
+);
 
 typedef struct {
     double frame_x;

@@ -6,6 +6,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"image"
+	"image/color"
+	"image/png"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -653,4 +656,48 @@ func TestDarwinAdapter_QueryDisplaysQuartzBounds(t *testing.T) {
 			t.Fatalf("display[%d] workArea %+v out of frame %+v", i, work, d.Frame)
 		}
 	}
+}
+
+func TestDarwinAdapter_KeepAwakeAmberTrayImageAdaptsToLightAndDarkMenuBar(t *testing.T) {
+	img := image.NewNRGBA(image.Rect(0, 0, 44, 44))
+	for y := 8; y < 36; y++ {
+		for x := 8; x < 36; x++ {
+			img.SetNRGBA(x, y, color.NRGBA{R: 255, G: 255, B: 255, A: 255})
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("png.Encode() error = %v", err)
+	}
+	rawPNG := buf.Bytes()
+
+	isTmplDark, dr, dg, db, da, okDark := darwin.SampleKeepAwakeTrayImage(rawPNG, true)
+	if !okDark {
+		t.Fatal("SampleKeepAwakeTrayImage(darkMode=true) returned ok=false")
+	}
+	if isTmplDark {
+		t.Fatal("expected keep-awake amber NSImage to have isTemplate=false so AppKit preserves amber RGB")
+	}
+	if dr < 235 || dg < 150 || db > 55 || da < 240 {
+		t.Fatalf("unexpected dark menu bar amber sample RGBA=(%d, %d, %d, %d)", dr, dg, db, da)
+	}
+
+	isTmplLight, lr, lg, lb, la, okLight := darwin.SampleKeepAwakeTrayImage(rawPNG, false)
+	if !okLight {
+		t.Fatal("SampleKeepAwakeTrayImage(darkMode=false) returned ok=false")
+	}
+	if isTmplLight {
+		t.Fatal("expected keep-awake amber NSImage in light mode to have isTemplate=false")
+	}
+	if lr < 195 || lg < 95 || lb > 35 || la < 240 {
+		t.Fatalf("unexpected light menu bar amber sample RGBA=(%d, %d, %d, %d)", lr, lg, lb, la)
+	}
+	if !(dr > lr && dg > lg) {
+		t.Fatalf("expected dark menu bar amber (%d,%d,%d) to be brighter than light menu bar amber (%d,%d,%d) for contrast",
+			dr, dg, db, lr, lg, lb)
+	}
+
+	adapter := darwin.NewAdapter()
+	adapter.SetTrayKeepAwakeState(true, "ClipGear - 正在阻止休眠与息屏")
+	adapter.SetTrayKeepAwakeState(false, "ClipGear")
 }

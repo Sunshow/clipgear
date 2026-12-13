@@ -50,6 +50,9 @@ type MockPlatform struct {
 	PreventDisplaySleep        bool
 	SetPreventSleepCalls       int
 	SetPreventSleepErr         error
+	TrayKeepAwakeActive        bool
+	TrayTooltip                string
+	SetTrayKeepAwakeCalls      int
 	WindowActionHistory        []model.WindowAction
 	LastWindowActionOpts       model.WindowActionOptions
 	WindowActionResultOverride *model.WindowActionResult
@@ -431,6 +434,14 @@ func (m *MockPlatform) SetPreventSleep(active bool, preventDisplay bool) error {
 		m.PreventDisplaySleep = false
 	}
 	return nil
+}
+
+func (m *MockPlatform) SetTrayKeepAwakeState(active bool, tooltip string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.SetTrayKeepAwakeCalls++
+	m.TrayKeepAwakeActive = active
+	m.TrayTooltip = tooltip
 }
 
 func (m *MockPlatform) PerformWindowAction(action model.WindowAction, opts model.WindowActionOptions) (model.WindowActionResult, error) {

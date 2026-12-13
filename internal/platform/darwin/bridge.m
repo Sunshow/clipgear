@@ -6,6 +6,7 @@
 #import <ApplicationServices/ApplicationServices.h>
 #import <ServiceManagement/ServiceManagement.h>
 #import <Security/Security.h>
+#import <objc/runtime.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -15,6 +16,9 @@ static NSRunningApplication *gPreviousExternalApp = nil;
 static NSWindow *gSettingsWindow = nil;
 static int gSettingsWindowOpen = 0;
 static int gPasteTargetIsSettings = 0;
+static int gTrayKeepAwakeActive = 0;
+static NSString *gTrayKeepAwakeTooltip = nil;
+static const char kClipGearRawTrayImageKey = 0;
 
 static void run_on_main_sync(dispatch_block_t block) {
     if ([NSThread isMainThread] || NSApp == nil || ![NSApp isRunning]) {
@@ -374,6 +378,222 @@ void cg_activate_app_foreground(void) {
             }
         }
     });
+}
+
+static NSStatusBarButton *find_status_bar_button_in_view(NSView *root) {
+    if (!root) return nil;
+    if ([root isKindOfClass:[NSStatusBarButton class]]) {
+        return (NSStatusBarButton *)root;
+    }
+    for (NSView *sub in [root subviews]) {
+        NSStatusBarButton *found = find_status_bar_button_in_view(sub);
+        if (found != nil) {
+            return found;
+        }
+    }
+    return nil;
+}
+
+static NSImage *make_keep_awake_amber_image(NSImage *baseImg) {
+    if (!baseImg) return nil;
+    NSSize sz = [baseImg size];
+    if (sz.width <= 0 || sz.height <= 0) {
+        sz = NSMakeSize(22.0, 22.0);
+    }
+    NSImage *srcImg = [[baseImg copy] autorelease];
+    [srcImg setTemplate:NO];
+
+    NSImage *amberImg = [NSImage imageWithSize:sz flipped:NO drawingHandler:^BOOL(NSRect dstRect) {
+        NSAppearance *app = nil;
+        if (@available(macOS 11.0, *)) {
+            app = [NSAppearance currentDrawingAppearance];
+        }
+        NSAppearanceName match = app
+            ? [app bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]]
+            : nil;
+        BOOL isDark = [match isEqualToString:NSAppearanceNameDarkAqua];
+        // 深色菜单栏采用明亮金琥珀色 (#FFAD1A)，浅色菜单栏采用高对比焦糖琥珀色 (#D97005)
+        NSColor *tint = isDark
+            ? [NSColor colorWithSRGBRed:1.00 green:0.68 blue:0.10 alpha:1.0]
+            : [NSColor colorWithSRGBRed:0.85 green:0.44 blue:0.02 alpha:1.0];
+        [srcImg drawInRect:dstRect fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
+        [tint set];
+        NSRectFillUsingOperation(dstRect, NSCompositingOperationSourceAtop);
+        return YES;
+    }];
+    [amberImg setTemplate:NO];
+    objc_setAssociatedObject(amberImg, &kClipGearRawTrayImageKey, baseImg, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return amberImg;
+}
+
+static void apply_tray_keep_awake_on_main(int retryLeft) {
+    @autoreleasepool {
+        Class sbWinClass = NSClassFromString(@"NSStatusBarWindow");
+        if (sbWinClass == nil || NSApp == nil) {
+            return;
+        }
+        NSArray<NSWindow *> *wins = [NSApp windows];
+        NSUInteger found = 0;
+        NSString *tip = gTrayKeepAwakeTooltip ?: @"ClipGear";
+        for (NSWindow *w in wins) {
+            if (![w isKindOfClass:sbWinClass]) {
+                continue;
+            }
+            NSView *root = [[w contentView] superview] ?: [w contentView];
+            NSStatusBarButton *btn = find_status_bar_button_in_view(root);
+            if (!btn) {
+                continue;
+            }
+            found++;
+            [btn setToolTip:tip];
+            if (@available(macOS 10.14, *)) {
+                [btn setContentTintColor:nil];
+            }
+            if (gTrayKeepAwakeActive) {
+                if (btn.image != nil && [btn.image isTemplate]) {
+                    NSImage *amber = make_keep_awake_amber_image(btn.image);
+                    if (amber != nil) {
+                        btn.image = amber;
+                        [btn setNeedsDisplay:YES];
+                    }
+                }
+            } else {
+                if (btn.image != nil && ![btn.image isTemplate]) {
+                    id raw = objc_getAssociatedObject(btn.image, &kClipGearRawTrayImageKey);
+                    if ([raw isKindOfClass:[NSImage class]]) {
+                        NSImage *orig = (NSImage *)raw;
+                        [orig setTemplate:YES];
+                        btn.image = orig;
+                    } else {
+                        [btn.image setTemplate:YES];
+                    }
+                    [btn setNeedsDisplay:YES];
+                }
+            }
+        }
+        if (found == 0 && gTrayKeepAwakeActive && retryLeft > 0 && [NSApp isRunning]) {
+            dispatch_after(
+                dispatch_time(DISPATCH_TIME_NOW, (int64_t)(50 * NSEC_PER_MSEC)),
+                dispatch_get_main_queue(),
+                ^{
+                    apply_tray_keep_awake_on_main(retryLeft - 1);
+                }
+            );
+        }
+    }
+}
+
+void cg_set_tray_keep_awake_state(int active, const char *tooltip) {
+    NSString *copiedTip = nil;
+    if (tooltip && strlen(tooltip) > 0) {
+        copiedTip = [[NSString alloc] initWithUTF8String:tooltip];
+    }
+    if (!copiedTip) {
+        copiedTip = [@"ClipGear" copy];
+    }
+    // 始终通过主队列异步排队：确保在 Wails systemTraySetIcon 的 dispatch_async 之后按 FIFO 顺序执行，
+    // 不会因当前已在主线程（如点击菜单项回调）而提前包裹旧图标或被后续基础模板图标覆盖。
+    dispatch_async(dispatch_get_main_queue(), ^{
+        gTrayKeepAwakeActive = active ? 1 : 0;
+        [gTrayKeepAwakeTooltip release];
+        gTrayKeepAwakeTooltip = copiedTip;
+        apply_tray_keep_awake_on_main(10);
+    });
+}
+
+int cg_render_keep_awake_tray_image_sample(
+    const unsigned char *png_bytes,
+    size_t png_len,
+    int dark_mode,
+    int *out_is_template,
+    int *out_r,
+    int *out_g,
+    int *out_b,
+    int *out_a
+) {
+    if (!png_bytes || png_len == 0) {
+        return 0;
+    }
+    __block int ok = 0;
+    __block int isTmpl = 0;
+    __block int sr = 0, sg = 0, sb = 0, sa = 0;
+    run_on_main_sync(^{
+        @autoreleasepool {
+            NSData *data = [NSData dataWithBytes:png_bytes length:png_len];
+            NSImage *base = [[[NSImage alloc] initWithData:data] autorelease];
+            if (!base) {
+                return;
+            }
+            [base setSize:NSMakeSize(22.0, 22.0)];
+            [base setTemplate:YES];
+
+            NSImage *amber = make_keep_awake_amber_image(base);
+            if (!amber) {
+                return;
+            }
+            isTmpl = [amber isTemplate] ? 1 : 0;
+
+            int px = 44;
+            NSBitmapImageRep *rep = [[[NSBitmapImageRep alloc]
+                initWithBitmapDataPlanes:NULL
+                              pixelsWide:px
+                              pixelsHigh:px
+                           bitsPerSample:8
+                         samplesPerPixel:4
+                                hasAlpha:YES
+                                isPlanar:NO
+                          colorSpaceName:NSCalibratedRGBColorSpace
+                             bytesPerRow:0
+                            bitsPerPixel:0] autorelease];
+            if (!rep) {
+                return;
+            }
+
+            NSAppearanceName appName = dark_mode ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua;
+            NSAppearance *appearance = [NSAppearance appearanceNamed:appName];
+            [NSGraphicsContext saveGraphicsState];
+            [NSGraphicsContext setCurrentContext:[NSGraphicsContext graphicsContextWithBitmapImageRep:rep]];
+            BOOL drew = NO;
+            if (appearance != nil) {
+                if (@available(macOS 11.0, *)) {
+                    [appearance performAsCurrentDrawingAppearance:^{
+                        [amber drawInRect:NSMakeRect(0, 0, px, px)
+                                 fromRect:NSZeroRect
+                                operation:NSCompositingOperationSourceOver
+                                 fraction:1.0];
+                    }];
+                    drew = YES;
+                }
+            }
+            if (!drew) {
+                [amber drawInRect:NSMakeRect(0, 0, px, px)
+                         fromRect:NSZeroRect
+                        operation:NSCompositingOperationSourceOver
+                         fraction:1.0];
+            }
+            [NSGraphicsContext restoreGraphicsState];
+
+            for (int y = 0; y < px && !ok; y++) {
+                for (int x = 0; x < px; x++) {
+                    NSColor *c = [[rep colorAtX:x y:y] colorUsingColorSpace:[NSColorSpace sRGBColorSpace]];
+                    if (c && [c alphaComponent] > 0.9) {
+                        sr = (int)llround([c redComponent] * 255.0);
+                        sg = (int)llround([c greenComponent] * 255.0);
+                        sb = (int)llround([c blueComponent] * 255.0);
+                        sa = (int)llround([c alphaComponent] * 255.0);
+                        ok = 1;
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    if (out_is_template) *out_is_template = isTmpl;
+    if (out_r) *out_r = sr;
+    if (out_g) *out_g = sg;
+    if (out_b) *out_b = sb;
+    if (out_a) *out_a = sa;
+    return ok;
 }
 
 static NSView *find_first_wkwebview_in_view(NSView *root) {

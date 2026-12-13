@@ -65,8 +65,10 @@ type DesktopApp struct {
 	isScratchpadVisFn    func() bool
 	getScreenWorkAreasFn func() []application.Rect
 
-	tray           *application.SystemTray
-	popupWin       *application.WebviewWindow
+	tray              *application.SystemTray
+	normalTrayIcon    []byte
+	keepAwakeTrayIcon []byte
+	popupWin          *application.WebviewWindow
 	phrasesWin     *application.WebviewWindow
 	scratchpadWin  *application.WebviewWindow
 	settingsWin     *application.WebviewWindow
@@ -449,6 +451,74 @@ func sdRoundedBoxTray(px, py, cx, cy, halfW, halfH, radius float64) float64 {
 	return outside + inside - radius
 }
 
+func smoothStepTray(edge0, edge1, x float64) float64 {
+	t := math.Max(0, math.Min(1, (x-edge0)/(edge1-edge0)))
+	return t * t * (3 - 2*t)
+}
+
+func sdSegmentTray(px, py, ax, ay, bx, by float64) float64 {
+	pax, pay := px-ax, py-ay
+	bax, bay := bx-ax, by-ay
+	denom := bax*bax + bay*bay
+	h := 0.0
+	if denom > 0 {
+		h = math.Max(0, math.Min(1, (pax*bax+pay*bay)/denom))
+	}
+	return math.Hypot(pax-bax*h, pay-bay*h)
+}
+
+func sdCircleTray(px, py, cx, cy, r float64) float64 {
+	return math.Hypot(px-cx, py-cy) - r
+}
+
+func makeKeepAwakeMacTrayIconPNG() []byte {
+	const size = 64
+	img := image.NewNRGBA(image.Rect(0, 0, size, size))
+	s := float64(size)
+	const aa = 0.75
+	for y := 0; y < size; y++ {
+		for x := 0; x < size; x++ {
+			px, py := float64(x)+0.5, float64(y)+0.5
+
+			// 实心高亮剪贴板主体 + 内部双横线镂空（与默认空心线框形成显著轮廓差异）
+			board := sdRoundedBoxTray(px, py, 0.44*s, 0.47*s, 0.255*s, 0.31*s, 0.065*s)
+			line1 := sdRoundedBoxTray(px, py, 0.44*s, 0.36*s, 0.14*s, 0.032*s, 0.032*s)
+			line2 := sdRoundedBoxTray(px, py, 0.39*s, 0.49*s, 0.09*s, 0.032*s, 0.032*s)
+			solidBoard := math.Max(board, -math.Min(line1, line2))
+
+			// 右下角镂空隔离间隙 + 冒热气咖啡杯防休眠角标
+			haloCup := sdRoundedBoxTray(px, py, 0.71*s, 0.71*s, 0.21*s, 0.215*s, 0.11*s)
+			boardMasked := math.Max(solidBoard, -haloCup)
+
+			cupLower := sdRoundedBoxTray(px, py, 0.685*s, 0.755*s, 0.13*s, 0.105*s, 0.055*s)
+			cupUpper := sdRoundedBoxTray(px, py, 0.685*s, 0.695*s, 0.13*s, 0.045*s, 0.016*s)
+			cup := math.Min(cupLower, cupUpper)
+
+			hOuter := sdCircleTray(px, py, 0.815*s, 0.75*s, 0.07*s)
+			hInner := sdCircleTray(px, py, 0.815*s, 0.75*s, 0.033*s)
+			handle := math.Max(math.Max(hOuter, -hInner), -(px - 0.795*s))
+
+			st1 := sdSegmentTray(px, py, 0.635*s, 0.56*s, 0.635*s, 0.608*s) - 0.025*s
+			st2 := sdSegmentTray(px, py, 0.735*s, 0.56*s, 0.735*s, 0.608*s) - 0.025*s
+			cupAll := math.Min(math.Min(cup, handle), math.Min(st1, st2))
+
+			d := math.Min(boardMasked, cupAll)
+			cov := 1.0 - smoothStepTray(-aa, aa, d)
+			if cov > 0 {
+				img.SetNRGBA(x, y, color.NRGBA{
+					R: 245,
+					G: 158,
+					B: 11,
+					A: uint8(math.Round(cov * 255)),
+				})
+			}
+		}
+	}
+	var buf bytes.Buffer
+	_ = png.Encode(&buf, img)
+	return buf.Bytes()
+}
+
 func makeWindowsTrayIconPNG() []byte {
 	const size = 64
 	img := image.NewNRGBA(image.Rect(0, 0, size, size))
@@ -495,6 +565,76 @@ func makeWindowsTrayIconPNG() []byte {
 	var buf bytes.Buffer
 	_ = png.Encode(&buf, img)
 	return buf.Bytes()
+}
+
+func makeKeepAwakeWindowsTrayIconPNG() []byte {
+	const size = 64
+	img := image.NewNRGBA(image.Rect(0, 0, size, size))
+	s := float64(size)
+	for y := 0; y < size; y++ {
+		for x := 0; x < size; x++ {
+			px := float64(x) + 0.5
+			py := float64(y) + 0.5
+
+			bgDist := sdRoundedBoxTray(px, py, 0.5*s, 0.5*s, 0.45*s, 0.45*s, 0.2*s)
+			if bgDist > 1.0 {
+				continue
+			}
+			bgAlpha := math.Max(0, math.Min(1, 0.5-bgDist/2.0))
+			col := color.NRGBA{R: 226, G: 120, B: 8, A: uint8(math.Round(bgAlpha * 255))}
+
+			boardDist := sdRoundedBoxTray(px, py, 0.46*s, 0.53*s, 0.23*s, 0.27*s, 0.055*s)
+			if boardDist < 0.5 {
+				col = color.NRGBA{R: 255, G: 251, B: 245, A: uint8(math.Round(bgAlpha * 255))}
+				for idx, ly := range []float64{0.43 * s, 0.54 * s} {
+					hw := 0.14 * s
+					cx := 0.46 * s
+					if idx == 1 {
+						hw = 0.095 * s
+						cx = 0.415 * s
+					}
+					if sdRoundedBoxTray(px, py, cx, ly, hw, 0.028*s, 0.028*s) < 0 {
+						col = color.NRGBA{R: 217, G: 119, B: 6, A: 255}
+					}
+				}
+			}
+			claspDist := sdRoundedBoxTray(px, py, 0.46*s, 0.25*s, 0.105*s, 0.045*s, 0.022*s)
+			if claspDist < 0.5 {
+				col = color.NRGBA{R: 255, G: 255, B: 255, A: uint8(math.Round(bgAlpha * 255))}
+			}
+
+			bx, by, br := 0.73*s, 0.73*s, 0.215*s
+			if sdCircleTray(px, py, bx, by, br) < 0.5 {
+				col = color.NRGBA{R: 146, G: 64, B: 14, A: 255}
+				cupLower := sdRoundedBoxTray(px, py, 0.71*s, 0.78*s, 0.085*s, 0.068*s, 0.036*s)
+				cupUpper := sdRoundedBoxTray(px, py, 0.71*s, 0.742*s, 0.085*s, 0.03*s, 0.01*s)
+				cup := math.Min(cupLower, cupUpper)
+				hOuter := sdCircleTray(px, py, 0.798*s, 0.775*s, 0.046*s)
+				hInner := sdCircleTray(px, py, 0.798*s, 0.775*s, 0.022*s)
+				handle := math.Max(math.Max(hOuter, -hInner), -(px - 0.782*s))
+				st1 := sdSegmentTray(px, py, 0.675*s, 0.605*s, 0.675*s, 0.645*s) - 0.017*s
+				st2 := sdSegmentTray(px, py, 0.745*s, 0.605*s, 0.745*s, 0.645*s) - 0.017*s
+				if math.Min(math.Min(cup, handle), math.Min(st1, st2)) < 0.25 {
+					col = color.NRGBA{R: 255, G: 255, B: 255, A: 255}
+				}
+			}
+
+			img.SetNRGBA(x, y, col)
+		}
+	}
+	var buf bytes.Buffer
+	_ = png.Encode(&buf, img)
+	return buf.Bytes()
+}
+
+func formatKeepAwakeTrayTooltip(st model.KeepAwakeStatus) string {
+	if !st.Active {
+		return "ClipGear"
+	}
+	if st.Mode == model.KeepAwakeModeSystem {
+		return "ClipGear - 正在阻止系统休眠"
+	}
+	return "ClipGear - 正在阻止休眠与息屏"
 }
 
 func formatShowMenuLabelForOS(goos, sc string) string {
@@ -596,12 +736,7 @@ func NewDesktopApp(
 	d.winLayoutMgr = binding.winLayoutMgr
 	if d.keepAwakeMgr != nil {
 		d.keepAwakeMgr.SetOnChange(func(st model.KeepAwakeStatus) {
-			if d.shuttingDown.Load() {
-				return
-			}
-			if d.keepAwakeItem != nil {
-				d.keepAwakeItem.SetChecked(st.Active)
-			}
+			d.applyKeepAwakeStatusToTray(st)
 		})
 	}
 
@@ -849,6 +984,42 @@ func (d *DesktopApp) closeSettingsWindow() {
 	d.Emit("settings:hidden", nil)
 }
 
+func (d *DesktopApp) applyKeepAwakeStatusToTray(st model.KeepAwakeStatus) {
+	if d.shuttingDown.Load() {
+		return
+	}
+	if d.keepAwakeItem != nil {
+		d.keepAwakeItem.SetChecked(st.Active)
+	}
+	tooltip := formatKeepAwakeTrayTooltip(st)
+	if d.tray != nil {
+		if runtime.GOOS == "windows" || runtime.GOOS == "linux" {
+			icon := d.normalTrayIcon
+			if st.Active {
+				icon = d.keepAwakeTrayIcon
+			}
+			if len(icon) > 0 {
+				d.tray.SetIcon(icon)
+				d.tray.SetDarkModeIcon(icon)
+			}
+		} else {
+			icon := d.normalTrayIcon
+			if st.Active {
+				icon = d.keepAwakeTrayIcon
+			}
+			if len(icon) > 0 {
+				d.tray.SetTemplateIcon(icon)
+			}
+		}
+		d.tray.SetTooltip(tooltip)
+	}
+	if tv, ok := d.winInt.(interface {
+		SetTrayKeepAwakeState(active bool, tooltip string)
+	}); ok {
+		tv.SetTrayKeepAwakeState(st.Active, tooltip)
+	}
+}
+
 func (d *DesktopApp) setupTray(iconBytes []byte) {
 	tray := d.wailsApp.SystemTray.New()
 	d.tray = tray
@@ -856,15 +1027,20 @@ func (d *DesktopApp) setupTray(iconBytes []byte) {
 		if len(iconBytes) == 0 {
 			iconBytes = makeWindowsTrayIconPNG()
 		}
-		tray.SetIcon(iconBytes)
-		tray.SetDarkModeIcon(iconBytes)
+		d.normalTrayIcon = iconBytes
+		d.keepAwakeTrayIcon = makeKeepAwakeWindowsTrayIconPNG()
 	} else {
 		if len(iconBytes) == 0 {
 			iconBytes = makeFallbackTrayIconPNG()
 		}
-		tray.SetTemplateIcon(iconBytes)
+		d.normalTrayIcon = iconBytes
+		d.keepAwakeTrayIcon = makeKeepAwakeMacTrayIconPNG()
 	}
-	tray.SetTooltip("ClipGear")
+	initKeepAwake := model.KeepAwakeStatus{Active: false, Mode: model.KeepAwakeModeDisplay}
+	if d.keepAwakeMgr != nil {
+		initKeepAwake = d.keepAwakeMgr.GetStatus()
+	}
+	d.applyKeepAwakeStatusToTray(initKeepAwake)
 
 	cfg := d.cfgMgr.Get()
 	menu := d.wailsApp.NewMenu()

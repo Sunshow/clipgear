@@ -2,6 +2,7 @@ package app
 
 import (
 	"bytes"
+	"image/png"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -828,5 +829,127 @@ func TestDesktopApp_PostResetPermissionStartupRequestAndArgParsing(t *testing.T)
 	}
 	if tab := d.ConsumePendingSettingsTab(); tab != "general" {
 		t.Fatalf("expected pending settings tab 'general', got %q", tab)
+	}
+}
+
+func TestDesktopApp_KeepAwakeTrayIconsAndVisualStateSync(t *testing.T) {
+	normalMac := makeFallbackTrayIconPNG()
+	awakeMac := makeKeepAwakeMacTrayIconPNG()
+	if bytes.Equal(normalMac, awakeMac) {
+		t.Fatal("expected keep-awake macOS tray icon to differ from normal tray icon")
+	}
+	macImg, err := png.Decode(bytes.NewReader(awakeMac))
+	if err != nil {
+		t.Fatalf("png.Decode(makeKeepAwakeMacTrayIconPNG) error = %v", err)
+	}
+	if macImg.Bounds().Dx() != 64 || macImg.Bounds().Dy() != 64 {
+		t.Fatalf("expected 64x64 macOS keep-awake tray icon, got %v", macImg.Bounds())
+	}
+	hasAmberOpaque := false
+	hasTransparent := false
+	for y := 0; y < 64; y++ {
+		for x := 0; x < 64; x++ {
+			r, g, b, a := macImg.At(x, y).RGBA()
+			if a == 0 {
+				hasTransparent = true
+			} else if a > 0xE000 && r > g && g > b && b < 0x3000 {
+				hasAmberOpaque = true
+			}
+		}
+	}
+	if !hasAmberOpaque || !hasTransparent {
+		t.Fatalf("expected macOS keep-awake icon to contain amber opaque pixels and transparent background (amber=%v, transparent=%v)",
+			hasAmberOpaque, hasTransparent)
+	}
+
+	normalWin := makeWindowsTrayIconPNG()
+	awakeWin := makeKeepAwakeWindowsTrayIconPNG()
+	if bytes.Equal(normalWin, awakeWin) {
+		t.Fatal("expected keep-awake Windows/Linux tray icon to differ from normal tray icon")
+	}
+	winImg, err := png.Decode(bytes.NewReader(awakeWin))
+	if err != nil {
+		t.Fatalf("png.Decode(makeKeepAwakeWindowsTrayIconPNG) error = %v", err)
+	}
+	if winImg.Bounds().Dx() != 64 || winImg.Bounds().Dy() != 64 {
+		t.Fatalf("expected 64x64 Windows/Linux keep-awake tray icon, got %v", winImg.Bounds())
+	}
+
+	if got := formatKeepAwakeTrayTooltip(model.KeepAwakeStatus{Active: false, Mode: model.KeepAwakeModeDisplay}); got != "ClipGear" {
+		t.Fatalf("formatKeepAwakeTrayTooltip(inactive) = %q, want ClipGear", got)
+	}
+	if got := formatKeepAwakeTrayTooltip(model.KeepAwakeStatus{Active: true, Mode: model.KeepAwakeModeDisplay}); got != "ClipGear - 正在阻止休眠与息屏" {
+		t.Fatalf("formatKeepAwakeTrayTooltip(display) = %q", got)
+	}
+	if got := formatKeepAwakeTrayTooltip(model.KeepAwakeStatus{Active: true, Mode: model.KeepAwakeModeSystem}); got != "ClipGear - 正在阻止系统休眠" {
+		t.Fatalf("formatKeepAwakeTrayTooltip(system) = %q", got)
+	}
+
+	// 验证 KeepAwakeManager 状态变更（开启、切换模式、关闭功能开关自动释放）实时同步到托盘状态栏视觉适配器
+	cfgMgr, err := config.NewFileManager(t.TempDir() + "/config.json")
+	if err != nil {
+		t.Fatalf("NewFileManager() error = %v", err)
+	}
+	_, err = cfgMgr.Update(func(c *config.AppConfig) error {
+		c.KeepAwakeEnabled = true
+		c.KeepAwakeMode = model.KeepAwakeModeDisplay
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("cfgMgr.Update() error = %v", err)
+	}
+
+	mockPlat := platform.NewMockPlatform()
+	d := &DesktopApp{
+		cfgMgr: cfgMgr,
+		winInt: mockPlat,
+		emitFn: func(_ string, _ any) {},
+	}
+	kaMgr := NewKeepAwakeManager(cfgMgr, mockPlat, d)
+	d.keepAwakeMgr = kaMgr
+	kaMgr.SetOnChange(func(st model.KeepAwakeStatus) {
+		d.applyKeepAwakeStatusToTray(st)
+	})
+
+	if _, err := kaMgr.Toggle(); err != nil {
+		t.Fatalf("kaMgr.Toggle(on) error = %v", err)
+	}
+	if !mockPlat.TrayKeepAwakeActive || mockPlat.TrayTooltip != "ClipGear - 正在阻止休眠与息屏" {
+		t.Fatalf("expected tray active with display tooltip, got active=%v tooltip=%q",
+			mockPlat.TrayKeepAwakeActive, mockPlat.TrayTooltip)
+	}
+
+	sysCfg, err := cfgMgr.Update(func(c *config.AppConfig) error {
+		c.KeepAwakeMode = model.KeepAwakeModeSystem
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("cfgMgr.Update(system) error = %v", err)
+	}
+	kaMgr.SyncWithConfig(sysCfg)
+	if !mockPlat.TrayKeepAwakeActive || mockPlat.TrayTooltip != "ClipGear - 正在阻止系统休眠" {
+		t.Fatalf("expected tray active with system tooltip after mode change, got active=%v tooltip=%q",
+			mockPlat.TrayKeepAwakeActive, mockPlat.TrayTooltip)
+	}
+
+	offCfg, err := cfgMgr.Update(func(c *config.AppConfig) error {
+		c.KeepAwakeEnabled = false
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("cfgMgr.Update(disable) error = %v", err)
+	}
+	kaMgr.SyncWithConfig(offCfg)
+	if mockPlat.TrayKeepAwakeActive || mockPlat.TrayTooltip != "ClipGear" {
+		t.Fatalf("expected tray restored to inactive on feature disable, got active=%v tooltip=%q",
+			mockPlat.TrayKeepAwakeActive, mockPlat.TrayTooltip)
+	}
+
+	callsBeforeShutdown := mockPlat.SetTrayKeepAwakeCalls
+	d.shuttingDown.Store(true)
+	d.applyKeepAwakeStatusToTray(model.KeepAwakeStatus{Active: true, Mode: model.KeepAwakeModeDisplay})
+	if mockPlat.SetTrayKeepAwakeCalls != callsBeforeShutdown {
+		t.Fatalf("expected no tray updates while shuttingDown=true, got %d -> %d",
+			callsBeforeShutdown, mockPlat.SetTrayKeepAwakeCalls)
 	}
 }

@@ -285,6 +285,38 @@ func (a *Adapter) IsControlPressed() bool {
 	return C.cg_is_control_pressed() != 0
 }
 
+func (a *Adapter) SetTrayKeepAwakeState(active bool, tooltip string) {
+	flag := 0
+	if active {
+		flag = 1
+	}
+	cTip := C.CString(tooltip)
+	defer C.free(unsafe.Pointer(cTip))
+	C.cg_set_tray_keep_awake_state(C.int(flag), cTip)
+}
+
+func SampleKeepAwakeTrayImage(pngBytes []byte, darkMode bool) (isTemplate bool, r, g, b, a int, ok bool) {
+	if len(pngBytes) == 0 {
+		return false, 0, 0, 0, 0, false
+	}
+	dark := 0
+	if darkMode {
+		dark = 1
+	}
+	var cTmpl, cR, cG, cB, cA C.int
+	res := C.cg_render_keep_awake_tray_image_sample(
+		(*C.uchar)(unsafe.Pointer(&pngBytes[0])),
+		C.size_t(len(pngBytes)),
+		C.int(dark),
+		&cTmpl,
+		&cR,
+		&cG,
+		&cB,
+		&cA,
+	)
+	return cTmpl != 0, int(cR), int(cG), int(cB), int(cA), res != 0
+}
+
 func (a *Adapter) RestoreFocusAndPaste(simulateCmdV bool) error {
 	return a.RestoreFocusAndPasteWithOptions(simulateCmdV, false)
 }
