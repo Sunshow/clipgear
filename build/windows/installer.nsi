@@ -6,10 +6,10 @@ Unicode true
 SetCompressor /SOLID lzma
 
 !ifndef VERSION
-  !define VERSION "0.7.1"
+  !define VERSION "0.8.0"
 !endif
 !ifndef QUAD_VERSION
-  !define QUAD_VERSION "0.7.1.0"
+  !define QUAD_VERSION "0.8.0.0"
 !endif
 !ifndef ARCH_LABEL
   !define ARCH_LABEL "x64"

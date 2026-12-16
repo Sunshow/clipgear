@@ -150,7 +150,7 @@ func NewService(
 		opt(s)
 	}
 	if s.currentVersion == "" {
-		s.currentVersion = "0.7.1"
+		s.currentVersion = "0.8.0"
 	}
 	s.status = model.UpdateStatus{
 		State:          model.UpdateStateIdle,
