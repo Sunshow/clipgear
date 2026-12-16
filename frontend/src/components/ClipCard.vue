@@ -89,8 +89,8 @@ const formattedTime = computed(() => {
             : 'border-black/6 dark:border-white/8 hover:border-black/15 dark:hover:border-white/20',
       !customCardStyle
         ? isMultiSelected
-          ? 'bg-blue-50/85 dark:bg-blue-950/35 text-neutral-800 dark:text-neutral-100'
-          : 'bg-white/90 dark:bg-neutral-800/90 text-neutral-800 dark:text-neutral-100'
+          ? 'cg-panel-card-selected text-neutral-800 dark:text-neutral-100'
+          : 'cg-panel-card text-neutral-800 dark:text-neutral-100'
         : '',
     ]"
     :style="customCardStyle"
@@ -146,10 +146,22 @@ const formattedTime = computed(() => {
       <p v-else class="text-xs leading-relaxed line-clamp-2 break-all whitespace-pre-wrap">
         {{ item.snippet }}
       </p>
+
+      <div
+        v-if="item.note"
+        data-testid="card-note-snippet"
+        class="mt-1 flex items-center gap-1 text-[11px] truncate"
+        :class="customCardStyle ? 'opacity-85' : 'text-amber-700 dark:text-amber-400/90'"
+        :title="item.note"
+      >
+        <span class="shrink-0 opacity-80">🏷️</span>
+        <span class="truncate">{{ item.note }}</span>
+      </div>
     </div>
 
     <div class="absolute right-2.5 top-2 flex items-center gap-1 text-[10px] opacity-55">
-      <span v-if="item.isPinned">📌</span>
+      <span v-if="item.isFavorite" data-testid="card-favorite-badge" title="已收藏">⭐</span>
+      <span v-if="item.isPinned" title="已置顶">📌</span>
       <span>{{ formattedTime }}</span>
     </div>
 

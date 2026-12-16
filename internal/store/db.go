@@ -134,6 +134,8 @@ type Store interface {
 	GetItemByID(ctx context.Context, id string) (*model.ClipItemDetail, []FormatRecord, error)
 	UpdateItemText(ctx context.Context, id string, newText string, newHash string, newType model.PrimaryType, newMeta string, newFormat FormatRecord, nowMs int64) (survivingID string, err error)
 	SetPinned(ctx context.Context, id string, pinned bool, nowMs int64) error
+	SetFavorite(ctx context.Context, id string, favorite bool, nowMs int64) error
+	UpdateItemNote(ctx context.Context, id string, note string, nowMs int64) error
 	TouchCopiedAt(ctx context.Context, id string, nowMs int64) error
 	SoftDeleteItem(ctx context.Context, id string, nowMs int64) error
 	ClearUnprotectedHistory(ctx context.Context, nowMs int64) (deletedCount int64, err error)

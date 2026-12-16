@@ -121,6 +121,8 @@ type ClipItemPayload struct {
 	SourceAppID   string            `json:"sourceAppId"`
 	SourceAppName string            `json:"sourceAppName"`
 	IsPinned      bool              `json:"isPinned"`
+	IsFavorite    bool              `json:"isFavorite,omitempty"`
+	Note          string            `json:"note,omitempty"`
 	CopyCount     int               `json:"copyCount"`
 	LastCopiedAt  int64             `json:"lastCopiedAt"`
 	CreatedAt     int64             `json:"createdAt"`
@@ -213,6 +215,12 @@ type OSSpecificSettings struct {
 // CommonSyncedSettings 描述跨平台直接共享同步的通用偏好设置。
 type CommonSyncedSettings struct {
 	Theme                 string   `json:"theme"`
+	PopupOpacity          int      `json:"popupOpacity,omitempty"`
+	PhrasesOpacity        int      `json:"phrasesOpacity,omitempty"`
+	ScratchpadOpacity     int      `json:"scratchpadOpacity,omitempty"`
+	PopupFontScale        int      `json:"popupFontScale,omitempty"`
+	PhrasesFontScale      int      `json:"phrasesFontScale,omitempty"`
+	ScratchpadFontScale   int      `json:"scratchpadFontScale,omitempty"`
 	PopupPosition         string   `json:"popupPosition"`
 	MoveToTopOnPaste      bool     `json:"moveToTopOnPaste"`
 	ScreenshotEnabled     bool     `json:"screenshotEnabled"`

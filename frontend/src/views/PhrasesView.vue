@@ -2,6 +2,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import { defaultBackendAPI, type BackendAPI } from '../api/bridge'
 import { useTheme } from '../composables/useTheme'
+import { usePanelAppearance } from '../composables/usePanelAppearance'
 import {
   detectHostPlatform,
   extractDigitSlotNum,
@@ -52,6 +53,10 @@ let unmounted = false
 
 const themeMode = computed(() => config.value?.theme ?? 'system')
 useTheme(themeMode)
+const panelAppearanceStyle = usePanelAppearance(
+  () => config.value?.phrasesOpacity,
+  () => config.value?.phrasesFontScale,
+)
 
 const effectiveShortcuts = computed(() => withDefaultShortcuts(config.value ?? {}, hostPlatform))
 
@@ -596,8 +601,9 @@ onUnmounted(() => {
 <template>
   <div
     data-testid="phrases-popup-root"
-    class="relative w-screen h-screen flex flex-col overflow-hidden bg-neutral-100/94 dark:bg-neutral-900/94 backdrop-blur-xl text-neutral-900 dark:text-neutral-100 border border-black/10 dark:border-white/12 select-none"
+    class="cg-panel-root relative w-screen h-screen flex flex-col overflow-hidden text-neutral-900 dark:text-neutral-100 border border-black/10 dark:border-white/12 select-none"
     :class="isWin ? 'rounded-xl' : 'rounded-2xl'"
+    :style="panelAppearanceStyle"
   >
     <!-- 顶部栏：分组胶囊与快捷操作 -->
     <div class="flex items-center justify-between gap-2 px-3 py-2 border-b border-black/8 dark:border-white/10">
@@ -726,9 +732,9 @@ onUnmounted(() => {
         class="group relative flex-1 min-h-0 flex items-center gap-2.5 px-2.5 rounded-lg border transition-all cursor-pointer"
         :class="[
           selectedSlotNum === slot.slotNum
-            ? 'border-blue-500 ring-1 ring-blue-500/35 bg-white dark:bg-neutral-800'
+            ? 'border-blue-500 ring-1 ring-blue-500/35 cg-panel-card'
             : slot.content.trim()
-              ? 'border-black/6 dark:border-white/8 bg-white/85 dark:bg-neutral-800/85 hover:border-black/15 dark:hover:border-white/20'
+              ? 'border-black/6 dark:border-white/8 cg-panel-card-muted hover:border-black/15 dark:hover:border-white/20'
               : 'border-dashed border-black/10 dark:border-white/10 bg-black/[0.02] dark:bg-white/[0.02] hover:border-blue-400/50',
         ]"
         @mouseenter="selectedSlotNum = slot.slotNum"
@@ -822,7 +828,7 @@ onUnmounted(() => {
     <div
       v-if="previewSlot"
       data-testid="phrase-preview-modal"
-      class="absolute inset-0 z-30 flex flex-col bg-white/96 dark:bg-neutral-900/96 backdrop-blur-md p-3.5"
+      class="cg-panel-overlay absolute inset-0 z-30 flex flex-col p-3.5"
     >
       <div class="flex items-center justify-between pb-2 border-b border-black/10 dark:border-white/10">
         <div class="text-xs font-semibold truncate">
@@ -858,7 +864,7 @@ onUnmounted(() => {
     <div
       v-if="editingSlot"
       data-testid="phrase-slot-editor"
-      class="absolute inset-0 z-40 flex flex-col bg-white/97 dark:bg-neutral-900/97 backdrop-blur-md p-3.5"
+      class="cg-panel-overlay absolute inset-0 z-40 flex flex-col p-3.5"
     >
       <div class="flex items-center justify-between pb-2 border-b border-black/10 dark:border-white/10">
         <div class="text-xs font-semibold">

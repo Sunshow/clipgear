@@ -12,6 +12,7 @@ import (
 
 	"clipgear/internal/store"
 	"clipgear/pkg/model"
+	"clipgear/pkg/syncproto"
 )
 
 func newTestStore(t *testing.T) *store.SQLiteStore {
@@ -321,5 +322,194 @@ func TestDualPoolConcurrentReadWrite(t *testing.T) {
 	close(errCh)
 	for err := range errCh {
 		t.Fatalf("concurrent dual-pool test failed: %v", err)
+	}
+}
+
+func TestFavoriteAndNote_LegacyMigration_Search_CleanupExemption_AndSync(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "legacy_clipgear.db")
+
+	// 1. 构造旧版无 is_favorite / note 字段且 clip_fts 仅两列的 SQLite 库，验证平滑升级与 FTS 重建
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open(legacy) error = %v", err)
+	}
+	legacyDDL := `
+	CREATE TABLE clip_items (
+		seq             INTEGER PRIMARY KEY AUTOINCREMENT,
+		id              TEXT NOT NULL UNIQUE,
+		content_hash    TEXT NOT NULL,
+		primary_type    TEXT NOT NULL,
+		plain_text      TEXT NOT NULL DEFAULT '',
+		char_count      INTEGER NOT NULL DEFAULT 0,
+		byte_size       INTEGER NOT NULL DEFAULT 0,
+		preview_meta    TEXT NOT NULL DEFAULT '{}',
+		source_app_id   TEXT NOT NULL DEFAULT '',
+		source_app_name TEXT NOT NULL DEFAULT '',
+		is_pinned       INTEGER NOT NULL DEFAULT 0,
+		copy_count      INTEGER NOT NULL DEFAULT 1,
+		last_copied_at  INTEGER NOT NULL,
+		created_at      INTEGER NOT NULL,
+		updated_at      INTEGER NOT NULL,
+		deleted_at      INTEGER DEFAULT NULL,
+		device_id       TEXT NOT NULL DEFAULT ''
+	);
+	CREATE VIRTUAL TABLE clip_fts USING fts5(
+		plain_text,
+		source_app_name,
+		content='clip_items',
+		content_rowid='seq',
+		tokenize='trigram case_sensitive 0'
+	);
+	INSERT INTO clip_items(id, content_hash, primary_type, plain_text, char_count, byte_size, source_app_name, last_copied_at, created_at, updated_at)
+	VALUES ('legacy-1', 'hash-legacy-1', 'text', '10.24.8.19', 10, 10, 'Terminal', 1000, 1000, 1000);
+	INSERT INTO clip_fts(rowid, plain_text, source_app_name) VALUES (1, '10.24.8.19', 'Terminal');
+	`
+	if _, err := rawDB.Exec(legacyDDL); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("exec legacyDDL error = %v", err)
+	}
+	_ = rawDB.Close()
+
+	st, err := store.OpenSQLiteStore(dbPath)
+	if err != nil {
+		t.Fatalf("OpenSQLiteStore(migrated legacy) error = %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	// 旧记录仍可通过 FTS5 搜到
+	resLegacy, err := st.ListItems(ctx, model.ListQuery{Filter: model.FilterAll, Keyword: "10.24.8", Limit: 20, IncludeTotal: true}, 0)
+	if err != nil || len(resLegacy.Items) != 1 || resLegacy.Items[0].ID != "legacy-1" {
+		t.Fatalf("expected migrated legacy item searchable via trigram FTS, got %+v (err=%v)", resLegacy, err)
+	}
+
+	// 2. 为 legacy-1 标记收藏并添加备注，再插入一条普通无保护记录，验证收藏筛选、备注检索（长词 FTS + 短词 INSTR）与清理豁免
+	if err := st.SetFavorite(ctx, "legacy-1", true, 1200); err != nil {
+		t.Fatalf("SetFavorite() error = %v", err)
+	}
+	if err := st.UpdateItemNote(ctx, "legacy-1", "生产订单库只读节点", 1300); err != nil {
+		t.Fatalf("UpdateItemNote() error = %v", err)
+	}
+
+	if _, _, err := st.UpsertClipItem(ctx, store.UpsertRecord{
+		ID:            "temp-evict",
+		ContentHash:   model.HashText("temp-evict"),
+		PrimaryType:   model.TypeText,
+		PlainText:     "ephemeral clipboard text",
+		CharCount:     24,
+		ByteSize:      24,
+		PreviewMeta:   "{}",
+		SourceAppID:   "com.apple.Notes",
+		SourceAppName: "Notes",
+		NowMs:         1400,
+		Formats:       []store.FormatRecord{{UTIType: "public.utf8-plain-text", ByteSize: 24, InlineData: []byte("ephemeral clipboard text")}},
+	}); err != nil {
+		t.Fatalf("UpsertClipItem(temp-evict) error = %v", err)
+	}
+
+	// FilterFavorite 仅返回收藏项且携带 Note
+	resFav, err := st.ListItems(ctx, model.ListQuery{Filter: model.FilterFavorite, Limit: 20, IncludeTotal: true}, 0)
+	if err != nil || resFav.TotalCount != 1 || len(resFav.Items) != 1 || !resFav.Items[0].IsFavorite || resFav.Items[0].Note != "生产订单库只读节点" {
+		t.Fatalf("unexpected FilterFavorite result: %+v (err=%v)", resFav, err)
+	}
+
+	// >=3 字符 trigram FTS 按备注搜索命中
+	resNoteFTS, err := st.ListItems(ctx, model.ListQuery{Filter: model.FilterAll, Keyword: "生产订单库", Limit: 20, IncludeTotal: true}, 0)
+	if err != nil || len(resNoteFTS.Items) != 1 || resNoteFTS.Items[0].ID != "legacy-1" {
+		t.Fatalf("expected trigram FTS match on note, got %+v (err=%v)", resNoteFTS, err)
+	}
+
+	// 1~2 字符短词按备注搜索命中
+	resNoteShort, err := st.ListItems(ctx, model.ListQuery{Filter: model.FilterAll, Keyword: "只读", Limit: 20, IncludeTotal: true}, 0)
+	if err != nil || len(resNoteShort.Items) != 1 || resNoteShort.Items[0].ID != "legacy-1" {
+		t.Fatalf("expected short keyword match on note, got %+v (err=%v)", resNoteShort, err)
+	}
+
+	// GetStorageStats 统计 FavoriteItems=1
+	stats, err := st.GetStorageStats(ctx)
+	if err != nil || stats.TotalItems != 2 || stats.FavoriteItems != 1 {
+		t.Fatalf("expected TotalItems=2 FavoriteItems=1, got %+v (err=%v)", stats, err)
+	}
+
+	// 自动保留期清理 + 清空未收藏历史均不会清理收藏项
+	threeDaysMs := int64(3 * 24 * 3600 * 1000)
+	if _, err := st.RunRetentionAndPurge(ctx, 1, 0, 7*24*3600*1000, 1400+threeDaysMs); err != nil {
+		t.Fatalf("RunRetentionAndPurge() error = %v", err)
+	}
+	detailFav, _, err := st.GetItemByID(ctx, "legacy-1")
+	if err != nil || !detailFav.IsFavorite || detailFav.Note != "生产订单库只读节点" {
+		t.Fatalf("expected favorited item preserved after retention purge, got %+v (err=%v)", detailFav, err)
+	}
+	if _, _, err := st.GetItemByID(ctx, "temp-evict"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("expected unprotected item evicted, got err=%v", err)
+	}
+
+	if cleared, err := st.ClearUnprotectedHistory(ctx, 2000+threeDaysMs); err != nil || cleared != 0 {
+		t.Fatalf("expected ClearUnprotectedHistory to delete 0 favorited items, got cleared=%d err=%v", cleared, err)
+	}
+
+	// 3. 绑定同步账号后，验证 Outbox 导出与远端 ApplyRemoteBatch 同步 IsFavorite 与 Note
+	if err := st.BindSyncAccount(ctx, "https://sync.example.com", "u-1", "alice", "dev-a", 1, 5000); err != nil {
+		t.Fatalf("BindSyncAccount() error = %v", err)
+	}
+	cands, err := st.ListOutboxCandidates(ctx, 20, 5100)
+	if err != nil {
+		t.Fatalf("ListOutboxCandidates() error = %v", err)
+	}
+	var foundOutbox bool
+	for _, c := range cands {
+		if c.EntityType == syncproto.EntityTypeClipItem && c.EntityID == "legacy-1" && c.ClipPayload != nil {
+			foundOutbox = true
+			if !c.ClipPayload.IsFavorite || c.ClipPayload.Note != "生产订单库只读节点" {
+				t.Fatalf("expected outbox ClipPayload to carry IsFavorite=true and Note, got %+v", c.ClipPayload)
+			}
+		}
+	}
+	if !foundOutbox {
+		t.Fatalf("expected legacy-1 in sync outbox, got %+v", cands)
+	}
+
+	stB := newTestStore(t)
+	if err := stB.BindSyncAccount(ctx, "https://sync.example.com", "u-1", "alice", "dev-b", 1, 5000); err != nil {
+		t.Fatalf("stB.BindSyncAccount() error = %v", err)
+	}
+	applyRes, err := stB.ApplyRemoteBatch(ctx, store.RemoteBatchInput{
+		LocalDeviceID: "dev-b",
+		VaultEpoch:    1,
+		NowMs:         5200,
+		Entities: []store.RemoteDecodedEntity{{
+			ServerSeq:       1,
+			EntityType:      syncproto.EntityTypeClipItem,
+			EntityID:        "legacy-1",
+			ClientUpdatedAt: 5100,
+			OriginDeviceID:  "dev-a",
+			Clip: &syncproto.ClipItemPayload{
+				ID:            "legacy-1",
+				ContentHash:   "hash-legacy-1",
+				PrimaryType:   model.TypeText,
+				PlainText:     "10.24.8.19",
+				CharCount:     10,
+				ByteSize:      10,
+				PreviewMeta:   "{}",
+				SourceAppName: "Terminal",
+				IsFavorite:    true,
+				Note:          "生产订单库只读节点",
+				CopyCount:     1,
+				LastCopiedAt:  1000,
+				CreatedAt:     1000,
+				Formats: []syncproto.FormatPayload{{
+					UTIType:    "public.utf8-plain-text",
+					ByteSize:   10,
+					InlineData: []byte("10.24.8.19"),
+				}},
+			},
+		}},
+	})
+	if err != nil || !applyRes.Changed {
+		t.Fatalf("stB.ApplyRemoteBatch() got %+v, err=%v", applyRes, err)
+	}
+	detailOnB, _, err := stB.GetItemByID(ctx, "legacy-1")
+	if err != nil || !detailOnB.IsFavorite || detailOnB.Note != "生产订单库只读节点" {
+		t.Fatalf("expected remote favorite & note synced on device B, got %+v (err=%v)", detailOnB, err)
 	}
 }

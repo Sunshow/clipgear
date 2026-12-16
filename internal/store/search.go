@@ -36,6 +36,8 @@ func buildFilterClauses(q model.ListQuery, todayStartMs int64, includeCursor boo
 	switch q.Filter {
 	case model.FilterPinned:
 		clauses = append(clauses, "i.is_pinned = 1")
+	case model.FilterFavorite:
+		clauses = append(clauses, "i.is_favorite = 1")
 	case model.FilterToday:
 		clauses = append(clauses, "i.last_copied_at >= ?")
 		args = append(args, todayStartMs)
@@ -108,7 +110,7 @@ func (s *SQLiteStore) ListItems(ctx context.Context, q model.ListQuery, todaySta
 
 			querySQL := fmt.Sprintf(`
 				SELECT i.id, i.primary_type, SUBSTR(i.plain_text, 1, 301), i.char_count, i.byte_size,
-				       i.preview_meta, i.source_app_id, i.source_app_name, i.is_pinned, i.copy_count, i.last_copied_at
+				       i.preview_meta, i.source_app_id, i.source_app_name, i.is_pinned, i.is_favorite, i.note, i.copy_count, i.last_copied_at
 				FROM clip_items i
 				WHERE %s
 				ORDER BY i.last_copied_at ASC, i.id ASC
@@ -166,7 +168,7 @@ func (s *SQLiteStore) ListItems(ctx context.Context, q model.ListQuery, todaySta
 
 	querySQL := fmt.Sprintf(`
 		SELECT i.id, i.primary_type, SUBSTR(i.plain_text, 1, 301), i.char_count, i.byte_size,
-		       i.preview_meta, i.source_app_id, i.source_app_name, i.is_pinned, i.copy_count, i.last_copied_at
+		       i.preview_meta, i.source_app_id, i.source_app_name, i.is_pinned, i.is_favorite, i.note, i.copy_count, i.last_copied_at
 		FROM %s
 		WHERE %s
 		ORDER BY i.last_copied_at DESC, i.id DESC
@@ -189,14 +191,14 @@ func (s *SQLiteStore) ListItems(ctx context.Context, q model.ListQuery, todaySta
 func (s *SQLiteStore) listShortKeyword(ctx context.Context, q model.ListQuery, kw string, limit int, todayStartMs int64) (*model.ListResult, error) {
 	clauses, args := buildFilterClauses(q, todayStartMs, true)
 	for _, token := range strings.Fields(kw) {
-		clauses = append(clauses, "(INSTR(LOWER(i.plain_text), LOWER(?)) > 0 OR INSTR(LOWER(i.source_app_name), LOWER(?)) > 0)")
-		args = append(args, token, token)
+		clauses = append(clauses, "(INSTR(LOWER(i.plain_text), LOWER(?)) > 0 OR INSTR(LOWER(i.source_app_name), LOWER(?)) > 0 OR INSTR(LOWER(i.note), LOWER(?)) > 0)")
+		args = append(args, token, token, token)
 	}
 	args = append(args, limit+1)
 
 	querySQL := fmt.Sprintf(`
 		SELECT i.id, i.primary_type, SUBSTR(i.plain_text, 1, 301), i.char_count, i.byte_size,
-		       i.preview_meta, i.source_app_id, i.source_app_name, i.is_pinned, i.copy_count, i.last_copied_at
+		       i.preview_meta, i.source_app_id, i.source_app_name, i.is_pinned, i.is_favorite, i.note, i.copy_count, i.last_copied_at
 		FROM clip_items i
 		WHERE %s
 		ORDER BY i.last_copied_at DESC, i.id DESC
@@ -237,15 +239,16 @@ func (s *SQLiteStore) scanSummaryPage(ctx context.Context, querySQL string, args
 		}
 		var it model.ClipItemSummary
 		var pType, rawSub string
-		var pinnedInt int
+		var pinnedInt, favInt int
 		if err := rows.Scan(
 			&it.ID, &pType, &rawSub, &it.CharCount, &it.ByteSize,
-			&it.PreviewMeta, &it.SourceAppID, &it.SourceAppName, &pinnedInt, &it.CopyCount, &it.LastCopiedAt,
+			&it.PreviewMeta, &it.SourceAppID, &it.SourceAppName, &pinnedInt, &favInt, &it.Note, &it.CopyCount, &it.LastCopiedAt,
 		); err != nil {
 			return nil, false, "", err
 		}
 		it.PrimaryType = model.PrimaryType(pType)
 		it.IsPinned = pinnedInt == 1
+		it.IsFavorite = favInt == 1
 		it.Snippet, it.Truncated = model.MakeSnippet(rawSub, model.MaxSnippetRunes)
 		items = append(items, it)
 	}
@@ -329,7 +332,7 @@ func (s *SQLiteStore) LocateItem(ctx context.Context, id string, windowSize int)
 
 	newerSQL := `
 		SELECT i.id, i.primary_type, SUBSTR(i.plain_text, 1, 301), i.char_count, i.byte_size,
-		       i.preview_meta, i.source_app_id, i.source_app_name, i.is_pinned, i.copy_count, i.last_copied_at
+		       i.preview_meta, i.source_app_id, i.source_app_name, i.is_pinned, i.is_favorite, i.note, i.copy_count, i.last_copied_at
 		FROM clip_items i
 		WHERE i.deleted_at IS NULL
 		  AND (i.last_copied_at > ? OR (i.last_copied_at = ? AND i.id > ?))
@@ -349,7 +352,7 @@ func (s *SQLiteStore) LocateItem(ctx context.Context, id string, windowSize int)
 	olderLimit := half + 1
 	olderSQL := `
 		SELECT i.id, i.primary_type, SUBSTR(i.plain_text, 1, 301), i.char_count, i.byte_size,
-		       i.preview_meta, i.source_app_id, i.source_app_name, i.is_pinned, i.copy_count, i.last_copied_at
+		       i.preview_meta, i.source_app_id, i.source_app_name, i.is_pinned, i.is_favorite, i.note, i.copy_count, i.last_copied_at
 		FROM clip_items i
 		WHERE i.deleted_at IS NULL
 		  AND (i.last_copied_at < ? OR (i.last_copied_at = ? AND i.id <= ?))

@@ -43,6 +43,8 @@ export interface BackendAPI {
   openItem?(id: string, fileIndex?: number): Promise<void>
   revealItemInFolder?(id: string, fileIndex?: number): Promise<void>
   setPinned(id: string, pinned: boolean): Promise<void>
+  setFavorite?(id: string, favorite: boolean): Promise<void>
+  updateItemNote?(id: string, note: string): Promise<ClipItemDetail>
   deleteItem(id: string): Promise<void>
   deleteItems?(ids: string[]): Promise<void>
   clearUnprotectedHistory(): Promise<number>
@@ -149,6 +151,8 @@ export const defaultBackendAPI: BackendAPI = {
   revealItemInFolder: (id, fileIndex = -1) =>
     Call.ByName(BINDING_PREFIX + 'RevealItemInFolder', id, fileIndex),
   setPinned: (id, pinned) => Call.ByName(BINDING_PREFIX + 'SetPinned', id, pinned),
+  setFavorite: (id, favorite) => Call.ByName(BINDING_PREFIX + 'SetFavorite', id, favorite),
+  updateItemNote: (id, note) => Call.ByName(BINDING_PREFIX + 'UpdateItemNote', id, note),
   deleteItem: (id) => Call.ByName(BINDING_PREFIX + 'DeleteItem', id),
   deleteItems: (ids) => Call.ByName(BINDING_PREFIX + 'DeleteItems', ids),
   clearUnprotectedHistory: () => Call.ByName(BINDING_PREFIX + 'ClearUnprotectedHistory'),

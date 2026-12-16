@@ -2,6 +2,16 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { defaultBackendAPI, type BackendAPI } from '../api/bridge'
 import { useTheme } from '../composables/useTheme'
+import {
+  clampPanelFontScale,
+  clampPanelOpacity,
+  DEFAULT_PANEL_FONT_SCALE,
+  DEFAULT_PANEL_OPACITY,
+  MAX_PANEL_FONT_SCALE,
+  MAX_PANEL_OPACITY,
+  MIN_PANEL_FONT_SCALE,
+  MIN_PANEL_OPACITY,
+} from '../composables/usePanelAppearance'
 import PhrasesSettingsPanel from '../components/PhrasesSettingsPanel.vue'
 import SyncSettingsPanel from '../components/SyncSettingsPanel.vue'
 import WindowMgmtSettingsPanel from '../components/WindowMgmtSettingsPanel.vue'
@@ -31,6 +41,7 @@ import type {
 
 type SettingsTab =
   | 'general'
+  | 'appearance'
   | 'phrases'
   | 'winmgmt'
   | 'shortcuts'
@@ -42,6 +53,7 @@ type SettingsTab =
 function isValidSettingsTab(val: unknown): val is SettingsTab {
   return (
     val === 'general' ||
+    val === 'appearance' ||
     val === 'phrases' ||
     val === 'winmgmt' ||
     val === 'shortcuts' ||
@@ -124,6 +136,7 @@ const BUILTIN_SHORTCUT_HINTS: Array<{ keys: string; label: string }> = isWin
       { keys: 'Ctrl+O', label: '直接打开链接或文件' },
       { keys: 'Tab / Shift+Tab', label: '循环切换顶部标签' },
       { keys: 'Ctrl+P', label: '置顶 / 取消置顶记录' },
+      { keys: 'Ctrl+D', label: '收藏 / 取消收藏记录' },
       { keys: 'Ctrl+Backspace', label: '删除当前选中记录' },
       { keys: 'Ctrl+F', label: '聚焦顶部搜索框' },
       { keys: 'Esc', label: '退出编辑 / 预览 / 清空搜索 / 收起' },
@@ -135,6 +148,7 @@ const BUILTIN_SHORTCUT_HINTS: Array<{ keys: string; label: string }> = isWin
       { keys: '⌘O', label: '直接打开链接或文件' },
       { keys: 'Tab / ⇧Tab', label: '循环切换顶部标签' },
       { keys: '⌘P', label: '置顶 / 取消置顶记录' },
+      { keys: '⌘D', label: '收藏 / 取消收藏记录' },
       { keys: '⌘⌫', label: '删除当前选中记录' },
       { keys: '⌘F', label: '聚焦顶部搜索框' },
       { keys: 'Esc', label: '退出编辑 / 预览 / 清空搜索 / 收起' },
@@ -179,6 +193,59 @@ const hasCustomShortcutChanges = computed(() => {
   return CORE_SHORTCUT_FIELDS.some((k) => cfg.value![k] !== defaultShortcuts[k])
 })
 
+const APPEARANCE_PANELS: Array<{
+  key: 'popup' | 'phrases' | 'scratchpad'
+  title: string
+  desc: string
+  opacityField: 'popupOpacity' | 'phrasesOpacity' | 'scratchpadOpacity'
+  fontScaleField: 'popupFontScale' | 'phrasesFontScale' | 'scratchpadFontScale'
+}> = [
+  {
+    key: 'popup',
+    title: '剪贴板主弹窗',
+    desc: '剪贴板历史列表、搜索栏、分类标签与详情预览面板',
+    opacityField: 'popupOpacity',
+    fontScaleField: 'popupFontScale',
+  },
+  {
+    key: 'phrases',
+    title: '快捷短语面板',
+    desc: '1 ~ 0 预设短语悬浮窗与槽位预览编辑界面',
+    opacityField: 'phrasesOpacity',
+    fontScaleField: 'phrasesFontScale',
+  },
+  {
+    key: 'scratchpad',
+    title: '随手记面板',
+    desc: '多页随手记悬浮草稿窗与钉住置顶编辑界面',
+    opacityField: 'scratchpadOpacity',
+    fontScaleField: 'scratchpadFontScale',
+  },
+]
+
+const hasCustomAppearanceChanges = computed(() => {
+  if (!cfg.value) return false
+  return (
+    clampPanelOpacity(cfg.value.popupOpacity) !== DEFAULT_PANEL_OPACITY ||
+    clampPanelOpacity(cfg.value.phrasesOpacity) !== DEFAULT_PANEL_OPACITY ||
+    clampPanelOpacity(cfg.value.scratchpadOpacity) !== DEFAULT_PANEL_OPACITY ||
+    clampPanelFontScale(cfg.value.popupFontScale) !== DEFAULT_PANEL_FONT_SCALE ||
+    clampPanelFontScale(cfg.value.phrasesFontScale) !== DEFAULT_PANEL_FONT_SCALE ||
+    clampPanelFontScale(cfg.value.scratchpadFontScale) !== DEFAULT_PANEL_FONT_SCALE
+  )
+})
+
+function resetDefaultAppearance() {
+  if (!cfg.value) return
+  cfg.value.popupOpacity = DEFAULT_PANEL_OPACITY
+  cfg.value.phrasesOpacity = DEFAULT_PANEL_OPACITY
+  cfg.value.scratchpadOpacity = DEFAULT_PANEL_OPACITY
+  cfg.value.popupFontScale = DEFAULT_PANEL_FONT_SCALE
+  cfg.value.phrasesFontScale = DEFAULT_PANEL_FONT_SCALE
+  cfg.value.scratchpadFontScale = DEFAULT_PANEL_FONT_SCALE
+  void saveConfig()
+}
+
 function clampCenterPct(val: unknown): number {
   const n = Math.trunc(Number(val))
   if (!Number.isFinite(n) || n <= 0) return 70
@@ -192,6 +259,12 @@ function normalizeConfig(raw: AppConfig): AppConfig {
   const prefetchFile = Number(raw.autoPrefetchFileMaxMB)
   return {
     ...withDefaultShortcuts(raw, hostPlatform),
+    popupOpacity: clampPanelOpacity(raw.popupOpacity),
+    phrasesOpacity: clampPanelOpacity(raw.phrasesOpacity),
+    scratchpadOpacity: clampPanelOpacity(raw.scratchpadOpacity),
+    popupFontScale: clampPanelFontScale(raw.popupFontScale),
+    phrasesFontScale: clampPanelFontScale(raw.phrasesFontScale),
+    scratchpadFontScale: clampPanelFontScale(raw.scratchpadFontScale),
     screenshotEnabled: Boolean(raw.screenshotEnabled),
     colorPickerEnabled: Boolean(raw.colorPickerEnabled),
     colorPickerFormat:
@@ -339,6 +412,12 @@ async function saveConfig(): Promise<boolean> {
   const myCfgSeq = ++cfgSeq
   const payload: AppConfig = {
     ...cfg.value,
+    popupOpacity: clampPanelOpacity(cfg.value.popupOpacity),
+    phrasesOpacity: clampPanelOpacity(cfg.value.phrasesOpacity),
+    scratchpadOpacity: clampPanelOpacity(cfg.value.scratchpadOpacity),
+    popupFontScale: clampPanelFontScale(cfg.value.popupFontScale),
+    phrasesFontScale: clampPanelFontScale(cfg.value.phrasesFontScale),
+    scratchpadFontScale: clampPanelFontScale(cfg.value.scratchpadFontScale),
     retentionDays: Math.trunc(Number(cfg.value.retentionDays) || 0),
     maxItems: Math.trunc(Number(cfg.value.maxItems) || 0),
     maxBlobSizeMB: Math.trunc(Number(cfg.value.maxBlobSizeMB) || 0),
@@ -895,6 +974,7 @@ onUnmounted(() => {
         <button
           v-for="t in [
             { id: 'general', label: '通用' },
+            { id: 'appearance', label: '外观' },
             { id: 'phrases', label: '快捷短语' },
             { id: 'winmgmt', label: '窗口管理' },
             { id: 'shortcuts', label: '快捷键' },
@@ -1298,6 +1378,104 @@ onUnmounted(() => {
         </div>
       </section>
 
+      <!-- 1a. 外观 -->
+      <section
+        v-if="activeTab === 'appearance'"
+        data-testid="appearance-settings-panel"
+        class="space-y-3.5"
+      >
+        <div class="flex items-center justify-between gap-3">
+          <div>
+            <div class="font-medium">面板外观与排版</div>
+            <div class="text-[11px] text-neutral-500">
+              每个功能悬浮窗可独立调节背景不透明度（默认 100% 完全不透明）与字体缩放，文字与图片始终保持清晰锐利
+            </div>
+          </div>
+          <button
+            type="button"
+            data-testid="appearance-reset-defaults"
+            :disabled="!hasCustomAppearanceChanges"
+            class="px-2.5 py-1 rounded-lg border border-black/12 dark:border-white/15 bg-white dark:bg-neutral-800 hover:bg-black/5 dark:hover:bg-white/10 disabled:opacity-45 disabled:pointer-events-none shrink-0 transition-opacity"
+            @click="resetDefaultAppearance"
+          >
+            恢复默认
+          </button>
+        </div>
+
+        <div class="p-3 rounded-xl border border-black/10 dark:border-white/10 bg-white/70 dark:bg-neutral-800/50 flex items-center justify-between gap-3">
+          <div>
+            <div class="font-medium">外观主题</div>
+            <div class="text-[11px] text-neutral-500">切换全局浅色、深色或跟随系统配色模式</div>
+          </div>
+          <select
+            v-model="cfg.theme"
+            data-testid="appearance-theme-select"
+            class="min-w-[140px] px-2.5 py-1.5 rounded-lg border border-black/15 dark:border-white/15 bg-white dark:bg-neutral-800"
+            @change="saveConfig"
+          >
+            <option value="system">跟随系统</option>
+            <option value="light">浅色模式</option>
+            <option value="dark">深色模式</option>
+          </select>
+        </div>
+
+        <div
+          v-for="panel in APPEARANCE_PANELS"
+          :key="panel.key"
+          :data-testid="`appearance-card-${panel.key}`"
+          class="p-3.5 rounded-xl border border-black/10 dark:border-white/10 bg-white/70 dark:bg-neutral-800/50 space-y-3"
+        >
+          <div>
+            <div class="font-medium">{{ panel.title }}</div>
+            <div class="text-[11px] text-neutral-500">{{ panel.desc }}</div>
+          </div>
+
+          <div class="space-y-1">
+            <div class="flex items-center justify-between text-[11px]">
+              <label class="text-neutral-600 dark:text-neutral-300">背景不透明度</label>
+              <span
+                :data-testid="`appearance-opacity-val-${panel.key}`"
+                class="font-mono font-medium text-neutral-700 dark:text-neutral-200"
+              >
+                {{ cfg[panel.opacityField] }}%{{ cfg[panel.opacityField] === 100 ? '（不透明）' : '' }}
+              </span>
+            </div>
+            <input
+              v-model.number="cfg[panel.opacityField]"
+              :data-testid="`appearance-opacity-${panel.key}`"
+              type="range"
+              :min="MIN_PANEL_OPACITY"
+              :max="MAX_PANEL_OPACITY"
+              step="1"
+              class="w-full accent-blue-600 cursor-pointer"
+              @change="saveConfig"
+            />
+          </div>
+
+          <div class="space-y-1">
+            <div class="flex items-center justify-between text-[11px]">
+              <label class="text-neutral-600 dark:text-neutral-300">字体缩放</label>
+              <span
+                :data-testid="`appearance-fontscale-val-${panel.key}`"
+                class="font-mono font-medium text-neutral-700 dark:text-neutral-200"
+              >
+                {{ cfg[panel.fontScaleField] }}%
+              </span>
+            </div>
+            <input
+              v-model.number="cfg[panel.fontScaleField]"
+              :data-testid="`appearance-fontscale-${panel.key}`"
+              type="range"
+              :min="MIN_PANEL_FONT_SCALE"
+              :max="MAX_PANEL_FONT_SCALE"
+              step="5"
+              class="w-full accent-blue-600 cursor-pointer"
+              @change="saveConfig"
+            />
+          </div>
+        </div>
+      </section>
+
       <!-- 1b. 快捷短语 -->
       <PhrasesSettingsPanel
         v-if="activeTab === 'phrases'"
@@ -1475,10 +1653,16 @@ onUnmounted(() => {
             />
           </div>
         </div>
-        <p class="text-[11px] text-neutral-500">注：已置顶（📌）及已加入任意收藏分组的记录永远不会被自动清理。</p>
+        <p class="text-[11px] text-neutral-500">注：已置顶（📌）、已收藏（⭐）及已加入任意收藏分组的记录永远不会被自动清理。</p>
 
         <div v-if="stats" class="p-3 rounded-xl border border-black/10 dark:border-white/10 space-y-1">
-          <div>活跃总记录：{{ stats.totalItems.toLocaleString() }} 条（置顶 {{ stats.pinnedItems }} 条）</div>
+          <div>
+            活跃总记录：{{ stats.totalItems.toLocaleString() }} 条（置顶 {{ stats.pinnedItems }} 条<template
+              v-if="typeof stats.favoriteItems === 'number'"
+            >
+              · 收藏 {{ stats.favoriteItems }} 条</template
+            >）
+          </div>
           <div>
             磁盘占用：数据库 {{ formatMB(stats.dbBytes) }} · 原图/大负载 {{ formatMB(stats.blobsBytes) }} · 缩略图
             {{ formatMB(stats.thumbsBytes) }}

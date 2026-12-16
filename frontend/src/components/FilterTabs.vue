@@ -107,6 +107,8 @@ onUnmounted(() => window.removeEventListener('click', closeColMenu))
       v-for="tab in BUILTIN_TABS"
       :key="tab.key"
       type="button"
+      :data-testid="`filter-tab-${tab.key}`"
+      :title="tab.title || tab.label"
       :data-active-tab="!activeCollectionId && activeFilter === tab.key ? 'true' : undefined"
       class="px-2 py-0.5 rounded-md whitespace-nowrap transition-colors"
       :class="

@@ -53,6 +53,8 @@ type Service interface {
 	SaveItemToPath(ctx context.Context, id string, destPath string) (string, error)
 	ResolveItemFilePaths(ctx context.Context, id string, fileIndex int) ([]string, error)
 	SetPinned(ctx context.Context, id string, pinned bool) error
+	SetFavorite(ctx context.Context, id string, favorite bool) error
+	UpdateItemNote(ctx context.Context, id string, note string) (*model.ClipItemDetail, error)
 	DeleteItem(ctx context.Context, id string) error
 	DeleteItems(ctx context.Context, ids []string) error
 	ClearUnprotectedHistory(ctx context.Context) (int64, error)
@@ -1770,6 +1772,31 @@ func (s *DefaultService) SetPinned(ctx context.Context, id string, pinned bool) 
 	}
 	s.emitChanged("updated", id)
 	return nil
+}
+
+func (s *DefaultService) SetFavorite(ctx context.Context, id string, favorite bool) error {
+	if err := s.store.SetFavorite(ctx, id, favorite, time.Now().UnixMilli()); err != nil {
+		return err
+	}
+	s.emitChanged("updated", id)
+	return nil
+}
+
+func (s *DefaultService) UpdateItemNote(ctx context.Context, id string, note string) (*model.ClipItemDetail, error) {
+	trimmed := strings.TrimSpace(note)
+	if utf8.RuneCountInString(trimmed) > model.MaxClipNoteRunes {
+		runes := []rune(trimmed)
+		trimmed = string(runes[:model.MaxClipNoteRunes])
+	}
+	if err := s.store.UpdateItemNote(ctx, id, trimmed, time.Now().UnixMilli()); err != nil {
+		return nil, err
+	}
+	detail, err := s.GetItemDetail(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	s.emitChanged("updated", id)
+	return detail, nil
 }
 
 func (s *DefaultService) DeleteItem(ctx context.Context, id string) error {

@@ -198,21 +198,22 @@ func (s *SQLiteStore) MarkRemoteThumbReady(ctx context.Context, itemID string) e
 func (s *SQLiteStore) GetItemByID(ctx context.Context, id string) (*model.ClipItemDetail, []FormatRecord, error) {
 	var d model.ClipItemDetail
 	var pType string
-	var pinnedInt int
+	var pinnedInt, favInt int
 	err := s.readDB.QueryRowContext(ctx, `
 		SELECT id, content_hash, primary_type, plain_text, char_count, byte_size, preview_meta,
-		       source_app_id, source_app_name, is_pinned, copy_count, last_copied_at, created_at
+		       source_app_id, source_app_name, is_pinned, is_favorite, note, copy_count, last_copied_at, created_at
 		FROM clip_items
 		WHERE id = ? AND deleted_at IS NULL`, id,
 	).Scan(
 		&d.ID, &d.ContentHash, &pType, &d.PlainText, &d.CharCount, &d.ByteSize, &d.PreviewMeta,
-		&d.SourceAppID, &d.SourceAppName, &pinnedInt, &d.CopyCount, &d.LastCopiedAt, &d.CreatedAt,
+		&d.SourceAppID, &d.SourceAppName, &pinnedInt, &favInt, &d.Note, &d.CopyCount, &d.LastCopiedAt, &d.CreatedAt,
 	)
 	if err != nil {
 		return nil, nil, err
 	}
 	d.PrimaryType = model.PrimaryType(pType)
 	d.IsPinned = pinnedInt == 1
+	d.IsFavorite = favInt == 1
 	d.Snippet, d.Truncated = model.MakeSnippet(d.PlainText, model.MaxSnippetRunes)
 
 	colIDs, err := s.queryItemCollectionIDs(ctx, id)
@@ -270,15 +271,16 @@ func (s *SQLiteStore) UpdateItemText(
 	nextTs := monotonicNextTs(nowMs, targetPrevUpdated)
 
 	var conflictID string
-	var conflictPinned int
+	var conflictPinned, conflictFav int
+	var conflictNote string
 	var conflictPrevUpdated int64
 	var conflictType, conflictAppID, conflictMeta string
 	err = tx.QueryRowContext(ctx,
-		`SELECT id, is_pinned, updated_at, primary_type, source_app_id, preview_meta
+		`SELECT id, is_pinned, is_favorite, note, updated_at, primary_type, source_app_id, preview_meta
 		 FROM clip_items
 		 WHERE content_hash = ? AND id != ? AND deleted_at IS NULL`,
 		newHash, id,
-	).Scan(&conflictID, &conflictPinned, &conflictPrevUpdated, &conflictType, &conflictAppID, &conflictMeta)
+	).Scan(&conflictID, &conflictPinned, &conflictFav, &conflictNote, &conflictPrevUpdated, &conflictType, &conflictAppID, &conflictMeta)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return "", err
 	}
@@ -385,10 +387,12 @@ func (s *SQLiteStore) UpdateItemText(
 		SET plain_text = ?, char_count = ?, byte_size = ?, content_hash = ?,
 		    primary_type = ?, preview_meta = ?,
 		    is_pinned = CASE WHEN is_pinned = 1 OR ? = 1 THEN 1 ELSE 0 END,
+		    is_favorite = CASE WHEN is_favorite = 1 OR ? = 1 THEN 1 ELSE 0 END,
+		    note = CASE WHEN note != '' THEN note ELSE ? END,
 		    updated_at = ?
 		WHERE id = ? AND deleted_at IS NULL`,
 		newText, utf8.RuneCountInString(newText), newFormat.ByteSize, newHash,
-		string(newType), newMeta, conflictPinned, nextTs, id,
+		string(newType), newMeta, conflictPinned, conflictFav, conflictNote, nextTs, id,
 	); err != nil {
 		return "", err
 	}
@@ -439,6 +443,86 @@ func (s *SQLiteStore) SetPinned(ctx context.Context, id string, pinned bool, now
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE clip_items SET is_pinned = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL`,
 		val, nextTs, id,
+	); err != nil {
+		return err
+	}
+	bound, _, err := getSyncBoundDeviceTx(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if bound && isSyncableItem(pType, appID, rawMeta) {
+		if err := enqueueOutboxTx(ctx, tx, syncproto.EntityTypeClipItem, id, nextTs); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *SQLiteStore) SetFavorite(ctx context.Context, id string, favorite bool, nowMs int64) error {
+	val := 0
+	if favorite {
+		val = 1
+	}
+
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var prevUpdated int64
+	var pType, appID, rawMeta string
+	err = tx.QueryRowContext(ctx,
+		`SELECT updated_at, primary_type, source_app_id, preview_meta FROM clip_items WHERE id = ? AND deleted_at IS NULL`,
+		id,
+	).Scan(&prevUpdated, &pType, &appID, &rawMeta)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+
+	nextTs := monotonicNextTs(nowMs, prevUpdated)
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE clip_items SET is_favorite = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL`,
+		val, nextTs, id,
+	); err != nil {
+		return err
+	}
+	bound, _, err := getSyncBoundDeviceTx(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if bound && isSyncableItem(pType, appID, rawMeta) {
+		if err := enqueueOutboxTx(ctx, tx, syncproto.EntityTypeClipItem, id, nextTs); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *SQLiteStore) UpdateItemNote(ctx context.Context, id string, note string, nowMs int64) error {
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var prevUpdated int64
+	var pType, appID, rawMeta string
+	err = tx.QueryRowContext(ctx,
+		`SELECT updated_at, primary_type, source_app_id, preview_meta FROM clip_items WHERE id = ? AND deleted_at IS NULL`,
+		id,
+	).Scan(&prevUpdated, &pType, &appID, &rawMeta)
+	if err != nil {
+		return err
+	}
+
+	nextTs := monotonicNextTs(nowMs, prevUpdated)
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE clip_items SET note = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL`,
+		note, nextTs, id,
 	); err != nil {
 		return err
 	}

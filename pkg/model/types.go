@@ -7,7 +7,15 @@ const (
 	FileURLFormatUTI       = "public.file-url"
 	SyncedFileFormatPrefix = "com.sunshow.clipgear.file-data:"
 	MaxSnippetRunes        = 300
+	MaxClipNoteRunes       = 1000
 	InlineFormatMaxBytes   = 16 * 1024
+
+	DefaultPanelOpacity   = 100
+	MinPanelOpacity       = 40
+	MaxPanelOpacity       = 100
+	DefaultPanelFontScale = 100
+	MinPanelFontScale     = 80
+	MaxPanelFontScale     = 150
 )
 
 type PrimaryType string
@@ -24,14 +32,15 @@ const (
 type FilterTab string
 
 const (
-	FilterAll    FilterTab = "all"
-	FilterPinned FilterTab = "pinned"
-	FilterToday  FilterTab = "today"
-	FilterText   FilterTab = "text"
-	FilterImage  FilterTab = "image"
-	FilterLink   FilterTab = "link"
-	FilterFile   FilterTab = "file"
-	FilterColor  FilterTab = "color"
+	FilterAll      FilterTab = "all"
+	FilterPinned   FilterTab = "pinned"
+	FilterFavorite FilterTab = "favorite"
+	FilterToday    FilterTab = "today"
+	FilterText     FilterTab = "text"
+	FilterImage    FilterTab = "image"
+	FilterLink     FilterTab = "link"
+	FilterFile     FilterTab = "file"
+	FilterColor    FilterTab = "color"
 )
 
 type PasteMode string
@@ -77,6 +86,8 @@ type ClipItemSummary struct {
 	SourceAppID   string      `json:"sourceAppId"`
 	SourceAppName string      `json:"sourceAppName"`
 	IsPinned      bool        `json:"isPinned"`
+	IsFavorite    bool        `json:"isFavorite"`
+	Note          string      `json:"note,omitempty"`
 	CollectionIDs []string    `json:"collectionIds"`
 	CopyCount     int         `json:"copyCount"`
 	LastCopiedAt  int64       `json:"lastCopiedAt"`
@@ -138,6 +149,7 @@ type Collection struct {
 type StorageStats struct {
 	TotalItems     int64 `json:"totalItems"`
 	PinnedItems    int64 `json:"pinnedItems"`
+	FavoriteItems  int64 `json:"favoriteItems"`
 	BenchmarkItems int64 `json:"benchmarkItems"`
 	DBBytes        int64 `json:"dbBytes"`
 	BlobsBytes     int64 `json:"blobsBytes"`

@@ -13,6 +13,8 @@ vi.mock('@wailsio/runtime', () => ({
 import SettingsView from '../views/SettingsView.vue'
 import App from '../App.vue'
 import PopupView from '../views/PopupView.vue'
+import PhrasesView from '../views/PhrasesView.vue'
+import ScratchpadView from '../views/ScratchpadView.vue'
 import type { BackendAPI } from '../api/bridge'
 import type { AppConfig, SourceAppSummary, StorageStats } from '../types/models'
 
@@ -1435,6 +1437,83 @@ describe('SettingsView four tabs & interactions', () => {
       }),
     )
     expect((maxSelect.element as HTMLSelectElement).disabled).toBe(true)
+
+    wrapper.unmount()
+  })
+
+  it('configures per-panel background opacity and font scale in Appearance tab, resets defaults, and applies independent CSS vars without root backdrop-blur', async () => {
+    const { api } = createSettingsMockAPI()
+    const wrapper = mount(SettingsView, { props: { api } })
+    await flushPromises()
+
+    await wrapper.find('[data-testid="settings-tab-appearance"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="appearance-settings-panel"]').exists()).toBe(true)
+
+    const resetBtn = wrapper.find('[data-testid="appearance-reset-defaults"]')
+    expect((resetBtn.element as HTMLButtonElement).disabled).toBe(true)
+    expect(wrapper.find('[data-testid="appearance-opacity-val-popup"]').text()).toContain('100%')
+
+    // 分别调整三个功能面板的不透明度与字体缩放
+    await wrapper.find('[data-testid="appearance-opacity-popup"]').setValue('75')
+    await wrapper.find('[data-testid="appearance-fontscale-popup"]').setValue('120')
+    await wrapper.find('[data-testid="appearance-opacity-phrases"]').setValue('85')
+    await wrapper.find('[data-testid="appearance-fontscale-phrases"]').setValue('90')
+    await wrapper.find('[data-testid="appearance-opacity-scratchpad"]').setValue('60')
+    await wrapper.find('[data-testid="appearance-fontscale-scratchpad"]').setValue('135')
+    await flushPromises()
+
+    expect(api.updateConfig).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        popupOpacity: 75,
+        popupFontScale: 120,
+        phrasesOpacity: 85,
+        phrasesFontScale: 90,
+        scratchpadOpacity: 60,
+        scratchpadFontScale: 135,
+      }),
+    )
+    expect((resetBtn.element as HTMLButtonElement).disabled).toBe(false)
+
+    // 挂载三个悬浮面板，验证各自独立应用对应的背景不透明度与字体缩放变量，且根节点不含 backdrop-blur-xl
+    const popupWrap = mount(PopupView, { props: { api } })
+    const phrasesWrap = mount(PhrasesView, { props: { api } })
+    const scratchWrap = mount(ScratchpadView, { props: { api } })
+    await flushPromises()
+
+    const popupRoot = popupWrap.find('[data-testid="popup-root"]')
+    const phrasesRoot = phrasesWrap.find('[data-testid="phrases-popup-root"]')
+    const scratchRoot = scratchWrap.find('[data-testid="scratchpad-root"]')
+
+    expect(popupRoot.classes()).not.toContain('backdrop-blur-xl')
+    expect(phrasesRoot.classes()).not.toContain('backdrop-blur-xl')
+    expect(scratchRoot.classes()).not.toContain('backdrop-blur-xl')
+
+    expect(popupRoot.attributes('style')).toContain('--cg-bg-alpha: 0.75')
+    expect(popupRoot.attributes('style')).toContain('--cg-font-scale: 1.2')
+    expect(phrasesRoot.attributes('style')).toContain('--cg-bg-alpha: 0.85')
+    expect(phrasesRoot.attributes('style')).toContain('--cg-font-scale: 0.9')
+    expect(scratchRoot.attributes('style')).toContain('--cg-bg-alpha: 0.6')
+    expect(scratchRoot.attributes('style')).toContain('--cg-font-scale: 1.35')
+
+    popupWrap.unmount()
+    phrasesWrap.unmount()
+    scratchWrap.unmount()
+
+    // 一键恢复默认外观（全部回到 100%）
+    await resetBtn.trigger('click')
+    await flushPromises()
+    expect(api.updateConfig).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        popupOpacity: 100,
+        popupFontScale: 100,
+        phrasesOpacity: 100,
+        phrasesFontScale: 100,
+        scratchpadOpacity: 100,
+        scratchpadFontScale: 100,
+      }),
+    )
+    expect((resetBtn.element as HTMLButtonElement).disabled).toBe(true)
 
     wrapper.unmount()
   })

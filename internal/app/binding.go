@@ -303,6 +303,14 @@ func (b *ClipGearBinding) SetPinned(id string, pinned bool) error {
 	return b.svc.SetPinned(context.Background(), id, pinned)
 }
 
+func (b *ClipGearBinding) SetFavorite(id string, favorite bool) error {
+	return b.svc.SetFavorite(context.Background(), id, favorite)
+}
+
+func (b *ClipGearBinding) UpdateItemNote(id string, note string) (*model.ClipItemDetail, error) {
+	return b.svc.UpdateItemNote(context.Background(), id, note)
+}
+
 func (b *ClipGearBinding) DeleteItem(id string) error {
 	return b.svc.DeleteItem(context.Background(), id)
 }
@@ -475,6 +483,7 @@ var reservedPopupShortcutsMac = map[string]string{
 	"Super+O":         "打开链接或文件",
 	"Super+Y":         "预览 / 编辑",
 	"Super+P":         "置顶 / 取消置顶",
+	"Super+D":         "收藏 / 取消收藏",
 	"Super+Backspace": "删除记录",
 	"Super+F":         "聚焦搜索框",
 	"Super+1":         "快速粘贴第 1 项",
@@ -498,6 +507,7 @@ var reservedPopupShortcutsWin = map[string]string{
 	"Ctrl+O":         "打开链接或文件",
 	"Ctrl+Y":         "预览 / 编辑",
 	"Ctrl+P":         "置顶 / 取消置顶",
+	"Ctrl+D":         "收藏 / 取消收藏",
 	"Ctrl+Backspace": "删除记录",
 	"Ctrl+Delete":    "删除记录",
 	"Ctrl+F":         "聚焦搜索框",

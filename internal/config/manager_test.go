@@ -492,3 +492,69 @@ func TestWindowMgmtConfigDefaultsNormalizationAndSync(t *testing.T) {
 		t.Fatalf("expected window mgmt synced settings applied, got %+v", target)
 	}
 }
+
+func TestAppearanceConfigDefaultsNormalizationAndSync(t *testing.T) {
+	def := config.DefaultConfigForOS("darwin")
+	if def.PopupOpacity != 100 || def.PhrasesOpacity != 100 || def.ScratchpadOpacity != 100 ||
+		def.PopupFontScale != 100 || def.PhrasesFontScale != 100 || def.ScratchpadFontScale != 100 {
+		t.Fatalf("expected all panel opacity & font scale defaults to be 100, got %+v", def)
+	}
+
+	// Legacy JSON without appearance fields backfills 100; out-of-range positive values clamp to [40..100] / [80..150]
+	cfgPath := filepath.Join(t.TempDir(), "appearance.json")
+	raw := `{"popupOpacity":15,"phrasesOpacity":120,"scratchpadOpacity":0,"popupFontScale":50,"phrasesFontScale":200,"scratchpadFontScale":-10}`
+	if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
+		t.Fatalf("WriteFile() error = %v", err)
+	}
+	mgr, err := config.NewFileManager(cfgPath)
+	if err != nil {
+		t.Fatalf("NewFileManager() error = %v", err)
+	}
+	got := mgr.Get()
+	if got.PopupOpacity != 40 || got.PhrasesOpacity != 100 || got.ScratchpadOpacity != 100 {
+		t.Fatalf("unexpected clamped opacity values: %+v", got)
+	}
+	if got.PopupFontScale != 80 || got.PhrasesFontScale != 150 || got.ScratchpadFontScale != 100 {
+		t.Fatalf("unexpected clamped font scale values: %+v", got)
+	}
+
+	// Sync extraction, equality, and apply (including zero-value omission from older clients)
+	src := config.DefaultConfigForOS("darwin")
+	src.PopupOpacity = 78
+	src.PhrasesOpacity = 88
+	src.ScratchpadOpacity = 65
+	src.PopupFontScale = 115
+	src.PhrasesFontScale = 95
+	src.ScratchpadFontScale = 130
+
+	common, osPart := src.ExtractSyncedSettings("darwin")
+	if common.PopupOpacity != 78 || common.PhrasesOpacity != 88 || common.ScratchpadOpacity != 65 ||
+		common.PopupFontScale != 115 || common.PhrasesFontScale != 95 || common.ScratchpadFontScale != 130 {
+		t.Fatalf("unexpected extracted appearance settings: %+v", common)
+	}
+
+	diff := src
+	diff.ScratchpadFontScale = 120
+	if config.EqualSyncedSettingsForOS(src, diff, "darwin") {
+		t.Fatal("expected EqualSyncedSettingsForOS=false when ScratchpadFontScale differs")
+	}
+
+	dst := config.DefaultConfigForOS("windows")
+	dst.ApplySyncedSettings(syncproto.UserSettingsPayload{
+		Common: common,
+		ByOS:   map[string]syncproto.OSSpecificSettings{"darwin": osPart},
+	}, "windows")
+	if dst.PopupOpacity != 78 || dst.PhrasesOpacity != 88 || dst.ScratchpadOpacity != 65 ||
+		dst.PopupFontScale != 115 || dst.PhrasesFontScale != 95 || dst.ScratchpadFontScale != 130 {
+		t.Fatalf("expected appearance settings applied across OS, got %+v", dst)
+	}
+
+	// Older sync payload with 0 appearance fields must preserve valid non-zero config rather than resetting to 40/80
+	oldClientCommon := common
+	oldClientCommon.PopupOpacity = 0
+	oldClientCommon.PopupFontScale = 0
+	dst.ApplySyncedSettings(syncproto.UserSettingsPayload{Common: oldClientCommon}, "windows")
+	if dst.PopupOpacity != 78 || dst.PopupFontScale != 115 {
+		t.Fatalf("expected zero omitted fields from older client not to clobber appearance, got %+v", dst)
+	}
+}

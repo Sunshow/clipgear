@@ -419,6 +419,8 @@ func (s *SQLiteStore) loadClipOutboxCandidate(
 		sourceAppID   string
 		sourceAppName string
 		pinnedInt     int
+		favInt        int
+		note          string
 		copyCount     int
 		lastCopiedAt  int64
 		createdAt     int64
@@ -427,14 +429,14 @@ func (s *SQLiteStore) loadClipOutboxCandidate(
 	)
 	err = s.readDB.QueryRowContext(ctx, `
 		SELECT id, content_hash, primary_type, plain_text, char_count, byte_size, preview_meta,
-		       source_app_id, source_app_name, is_pinned, copy_count, last_copied_at, created_at,
+		       source_app_id, source_app_name, is_pinned, is_favorite, note, copy_count, last_copied_at, created_at,
 		       updated_at, deleted_at
 		FROM clip_items
 		WHERE id = ?`,
 		itemID,
 	).Scan(
 		&id, &contentHash, &primaryType, &plainText, &charCount, &byteSize, &previewMeta,
-		&sourceAppID, &sourceAppName, &pinnedInt, &copyCount, &lastCopiedAt, &createdAt,
+		&sourceAppID, &sourceAppName, &pinnedInt, &favInt, &note, &copyCount, &lastCopiedAt, &createdAt,
 		&updatedAt, &deletedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -547,6 +549,8 @@ func (s *SQLiteStore) loadClipOutboxCandidate(
 			SourceAppID:   sourceAppID,
 			SourceAppName: sourceAppName,
 			IsPinned:      pinnedInt == 1,
+			IsFavorite:    favInt == 1,
+			Note:          note,
 			CopyCount:     copyCount,
 			LastCopiedAt:  lastCopiedAt,
 			CreatedAt:     createdAt,
@@ -1404,6 +1408,8 @@ func (s *SQLiteStore) ApplyRemoteBatch(ctx context.Context, input RemoteBatchInp
 			var (
 				otherID         string
 				otherPinnedInt  int
+				otherFavInt     int
+				otherNote       string
 				otherCopyCount  int
 				otherLastCopied int64
 				otherUpdatedAt  int64
@@ -1411,11 +1417,11 @@ func (s *SQLiteStore) ApplyRemoteBatch(ctx context.Context, input RemoteBatchInp
 				otherDev        string
 			)
 			otherErr := tx.QueryRowContext(ctx, `
-				SELECT id, is_pinned, copy_count, last_copied_at, updated_at, preview_meta, device_id
+				SELECT id, is_pinned, is_favorite, note, copy_count, last_copied_at, updated_at, preview_meta, device_id
 				FROM clip_items
 				WHERE content_hash = ? AND id != ? AND deleted_at IS NULL`,
 				remoteClip.ContentHash, remoteClip.ID,
-			).Scan(&otherID, &otherPinnedInt, &otherCopyCount, &otherLastCopied, &otherUpdatedAt, &otherMeta, &otherDev)
+			).Scan(&otherID, &otherPinnedInt, &otherFavInt, &otherNote, &otherCopyCount, &otherLastCopied, &otherUpdatedAt, &otherMeta, &otherDev)
 			if otherErr != nil && !errors.Is(otherErr, sql.ErrNoRows) {
 				return nil, otherErr
 			}
@@ -1429,7 +1435,13 @@ func (s *SQLiteStore) ApplyRemoteBatch(ctx context.Context, input RemoteBatchInp
 				}
 
 				otherPinned := otherPinnedInt == 1
+				otherFav := otherFavInt == 1
 				mergedPinned := otherPinned || remoteClip.IsPinned
+				mergedFav := otherFav || remoteClip.IsFavorite
+				mergedNote := otherNote
+				if remoteClip.Note != "" && (otherNote == "" || remoteWinsLWW(ent.ClientUpdatedAt, ent.OriginDeviceID, otherUpdatedAt, otherDev, localDeviceID)) {
+					mergedNote = remoteClip.Note
+				}
 				mergedCount := max(otherCopyCount, remoteClip.CopyCount, 1)
 				mergedCopiedAt := max(otherLastCopied, remoteClip.LastCopiedAt)
 				copiedDev := otherDev
@@ -1453,15 +1465,19 @@ func (s *SQLiteStore) ApplyRemoteBatch(ctx context.Context, input RemoteBatchInp
 						if remoteClip.IsPinned {
 							pinnedVal = 1
 						}
+						favVal := 0
+						if remoteClip.IsFavorite {
+							favVal = 1
+						}
 						if _, err := tx.ExecContext(ctx, `
 							INSERT INTO clip_items(
 								id, content_hash, primary_type, plain_text, char_count, byte_size, preview_meta,
-								source_app_id, source_app_name, is_pinned, copy_count, last_copied_at,
+								source_app_id, source_app_name, is_pinned, is_favorite, note, copy_count, last_copied_at,
 								created_at, updated_at, deleted_at, device_id
-							) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+							) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 							loserID, remoteClip.ContentHash, string(remoteClip.PrimaryType), remoteClip.PlainText,
 							remoteClip.CharCount, remoteClip.ByteSize, tombMeta,
-							remoteClip.SourceAppID, remoteClip.SourceAppName, pinnedVal,
+							remoteClip.SourceAppID, remoteClip.SourceAppName, pinnedVal, favVal, remoteClip.Note,
 							max(remoteClip.CopyCount, 1), remoteClip.LastCopiedAt,
 							createdAt, tombstoneTs, tombstoneTs, tombDev,
 						); err != nil {
@@ -1491,11 +1507,15 @@ func (s *SQLiteStore) ApplyRemoteBatch(ctx context.Context, input RemoteBatchInp
 					if mergedPinned {
 						winPinnedVal = 1
 					}
+					winFavVal := 0
+					if mergedFav {
+						winFavVal = 1
+					}
 					if _, err := tx.ExecContext(ctx, `
 						UPDATE clip_items
-						SET is_pinned = ?, copy_count = ?, last_copied_at = ?, updated_at = ?, device_id = ?
+						SET is_pinned = ?, is_favorite = ?, note = ?, copy_count = ?, last_copied_at = ?, updated_at = ?, device_id = ?
 						WHERE id = ? AND deleted_at IS NULL`,
-						winPinnedVal, mergedCount, mergedCopiedAt, tombstoneTs, copiedDev, winnerID,
+						winPinnedVal, winFavVal, mergedNote, mergedCount, mergedCopiedAt, tombstoneTs, copiedDev, winnerID,
 					); err != nil {
 						return nil, err
 					}
@@ -1550,9 +1570,13 @@ func (s *SQLiteStore) ApplyRemoteBatch(ctx context.Context, input RemoteBatchInp
 
 				storeDeviceID = copiedDev
 				remoteEnhanced = mergedPinned != remoteClip.IsPinned ||
+					mergedFav != remoteClip.IsFavorite ||
+					mergedNote != remoteClip.Note ||
 					mergedCount != remoteClip.CopyCount ||
 					mergedCopiedAt != remoteClip.LastCopiedAt
 				remoteClip.IsPinned = mergedPinned
+				remoteClip.IsFavorite = mergedFav
+				remoteClip.Note = mergedNote
 				remoteClip.CopyCount = mergedCount
 				remoteClip.LastCopiedAt = mergedCopiedAt
 				if remoteEnhanced {
@@ -1622,17 +1646,21 @@ func (s *SQLiteStore) ApplyRemoteBatch(ctx context.Context, input RemoteBatchInp
 			if remoteClip.IsPinned {
 				pinnedVal = 1
 			}
+			favVal := 0
+			if remoteClip.IsFavorite {
+				favVal = 1
+			}
 
 			if !rowExists {
 				if _, err := tx.ExecContext(ctx, `
 					INSERT INTO clip_items(
 						id, content_hash, primary_type, plain_text, char_count, byte_size, preview_meta,
-						source_app_id, source_app_name, is_pinned, copy_count, last_copied_at,
+						source_app_id, source_app_name, is_pinned, is_favorite, note, copy_count, last_copied_at,
 						created_at, updated_at, deleted_at, device_id
-					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
 					remoteClip.ID, remoteClip.ContentHash, string(remoteClip.PrimaryType), remoteClip.PlainText,
 					charCount, remoteClip.ByteSize, finalMeta,
-					remoteClip.SourceAppID, remoteClip.SourceAppName, pinnedVal,
+					remoteClip.SourceAppID, remoteClip.SourceAppName, pinnedVal, favVal, remoteClip.Note,
 					copyCount, remoteClip.LastCopiedAt,
 					createdAt, effectiveUpdatedAt, storeDeviceID,
 				); err != nil {
@@ -1642,13 +1670,13 @@ func (s *SQLiteStore) ApplyRemoteBatch(ctx context.Context, input RemoteBatchInp
 				if _, err := tx.ExecContext(ctx, `
 					UPDATE clip_items
 					SET content_hash = ?, primary_type = ?, plain_text = ?, char_count = ?, byte_size = ?,
-					    preview_meta = ?, source_app_id = ?, source_app_name = ?, is_pinned = ?,
+					    preview_meta = ?, source_app_id = ?, source_app_name = ?, is_pinned = ?, is_favorite = ?, note = ?,
 					    copy_count = ?, last_copied_at = ?, created_at = ?, updated_at = ?,
 					    deleted_at = NULL, device_id = ?
 					WHERE id = ?`,
 					remoteClip.ContentHash, string(remoteClip.PrimaryType), remoteClip.PlainText,
 					charCount, remoteClip.ByteSize, finalMeta,
-					remoteClip.SourceAppID, remoteClip.SourceAppName, pinnedVal,
+					remoteClip.SourceAppID, remoteClip.SourceAppName, pinnedVal, favVal, remoteClip.Note,
 					copyCount, remoteClip.LastCopiedAt, createdAt, effectiveUpdatedAt,
 					storeDeviceID, remoteClip.ID,
 				); err != nil {

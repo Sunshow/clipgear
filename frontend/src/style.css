@@ -10,3 +10,60 @@
   background: rgba(134, 134, 139, 0.35);
   border-radius: 9999px;
 }
+
+.cg-panel-root {
+  --text-xs: calc(12px * var(--cg-font-scale, 1));
+  --text-sm: calc(14px * var(--cg-font-scale, 1));
+  --text-base: calc(16px * var(--cg-font-scale, 1));
+  --text-lg: calc(18px * var(--cg-font-scale, 1));
+  background-color: rgb(245 245 245 / var(--cg-bg-alpha, 1));
+}
+:where(.dark, .dark *) .cg-panel-root,
+.cg-panel-root:where(.dark, .dark *) {
+  background-color: rgb(23 23 23 / var(--cg-bg-alpha, 1));
+}
+
+.cg-panel-root .text-\[10px\] {
+  font-size: calc(10px * var(--cg-font-scale, 1));
+}
+.cg-panel-root .text-\[10\.5px\] {
+  font-size: calc(10.5px * var(--cg-font-scale, 1));
+}
+.cg-panel-root .text-\[11px\] {
+  font-size: calc(11px * var(--cg-font-scale, 1));
+}
+
+.cg-panel-card {
+  background-color: rgb(255 255 255 / var(--cg-card-alpha-light, 1));
+}
+:where(.dark, .dark *) .cg-panel-card {
+  background-color: rgb(38 38 38 / var(--cg-card-alpha-dark, 1));
+}
+
+.cg-panel-card-muted {
+  background-color: rgb(255 255 255 / calc(0.88 * var(--cg-card-alpha-light, 1)));
+}
+:where(.dark, .dark *) .cg-panel-card-muted {
+  background-color: rgb(38 38 38 / calc(0.88 * var(--cg-card-alpha-dark, 1)));
+}
+
+.cg-panel-card-selected {
+  background-color: rgb(239 246 255 / var(--cg-card-alpha-light, 1));
+}
+:where(.dark, .dark *) .cg-panel-card-selected {
+  background-color: rgb(23 37 84 / calc(0.45 * var(--cg-bg-alpha, 1)));
+}
+
+.cg-panel-subbar {
+  background-color: rgb(255 255 255 / calc(0.5 * var(--cg-card-alpha-light, 1)));
+}
+:where(.dark, .dark *) .cg-panel-subbar {
+  background-color: rgb(38 38 38 / calc(0.4 * var(--cg-card-alpha-dark, 1)));
+}
+
+.cg-panel-overlay {
+  background-color: rgb(255 255 255 / max(0.94, var(--cg-bg-alpha, 1)));
+}
+:where(.dark, .dark *) .cg-panel-overlay {
+  background-color: rgb(23 23 23 / max(0.94, var(--cg-bg-alpha, 1)));
+}

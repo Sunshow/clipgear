@@ -13,6 +13,7 @@ var _ Store = (*SQLiteStore)(nil)
 
 const unprotectedFilterSQL = `
 is_pinned = 0
+AND is_favorite = 0
 AND NOT EXISTS (
     SELECT 1 FROM collection_items ci
     JOIN collections c ON c.id = ci.collection_id
@@ -269,11 +270,12 @@ func (s *SQLiteStore) GetStorageStats(ctx context.Context) (*model.StorageStats,
 		SELECT
 			COUNT(*),
 			COALESCE(SUM(CASE WHEN is_pinned = 1 THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN is_favorite = 1 THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN source_app_id = ? THEN 1 ELSE 0 END), 0)
 		FROM clip_items
 		WHERE deleted_at IS NULL`,
 		model.BenchmarkAppBundleID,
-	).Scan(&stats.TotalItems, &stats.PinnedItems, &stats.BenchmarkItems)
+	).Scan(&stats.TotalItems, &stats.PinnedItems, &stats.FavoriteItems, &stats.BenchmarkItems)
 	if err != nil {
 		return nil, err
 	}

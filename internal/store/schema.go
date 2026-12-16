@@ -19,6 +19,8 @@ CREATE TABLE IF NOT EXISTS clip_items (
     source_app_id   TEXT NOT NULL DEFAULT '',
     source_app_name TEXT NOT NULL DEFAULT '',
     is_pinned       INTEGER NOT NULL DEFAULT 0,
+    is_favorite     INTEGER NOT NULL DEFAULT 0,
+    note            TEXT NOT NULL DEFAULT '',
     copy_count      INTEGER NOT NULL DEFAULT 1,
     last_copied_at  INTEGER NOT NULL,
     created_at      INTEGER NOT NULL,
@@ -74,37 +76,6 @@ CREATE TABLE IF NOT EXISTS collection_items (
 
 CREATE INDEX IF NOT EXISTS idx_collection_items_item
     ON collection_items(item_id, collection_id);
-
-CREATE VIRTUAL TABLE IF NOT EXISTS clip_fts USING fts5(
-    plain_text,
-    source_app_name,
-    content='clip_items',
-    content_rowid='seq',
-    tokenize='trigram case_sensitive 0'
-);
-
-CREATE TRIGGER IF NOT EXISTS trg_clip_items_ai AFTER INSERT ON clip_items
-WHEN NEW.deleted_at IS NULL BEGIN
-    INSERT INTO clip_fts(rowid, plain_text, source_app_name)
-    VALUES (NEW.seq, NEW.plain_text, NEW.source_app_name);
-END;
-
-CREATE TRIGGER IF NOT EXISTS trg_clip_items_ad AFTER DELETE ON clip_items
-WHEN OLD.deleted_at IS NULL BEGIN
-    INSERT INTO clip_fts(clip_fts, rowid, plain_text, source_app_name)
-    VALUES ('delete', OLD.seq, OLD.plain_text, OLD.source_app_name);
-END;
-
-CREATE TRIGGER IF NOT EXISTS trg_clip_items_au
-AFTER UPDATE OF plain_text, source_app_name, deleted_at ON clip_items BEGIN
-    INSERT INTO clip_fts(clip_fts, rowid, plain_text, source_app_name)
-    SELECT 'delete', OLD.seq, OLD.plain_text, OLD.source_app_name
-    WHERE OLD.deleted_at IS NULL;
-
-    INSERT INTO clip_fts(rowid, plain_text, source_app_name)
-    SELECT NEW.seq, NEW.plain_text, NEW.source_app_name
-    WHERE NEW.deleted_at IS NULL;
-END;
 
 CREATE TABLE IF NOT EXISTS sync_meta (
     key   TEXT PRIMARY KEY,
@@ -182,7 +153,94 @@ CREATE INDEX IF NOT EXISTS idx_scratch_notes_active
     ON scratch_notes(sort_order ASC, created_at ASC) WHERE deleted_at IS NULL;
 `
 
+const clipFTSSchemaDDL = `
+CREATE VIRTUAL TABLE IF NOT EXISTS clip_fts USING fts5(
+    plain_text,
+    source_app_name,
+    note,
+    content='clip_items',
+    content_rowid='seq',
+    tokenize='trigram case_sensitive 0'
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_clip_items_ai AFTER INSERT ON clip_items
+WHEN NEW.deleted_at IS NULL BEGIN
+    INSERT INTO clip_fts(rowid, plain_text, source_app_name, note)
+    VALUES (NEW.seq, NEW.plain_text, NEW.source_app_name, NEW.note);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_clip_items_ad AFTER DELETE ON clip_items
+WHEN OLD.deleted_at IS NULL BEGIN
+    INSERT INTO clip_fts(clip_fts, rowid, plain_text, source_app_name, note)
+    VALUES ('delete', OLD.seq, OLD.plain_text, OLD.source_app_name, OLD.note);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_clip_items_au
+AFTER UPDATE OF plain_text, source_app_name, note, deleted_at ON clip_items BEGIN
+    INSERT INTO clip_fts(clip_fts, rowid, plain_text, source_app_name, note)
+    SELECT 'delete', OLD.seq, OLD.plain_text, OLD.source_app_name, OLD.note
+    WHERE OLD.deleted_at IS NULL;
+
+    INSERT INTO clip_fts(rowid, plain_text, source_app_name, note)
+    SELECT NEW.seq, NEW.plain_text, NEW.source_app_name, NEW.note
+    WHERE NEW.deleted_at IS NULL;
+END;
+`
+
 func ensureSchemaMigrations(db *sql.DB) error {
+	for _, col := range [][2]string{
+		{"is_favorite", "INTEGER NOT NULL DEFAULT 0"},
+		{"note", "TEXT NOT NULL DEFAULT ''"},
+	} {
+		exists, err := hasTableColumn(db, "clip_items", col[0])
+		if err != nil {
+			return err
+		}
+		if !exists {
+			if _, err := db.Exec("ALTER TABLE clip_items ADD COLUMN " + col[0] + " " + col[1]); err != nil {
+				return fmt.Errorf("alter clip_items add %s: %w", col[0], err)
+			}
+		}
+	}
+	if _, err := db.Exec(`
+		CREATE INDEX IF NOT EXISTS idx_clip_items_favorite_timeline
+		    ON clip_items(last_copied_at DESC, id DESC) WHERE is_favorite = 1 AND deleted_at IS NULL
+	`); err != nil {
+		return fmt.Errorf("create idx_clip_items_favorite_timeline: %w", err)
+	}
+	hasFTSNote, err := hasTableColumn(db, "clip_fts", "note")
+	if err != nil {
+		return err
+	}
+	if !hasFTSNote {
+		var ftsExisted int
+		_ = db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'clip_fts'`).Scan(&ftsExisted)
+		for _, dropStmt := range []string{
+			`DROP TRIGGER IF EXISTS trg_clip_items_ai`,
+			`DROP TRIGGER IF EXISTS trg_clip_items_ad`,
+			`DROP TRIGGER IF EXISTS trg_clip_items_au`,
+			`DROP TABLE IF EXISTS clip_fts`,
+		} {
+			if _, err := db.Exec(dropStmt); err != nil {
+				return fmt.Errorf("migrate clip_fts drop: %w", err)
+			}
+		}
+		if _, err := db.Exec(clipFTSSchemaDDL); err != nil {
+			return fmt.Errorf("create clip_fts: %w", err)
+		}
+		if ftsExisted > 0 {
+			if _, err := db.Exec(`INSERT INTO clip_fts(clip_fts) VALUES('rebuild')`); err != nil {
+				return fmt.Errorf("rebuild clip_fts: %w", err)
+			}
+		} else {
+			var activeCount int
+			if err := db.QueryRow(`SELECT COUNT(*) FROM clip_items WHERE deleted_at IS NULL`).Scan(&activeCount); err == nil && activeCount > 0 {
+				if _, err := db.Exec(`INSERT INTO clip_fts(clip_fts) VALUES('rebuild')`); err != nil {
+					return fmt.Errorf("rebuild initial clip_fts: %w", err)
+				}
+			}
+		}
+	}
 	hasOriginDevice, err := hasTableColumn(db, "collections", "origin_device_id")
 	if err != nil {
 		return err

@@ -1440,4 +1440,136 @@ describe('QuickPreviewModal specialized types', () => {
 
     popup.unmount()
   })
+
+  it('supports favoriting items (⌘D / context menu / ⭐ tab) and adding, displaying, and editing remarks in card, modal, and QuickPreviewModal', async () => {
+    const liveItems: ClipItemSummary[] = [
+      {
+        id: 'fav-1',
+        primaryType: 'text',
+        snippet: '10.24.8.19:5432',
+        truncated: false,
+        charCount: 15,
+        byteSize: 15,
+        previewMeta: '{}',
+        sourceAppId: 'com.apple.Terminal',
+        sourceAppName: 'Terminal',
+        isPinned: false,
+        isFavorite: false,
+        note: '',
+        collectionIds: [],
+        copyCount: 1,
+        lastCopiedAt: Date.now(),
+      },
+      {
+        id: 'fav-2',
+        primaryType: 'text',
+        snippet: 'normal history entry',
+        truncated: false,
+        charCount: 20,
+        byteSize: 20,
+        previewMeta: '{}',
+        sourceAppId: 'com.apple.Notes',
+        sourceAppName: 'Notes',
+        isPinned: false,
+        isFavorite: false,
+        note: '',
+        collectionIds: [],
+        copyCount: 1,
+        lastCopiedAt: Date.now() - 1000,
+      },
+    ]
+
+    const api = createMockAPI(liveItems)
+    api.listItems = vi.fn(async (q) => {
+      let filtered = [...liveItems]
+      if (q.filter === 'favorite') {
+        filtered = filtered.filter((i) => i.isFavorite)
+      }
+      return {
+        items: filtered.map((i) => ({ ...i })),
+        nextCursor: '',
+        hasMore: false,
+        totalCount: filtered.length,
+      }
+    })
+    api.setFavorite = vi.fn(async (id: string, fav: boolean) => {
+      const target = liveItems.find((i) => i.id === id)
+      if (target) target.isFavorite = fav
+    })
+    api.updateItemNote = vi.fn(async (id: string, note: string): Promise<ClipItemDetail> => {
+      const target = liveItems.find((i) => i.id === id)!
+      target.note = note
+      return {
+        ...target,
+        plainText: target.snippet,
+        createdAt: target.lastCopiedAt,
+      }
+    })
+    api.getItemDetail = vi.fn(async (id: string): Promise<ClipItemDetail> => {
+      const target = liveItems.find((i) => i.id === id)!
+      return {
+        ...target,
+        plainText: target.snippet,
+        createdAt: target.lastCopiedAt,
+      }
+    })
+
+    const popup = mount(PopupView, { props: { api } })
+    await flushPromises()
+
+    // 1. 右键打开「添加备注...」弹窗，默认勾选「同时收藏此条目」，保存后卡片同时显示 ⭐ 与备注
+    const cards = popup.findAllComponents({ name: 'ClipCard' })
+    await cards[0].find('.group').trigger('contextmenu', { clientX: 80, clientY: 100 })
+    const ctxNoteBtn = popup.find('[data-testid="context-edit-note"]')
+    expect(ctxNoteBtn.exists()).toBe(true)
+    await ctxNoteBtn.trigger('click')
+    await flushPromises()
+
+    expect(popup.find('[data-testid="edit-note-modal"]').exists()).toBe(true)
+    const autoFavCheckbox = popup.find('[data-testid="note-modal-auto-favorite"]')
+    expect((autoFavCheckbox.element as HTMLInputElement).checked).toBe(true)
+    await popup.find('[data-testid="note-modal-input"]').setValue('生产订单库只读地址')
+    await popup.find('[data-testid="edit-note-modal"] form').trigger('submit')
+    await flushPromises()
+
+    expect(api.updateItemNote).toHaveBeenCalledWith('fav-1', '生产订单库只读地址')
+    expect(api.setFavorite).toHaveBeenCalledWith('fav-1', true)
+    expect(popup.find('[data-testid="card-favorite-badge"]').exists()).toBe(true)
+    expect(popup.find('[data-testid="card-note-snippet"]').text()).toContain('生产订单库只读地址')
+
+    // 2. 切换到「⭐」收藏分类标签，仅显示已收藏条目
+    await popup.find('[data-testid="filter-tab-favorite"]').trigger('click')
+    await flushPromises()
+    expect(api.listItems).toHaveBeenLastCalledWith(
+      expect.objectContaining({ filter: 'favorite' }),
+    )
+    expect(popup.findAllComponents({ name: 'ClipCard' }).length).toBe(1)
+
+    // 3. 打开详情预览（Space / ⌘Y）：验证显示备注，并支持在详情页内直接修改备注与切换收藏
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'y', metaKey: true }))
+    await flushPromises()
+    const noteBox = popup.find('[data-testid="preview-note-box"]')
+    expect(noteBox.exists()).toBe(true)
+    expect(noteBox.text()).toContain('生产订单库只读地址')
+    expect(popup.find('[data-testid="preview-favorite-btn"]').text()).toContain('已收藏')
+
+    await popup.find('[data-testid="preview-edit-note-btn"]').trigger('click')
+    await flushPromises()
+    await popup.find('[data-testid="preview-note-input"]').setValue('生产订单库只读地址（主备VIP）')
+    await popup.find('[data-testid="preview-note-editor"]').trigger('submit')
+    await flushPromises()
+
+    expect(api.updateItemNote).toHaveBeenLastCalledWith('fav-1', '生产订单库只读地址（主备VIP）')
+    expect(popup.find('[data-testid="preview-note-box"]').text()).toContain(
+      '生产订单库只读地址（主备VIP）',
+    )
+
+    // 在详情页按 ⌘D 取消收藏
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'd', metaKey: true }))
+    await flushPromises()
+    expect(api.setFavorite).toHaveBeenLastCalledWith('fav-1', false)
+    expect(popup.find('[data-testid="preview-favorite-btn"]').text()).toContain('☆ 收藏')
+
+    popup.unmount()
+  })
 })

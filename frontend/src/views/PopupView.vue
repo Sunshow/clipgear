@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import { defaultBackendAPI, type BackendAPI } from '../api/bridge'
 import { useClipboardPopup } from '../composables/useClipboardPopup'
+import { usePanelAppearance } from '../composables/usePanelAppearance'
 import { useTheme } from '../composables/useTheme'
 import SearchBar from '../components/SearchBar.vue'
 import FilterTabs from '../components/FilterTabs.vue'
@@ -47,6 +48,12 @@ const savePhraseModal = ref<{
   slotNum: number
   title: string
 } | null>(null)
+const noteModal = ref<{
+  item: ClipItemSummary
+  note: string
+  autoFavorite: boolean
+} | null>(null)
+const noteModalInputEl = ref<HTMLInputElement | null>(null)
 const syncStatus = ref<SyncStatus | null>(null)
 const updateStatus = ref<UpdateStatus | null>(null)
 const keepAwakeStatus = ref<KeepAwakeStatus>({ active: false, mode: 'display' })
@@ -59,6 +66,10 @@ let unmounted = false
 
 const themeMode = computed(() => state.config.value?.theme ?? 'system')
 useTheme(themeMode)
+const panelAppearanceStyle = usePanelAppearance(
+  () => state.config.value?.popupOpacity,
+  () => state.config.value?.popupFontScale,
+)
 
 const effectiveShortcuts = computed(() => withDefaultShortcuts(state.config.value ?? {}, hostPlatform))
 const plainPasteHintLabel = computed(() => {
@@ -439,6 +450,92 @@ async function onContextTogglePin(item: ClipItemSummary) {
   }
 }
 
+async function onContextToggleFavorite(item: ClipItemSummary) {
+  closeContextMenu()
+  if (!props.api.setFavorite) return
+  const nextFav = !item.isFavorite
+  try {
+    await props.api.setFavorite(item.id, nextFav)
+    if (unmounted) return
+    if (state.previewDetail.value?.id === item.id) {
+      state.previewDetail.value = { ...state.previewDetail.value, isFavorite: nextFav }
+    }
+    await state.refreshCurrentView(item.id)
+  } catch (err) {
+    reportError(err)
+  }
+}
+
+function onContextOpenNoteModal(item: ClipItemSummary) {
+  closeContextMenu()
+  noteModal.value = {
+    item,
+    note: item.note ?? '',
+    autoFavorite: !item.isFavorite,
+  }
+  void nextTick(() => {
+    noteModalInputEl.value?.focus()
+  })
+}
+
+let savingNoteModal = false
+async function submitNoteModal() {
+  const m = noteModal.value
+  if (savingNoteModal || !m || !props.api.updateItemNote) return
+  savingNoteModal = true
+  try {
+    const trimmed = m.note.trim()
+    let updated = await props.api.updateItemNote(m.item.id, trimmed)
+    if (!m.item.isFavorite && m.autoFavorite && trimmed && props.api.setFavorite) {
+      await props.api.setFavorite(m.item.id, true)
+      if (updated) {
+        updated = { ...updated, isFavorite: true }
+      }
+    }
+    if (unmounted) return
+    noteModal.value = null
+    if (updated && state.previewDetail.value?.id === m.item.id) {
+      state.previewDetail.value = updated
+    }
+    await state.refreshCurrentView(m.item.id)
+  } catch (err) {
+    reportError(err)
+  } finally {
+    savingNoteModal = false
+  }
+}
+
+async function onPreviewToggleFavorite() {
+  const cur = state.previewDetail.value
+  if (!cur || !props.api.setFavorite) return
+  const nextFav = !cur.isFavorite
+  try {
+    await props.api.setFavorite(cur.id, nextFav)
+    if (unmounted) return
+    if (state.previewDetail.value?.id === cur.id) {
+      state.previewDetail.value = { ...state.previewDetail.value, isFavorite: nextFav }
+    }
+    await state.refreshCurrentView(cur.id)
+  } catch (err) {
+    reportError(err)
+  }
+}
+
+async function onPreviewSaveNote(nextNote: string) {
+  const cur = state.previewDetail.value
+  if (!cur || !props.api.updateItemNote) return
+  try {
+    const updated = await props.api.updateItemNote(cur.id, nextNote)
+    if (unmounted) return
+    if (updated && state.previewDetail.value?.id === cur.id) {
+      state.previewDetail.value = updated
+    }
+    await state.refreshCurrentView(cur.id)
+  } catch (err) {
+    reportError(err)
+  }
+}
+
 async function onContextDelete(item: ClipItemSummary) {
   closeContextMenu()
   const idx = state.items.value.findIndex((i) => i.id === item.id)
@@ -652,7 +749,15 @@ function pasteFromPreview(mode: PasteMode) {
 }
 
 function onGlobalKeyDown(e: KeyboardEvent) {
-  if (e.isComposing || e.keyCode === 229) {
+  if (e.defaultPrevented || e.isComposing || e.keyCode === 229) {
+    return
+  }
+
+  if (noteModal.value) {
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      noteModal.value = null
+    }
     return
   }
 
@@ -729,6 +834,11 @@ function onGlobalKeyDown(e: KeyboardEvent) {
     if (matchesShortcut(e, shortcuts.plainPasteShortcut)) {
       e.preventDefault()
       pasteFromPreview('plaintext')
+      return
+    }
+    if (isPrimaryModifierOnly(e, isWin) && e.key.toLowerCase() === 'd') {
+      e.preventDefault()
+      void onPreviewToggleFavorite()
       return
     }
     if (isPrimaryModifierOnly(e, isWin) && e.key.toLowerCase() === 'y') {
@@ -896,6 +1006,16 @@ function onGlobalKeyDown(e: KeyboardEvent) {
 
   if (
     isPrimaryModifierOnly(e, isWin) &&
+    e.key.toLowerCase() === 'd' &&
+    state.selectedItem.value
+  ) {
+    e.preventDefault()
+    void onContextToggleFavorite(state.selectedItem.value)
+    return
+  }
+
+  if (
+    isPrimaryModifierOnly(e, isWin) &&
     (e.key === 'Backspace' || (isWin && e.key === 'Delete')) &&
     state.selectedCount.value > 0
   ) {
@@ -944,12 +1064,14 @@ onMounted(async () => {
       if (unmounted) return
       closeContextMenu()
       savePhraseModal.value = null
+      noteModal.value = null
       state.handlePopupHidden()
     }),
     props.api.onEvent('popup:shown', (data: any) => {
       if (unmounted) return
       closeContextMenu()
       savePhraseModal.value = null
+      noteModal.value = null
       state.handlePopupShown(data)
       if (state.keyword.value === '') {
         searchBarRef.value?.blur()
@@ -1028,8 +1150,10 @@ onUnmounted(() => {
 
 <template>
   <div
-    class="relative w-screen h-screen flex flex-col overflow-hidden bg-neutral-100/92 dark:bg-neutral-900/92 backdrop-blur-xl text-neutral-900 dark:text-neutral-100 border border-black/10 dark:border-white/12"
+    data-testid="popup-root"
+    class="cg-panel-root relative w-screen h-screen flex flex-col overflow-hidden text-neutral-900 dark:text-neutral-100 border border-black/10 dark:border-white/12"
     :class="isWin ? 'rounded-xl' : 'rounded-2xl'"
+    :style="panelAppearanceStyle"
   >
     <SearchBar
       ref="searchBarRef"
@@ -1092,6 +1216,7 @@ onUnmounted(() => {
         :scroll-to-top-seq="state.scrollToTopSeq.value"
         :preserve-anchor-on-prepend="state.preserveAnchorOnPrepend.value"
         :has-prev="state.hasPrev.value"
+        :font-scale="state.config.value?.popupFontScale"
         @card-click="onCardClick"
         @paste="(i) => void state.triggerPaste(i, 'original').catch(reportError)"
         @locate="onLocateCard"
@@ -1361,6 +1486,32 @@ onUnmounted(() => {
           {{ contextMenu.item.isPinned ? '取消置顶' : '置顶固定 📌' }}
         </button>
         <button
+          v-if="props.api.setFavorite"
+          type="button"
+          data-testid="context-toggle-favorite"
+          class="w-full px-3 py-1.5 text-left hover:bg-blue-500 hover:text-white"
+          @click="onContextToggleFavorite(contextMenu.item)"
+        >
+          {{
+            contextMenu.item.isFavorite
+              ? isWin
+                ? '取消收藏 (Ctrl+D)'
+                : '取消收藏 (⌘D)'
+              : isWin
+                ? '收藏条目 ⭐ (Ctrl+D)'
+                : '收藏条目 ⭐ (⌘D)'
+          }}
+        </button>
+        <button
+          v-if="props.api.updateItemNote"
+          type="button"
+          data-testid="context-edit-note"
+          class="w-full px-3 py-1.5 text-left hover:bg-blue-500 hover:text-white"
+          @click="onContextOpenNoteModal(contextMenu.item)"
+        >
+          {{ contextMenu.item.note ? '编辑备注... 🏷️' : '添加备注... 🏷️' }}
+        </button>
+        <button
           v-if="canSaveToPhraseItem(contextMenu.item) && props.api.saveClipItemToPhraseSlot"
           type="button"
           data-testid="context-save-phrase"
@@ -1410,10 +1561,69 @@ onUnmounted(() => {
       @start-edit="state.isEditingPreview.value = true"
       @cancel-edit="state.isEditingPreview.value = false"
       @save-edit="onSaveEdit"
+      @toggle-favorite="onPreviewToggleFavorite"
+      @save-note="onPreviewSaveNote"
       @save-as="state.previewDetail.value && onContextSaveAs(state.previewDetail.value.id)"
       @open-item="(idx) => state.previewDetail.value && onContextOpenItem(state.previewDetail.value.id, idx ?? -1)"
       @reveal-item="(idx) => state.previewDetail.value && onContextRevealItem(state.previewDetail.value.id, idx ?? -1)"
     />
+
+    <!-- 添加 / 编辑备注弹窗 -->
+    <div
+      v-if="noteModal"
+      data-testid="edit-note-modal"
+      class="absolute inset-0 z-50 flex items-center justify-center bg-black/35 p-4"
+      @click.self="noteModal = null"
+    >
+      <form
+        class="w-full max-w-[360px] p-3.5 rounded-xl shadow-xl border border-black/10 dark:border-white/15 bg-neutral-50 dark:bg-neutral-800 text-xs space-y-2.5"
+        @submit.prevent="submitNoteModal"
+      >
+        <div class="font-semibold">{{ noteModal.item.note ? '编辑备注' : '添加备注' }}</div>
+        <div>
+          <input
+            ref="noteModalInputEl"
+            v-model="noteModal.note"
+            data-testid="note-modal-input"
+            type="text"
+            maxlength="1000"
+            placeholder="输入备注说明（留空保存即可清除备注）..."
+            spellcheck="false"
+            autocorrect="off"
+            autocapitalize="off"
+            autocomplete="off"
+            class="w-full px-2.5 py-1.5 rounded-lg border border-black/15 dark:border-white/15 bg-white dark:bg-neutral-900 focus:outline-none focus:border-blue-500 select-text"
+          />
+        </div>
+        <label
+          v-if="!noteModal.item.isFavorite && props.api.setFavorite"
+          class="flex items-center gap-1.5 text-[11px] text-neutral-600 dark:text-neutral-300 cursor-pointer"
+        >
+          <input
+            v-model="noteModal.autoFavorite"
+            data-testid="note-modal-auto-favorite"
+            type="checkbox"
+          />
+          <span>同时收藏此条目（免于自动清理）</span>
+        </label>
+        <div class="flex justify-end gap-2 pt-1">
+          <button
+            type="button"
+            class="px-3 py-1.5 rounded-lg bg-neutral-200 dark:bg-neutral-700"
+            @click="noteModal = null"
+          >
+            取消
+          </button>
+          <button
+            type="submit"
+            data-testid="note-modal-save-btn"
+            class="px-3 py-1.5 rounded-lg bg-blue-600 text-white font-medium"
+          >
+            保存
+          </button>
+        </div>
+      </form>
+    </div>
 
     <!-- 存入快捷短语槽位选择弹窗 -->
     <div

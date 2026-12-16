@@ -58,6 +58,12 @@ type AppConfig struct {
 	LaunchAtLogin         bool     `json:"launchAtLogin"`
 	MoveToTopOnPaste      bool     `json:"moveToTopOnPaste"`
 	Theme                 string   `json:"theme"`
+	PopupOpacity          int      `json:"popupOpacity"`
+	PhrasesOpacity        int      `json:"phrasesOpacity"`
+	ScratchpadOpacity     int      `json:"scratchpadOpacity"`
+	PopupFontScale        int      `json:"popupFontScale"`
+	PhrasesFontScale      int      `json:"phrasesFontScale"`
+	ScratchpadFontScale   int      `json:"scratchpadFontScale"`
 	PauseCapture          bool     `json:"pauseCapture"`
 	RetentionDays         int      `json:"retentionDays"`
 	MaxItems              int      `json:"maxItems"`
@@ -159,6 +165,12 @@ func DefaultConfigForOS(goos string) AppConfig {
 		LaunchAtLogin:         false,
 		MoveToTopOnPaste:      true,
 		Theme:                 "system",
+		PopupOpacity:          model.DefaultPanelOpacity,
+		PhrasesOpacity:        model.DefaultPanelOpacity,
+		ScratchpadOpacity:     model.DefaultPanelOpacity,
+		PopupFontScale:        model.DefaultPanelFontScale,
+		PhrasesFontScale:      model.DefaultPanelFontScale,
+		ScratchpadFontScale:   model.DefaultPanelFontScale,
 		PauseCapture:          false,
 		RetentionDays:         0,
 		MaxItems:              0,
@@ -241,6 +253,19 @@ func NewFileManager(path string) (*FileManager, error) {
 	return m, nil
 }
 
+func clampPanelSetting(val, defVal, minVal, maxVal int) int {
+	if val <= 0 {
+		return defVal
+	}
+	if val < minVal {
+		return minVal
+	}
+	if val > maxVal {
+		return maxVal
+	}
+	return val
+}
+
 func normalizeConfig(c *AppConfig) {
 	c.GlobalShortcut = strings.TrimSpace(c.GlobalShortcut)
 	c.QuickPhraseShortcut = strings.TrimSpace(c.QuickPhraseShortcut)
@@ -300,6 +325,12 @@ func normalizeConfig(c *AppConfig) {
 	if c.Theme != "system" && c.Theme != "light" && c.Theme != "dark" {
 		c.Theme = "system"
 	}
+	c.PopupOpacity = clampPanelSetting(c.PopupOpacity, model.DefaultPanelOpacity, model.MinPanelOpacity, model.MaxPanelOpacity)
+	c.PhrasesOpacity = clampPanelSetting(c.PhrasesOpacity, model.DefaultPanelOpacity, model.MinPanelOpacity, model.MaxPanelOpacity)
+	c.ScratchpadOpacity = clampPanelSetting(c.ScratchpadOpacity, model.DefaultPanelOpacity, model.MinPanelOpacity, model.MaxPanelOpacity)
+	c.PopupFontScale = clampPanelSetting(c.PopupFontScale, model.DefaultPanelFontScale, model.MinPanelFontScale, model.MaxPanelFontScale)
+	c.PhrasesFontScale = clampPanelSetting(c.PhrasesFontScale, model.DefaultPanelFontScale, model.MinPanelFontScale, model.MaxPanelFontScale)
+	c.ScratchpadFontScale = clampPanelSetting(c.ScratchpadFontScale, model.DefaultPanelFontScale, model.MinPanelFontScale, model.MaxPanelFontScale)
 	if c.MaxBlobSizeMB <= 0 {
 		c.MaxBlobSizeMB = 50
 	}
@@ -382,6 +413,12 @@ func (c AppConfig) ExtractSyncedSettings(goos string) (syncproto.CommonSyncedSet
 	normalizeConfig(&norm)
 	common := syncproto.CommonSyncedSettings{
 		Theme:                 norm.Theme,
+		PopupOpacity:          norm.PopupOpacity,
+		PhrasesOpacity:        norm.PhrasesOpacity,
+		ScratchpadOpacity:     norm.ScratchpadOpacity,
+		PopupFontScale:        norm.PopupFontScale,
+		PhrasesFontScale:      norm.PhrasesFontScale,
+		ScratchpadFontScale:   norm.ScratchpadFontScale,
 		PopupPosition:         norm.PopupPosition,
 		MoveToTopOnPaste:      norm.MoveToTopOnPaste,
 		ScreenshotEnabled:     norm.ScreenshotEnabled,
@@ -441,6 +478,12 @@ func EqualSyncedSettingsForOS(a, b AppConfig, goos string) bool {
 		return false
 	}
 	return ca.Theme == cb.Theme &&
+		ca.PopupOpacity == cb.PopupOpacity &&
+		ca.PhrasesOpacity == cb.PhrasesOpacity &&
+		ca.ScratchpadOpacity == cb.ScratchpadOpacity &&
+		ca.PopupFontScale == cb.PopupFontScale &&
+		ca.PhrasesFontScale == cb.PhrasesFontScale &&
+		ca.ScratchpadFontScale == cb.ScratchpadFontScale &&
 		ca.PopupPosition == cb.PopupPosition &&
 		ca.MoveToTopOnPaste == cb.MoveToTopOnPaste &&
 		ca.ScreenshotEnabled == cb.ScreenshotEnabled &&
@@ -467,6 +510,24 @@ func EqualSyncedSettingsForOS(a, b AppConfig, goos string) bool {
 
 func (c *AppConfig) ApplySyncedSettings(p syncproto.UserSettingsPayload, goos string) {
 	c.Theme = p.Common.Theme
+	if p.Common.PopupOpacity > 0 {
+		c.PopupOpacity = p.Common.PopupOpacity
+	}
+	if p.Common.PhrasesOpacity > 0 {
+		c.PhrasesOpacity = p.Common.PhrasesOpacity
+	}
+	if p.Common.ScratchpadOpacity > 0 {
+		c.ScratchpadOpacity = p.Common.ScratchpadOpacity
+	}
+	if p.Common.PopupFontScale > 0 {
+		c.PopupFontScale = p.Common.PopupFontScale
+	}
+	if p.Common.PhrasesFontScale > 0 {
+		c.PhrasesFontScale = p.Common.PhrasesFontScale
+	}
+	if p.Common.ScratchpadFontScale > 0 {
+		c.ScratchpadFontScale = p.Common.ScratchpadFontScale
+	}
 	c.PopupPosition = p.Common.PopupPosition
 	c.MoveToTopOnPaste = p.Common.MoveToTopOnPaste
 	c.ScreenshotEnabled = p.Common.ScreenshotEnabled

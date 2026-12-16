@@ -1,5 +1,14 @@
 export type PrimaryType = 'text' | 'richtext' | 'link' | 'color' | 'image' | 'file'
-export type FilterTab = 'all' | 'pinned' | 'today' | 'text' | 'image' | 'link' | 'file' | 'color'
+export type FilterTab =
+  | 'all'
+  | 'pinned'
+  | 'favorite'
+  | 'today'
+  | 'text'
+  | 'image'
+  | 'link'
+  | 'file'
+  | 'color'
 export type PasteMode = 'original' | 'plaintext'
 
 export interface ListQuery {
@@ -23,6 +32,8 @@ export interface ClipItemSummary {
   sourceAppId: string
   sourceAppName: string
   isPinned: boolean
+  isFavorite?: boolean
+  note?: string
   collectionIds: string[]
   copyCount: number
   lastCopiedAt: number
@@ -166,6 +177,12 @@ export interface AppConfig {
   launchAtLogin: boolean
   moveToTopOnPaste: boolean
   theme: 'system' | 'light' | 'dark'
+  popupOpacity?: number
+  phrasesOpacity?: number
+  scratchpadOpacity?: number
+  popupFontScale?: number
+  phrasesFontScale?: number
+  scratchpadFontScale?: number
   pauseCapture: boolean
   retentionDays: number
   maxItems: number
@@ -238,6 +255,7 @@ export interface DeviceInfo {
 export interface StorageStats {
   totalItems: number
   pinnedItems: number
+  favoriteItems?: number
   benchmarkItems: number
   dbBytes: number
   blobsBytes: number

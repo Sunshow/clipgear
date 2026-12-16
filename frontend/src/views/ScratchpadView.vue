@@ -2,6 +2,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import { defaultBackendAPI, type BackendAPI } from '../api/bridge'
 import { useTheme } from '../composables/useTheme'
+import { usePanelAppearance } from '../composables/usePanelAppearance'
 import {
   detectHostPlatform,
   isDesktopCtrlPlatform,
@@ -44,6 +45,10 @@ let unmounted = false
 
 const themeMode = computed(() => config.value?.theme ?? 'system')
 useTheme(themeMode)
+const panelAppearanceStyle = usePanelAppearance(
+  () => config.value?.scratchpadOpacity,
+  () => config.value?.scratchpadFontScale,
+)
 
 const effectiveShortcuts = computed(() => withDefaultShortcuts(config.value ?? {}, hostPlatform))
 
@@ -516,8 +521,9 @@ onUnmounted(() => {
 <template>
   <div
     data-testid="scratchpad-root"
-    class="relative w-screen h-screen flex flex-col overflow-hidden bg-neutral-100/95 dark:bg-neutral-900/95 backdrop-blur-xl text-neutral-900 dark:text-neutral-100 border border-black/10 dark:border-white/12"
+    class="cg-panel-root relative w-screen h-screen flex flex-col overflow-hidden text-neutral-900 dark:text-neutral-100 border border-black/10 dark:border-white/12"
     :class="isWin ? 'rounded-xl' : 'rounded-2xl'"
+    :style="panelAppearanceStyle"
   >
     <!-- 顶部多便签标签栏与控制按钮 -->
     <div
@@ -551,7 +557,7 @@ onUnmounted(() => {
           class="max-w-[132px] px-2.5 py-1 rounded-lg text-xs truncate transition-colors shrink-0 cursor-pointer"
           :class="
             note.id === activeNoteId
-              ? 'bg-white dark:bg-neutral-800 text-blue-600 dark:text-blue-400 font-semibold shadow-xs border border-black/8 dark:border-white/10'
+              ? 'cg-panel-card text-blue-600 dark:text-blue-400 font-semibold shadow-xs border border-black/8 dark:border-white/10'
               : 'text-neutral-600 dark:text-neutral-400 hover:bg-black/5 dark:hover:bg-white/10'
           "
           @click="switchNote(note.id)"
@@ -603,7 +609,7 @@ onUnmounted(() => {
     </div>
 
     <!-- 标题与快捷操作栏 -->
-    <div class="flex items-center justify-between gap-2 px-3 py-1.5 border-b border-black/6 dark:border-white/8 bg-white/45 dark:bg-neutral-800/35">
+    <div class="cg-panel-subbar flex items-center justify-between gap-2 px-3 py-1.5 border-b border-black/6 dark:border-white/8">
       <input
         ref="titleInputEl"
         v-model="draftTitle"
@@ -691,7 +697,7 @@ onUnmounted(() => {
         autocorrect="off"
         autocapitalize="off"
         autocomplete="off"
-        class="w-full h-full p-2.5 rounded-xl bg-white/85 dark:bg-neutral-800/80 border border-black/8 dark:border-white/10 text-xs font-mono leading-relaxed text-neutral-900 dark:text-neutral-100 placeholder:text-neutral-400 focus:outline-none focus:ring-1 focus:ring-blue-500 resize-none select-text"
+        class="cg-panel-card w-full h-full p-2.5 rounded-xl border border-black/8 dark:border-white/10 text-xs font-mono leading-relaxed text-neutral-900 dark:text-neutral-100 placeholder:text-neutral-400 focus:outline-none focus:ring-1 focus:ring-blue-500 resize-none select-text"
         @input="scheduleAutoSave"
         @blur="flushPendingSave"
       />

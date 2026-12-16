@@ -20,6 +20,7 @@ const props = defineProps<{
   scrollToTopSeq?: number
   preserveAnchorOnPrepend?: boolean
   hasPrev?: boolean
+  fontScale?: number
 }>()
 
 const emit = defineEmits<{
@@ -118,6 +119,17 @@ watch(
     if (idx >= 0 && idx < props.items.length) {
       rowVirtualizer.value.scrollToIndex(idx, { align: 'auto' })
     }
+  },
+)
+
+watch(
+  () => props.fontScale,
+  () => {
+    void nextTick(() => {
+      if (!isUnmounted) {
+        rowVirtualizer.value.measure()
+      }
+    })
   },
 )
 

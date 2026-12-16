@@ -22,6 +22,8 @@ const emit = defineEmits<{
   (e: 'startEdit'): void
   (e: 'cancelEdit'): void
   (e: 'saveEdit', newText: string): void
+  (e: 'toggleFavorite'): void
+  (e: 'saveNote', note: string): void
   (e: 'saveAs'): void
   (e: 'openItem', fileIndex?: number): void
   (e: 'revealItem', fileIndex?: number): void
@@ -29,7 +31,10 @@ const emit = defineEmits<{
 
 const contentEl = ref<HTMLDivElement | null>(null)
 const textareaEl = ref<HTMLTextAreaElement | null>(null)
+const noteInputEl = ref<HTMLInputElement | null>(null)
 const draftText = ref(props.detail.plainText)
+const editingNote = ref(false)
+const draftNote = ref(props.detail.note ?? '')
 let previousActiveElement: HTMLElement | null = null
 
 onMounted(() => {
@@ -53,10 +58,41 @@ onUnmounted(() => {
 
 watch(
   () => props.detail,
-  (d) => {
+  (d, prev) => {
     draftText.value = d.plainText
+    if (!editingNote.value || d.id !== prev?.id) {
+      draftNote.value = d.note ?? ''
+    }
+    if (d.id !== prev?.id) {
+      editingNote.value = false
+    }
   },
 )
+
+function startNoteEdit() {
+  draftNote.value = props.detail.note ?? ''
+  editingNote.value = true
+  void nextTick(() => {
+    noteInputEl.value?.focus()
+  })
+}
+
+function cancelNoteEdit() {
+  editingNote.value = false
+  draftNote.value = props.detail.note ?? ''
+  void nextTick(() => {
+    contentEl.value?.focus()
+  })
+}
+
+function submitNoteEdit() {
+  const next = draftNote.value.trim()
+  editingNote.value = false
+  emit('saveNote', next)
+  void nextTick(() => {
+    contentEl.value?.focus()
+  })
+}
 
 watch(
   () => props.editing,
@@ -115,12 +151,36 @@ const totalFileBytes = computed(() => {
 </script>
 
 <template>
-  <div class="absolute inset-0 z-30 flex flex-col bg-white/96 dark:bg-neutral-900/96 backdrop-blur-md p-3.5">
-    <div class="flex items-center justify-between pb-2 border-b border-black/10 dark:border-white/10">
+  <div class="cg-panel-overlay absolute inset-0 z-30 flex flex-col p-3.5">
+    <div class="flex items-center justify-between gap-2 pb-2 border-b border-black/10 dark:border-white/10">
       <div class="text-xs font-semibold text-neutral-700 dark:text-neutral-200 truncate">
         {{ detail.sourceAppName || '剪贴板详情' }}
       </div>
-      <div class="flex items-center gap-1.5">
+      <div class="flex items-center gap-1.5 shrink-0">
+        <button
+          v-if="!editing"
+          type="button"
+          data-testid="preview-favorite-btn"
+          :title="isWin ? '收藏 / 取消收藏 (Ctrl+D)' : '收藏 / 取消收藏 (⌘D)'"
+          class="px-2 py-0.5 text-xs rounded transition-colors"
+          :class="
+            detail.isFavorite
+              ? 'bg-amber-500/18 text-amber-700 dark:text-amber-400 font-medium hover:bg-amber-500/28'
+              : 'bg-neutral-500/12 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-500/22'
+          "
+          @click="emit('toggleFavorite')"
+        >
+          {{ detail.isFavorite ? '★ 已收藏' : '☆ 收藏' }}
+        </button>
+        <button
+          v-if="!editing && !editingNote"
+          type="button"
+          data-testid="preview-edit-note-btn"
+          class="px-2 py-0.5 text-xs rounded bg-neutral-500/12 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-500/22"
+          @click="startNoteEdit"
+        >
+          {{ detail.note ? '编辑备注' : '添加备注' }}
+        </button>
         <button
           v-if="canOpenLink && !editing"
           type="button"
@@ -180,6 +240,62 @@ const totalFileBytes = computed(() => {
           ✕
         </button>
       </div>
+    </div>
+
+    <form
+      v-if="editingNote"
+      data-testid="preview-note-editor"
+      class="mt-2 flex items-center gap-1.5"
+      @submit.prevent="submitNoteEdit"
+    >
+      <input
+        ref="noteInputEl"
+        v-model="draftNote"
+        data-testid="preview-note-input"
+        type="text"
+        maxlength="1000"
+        placeholder="输入备注信息（留空保存即可清除）..."
+        spellcheck="false"
+        autocorrect="off"
+        autocapitalize="off"
+        autocomplete="off"
+        class="flex-1 min-w-0 px-2.5 py-1 text-xs rounded-lg border border-blue-500 bg-neutral-50 dark:bg-neutral-800 text-neutral-900 dark:text-neutral-100 focus:outline-none select-text"
+        @keydown.esc.stop.prevent="cancelNoteEdit"
+      />
+      <button
+        type="button"
+        data-testid="preview-note-cancel-btn"
+        class="px-2 py-1 text-xs rounded-lg bg-neutral-200 dark:bg-neutral-700 shrink-0"
+        @click="cancelNoteEdit"
+      >
+        取消
+      </button>
+      <button
+        type="submit"
+        data-testid="preview-note-save-btn"
+        class="px-2.5 py-1 text-xs rounded-lg bg-blue-600 text-white font-medium shrink-0"
+      >
+        保存
+      </button>
+    </form>
+
+    <div
+      v-else-if="detail.note"
+      data-testid="preview-note-box"
+      class="mt-2 px-2.5 py-1.5 rounded-lg border border-amber-500/25 bg-amber-500/10 text-xs text-neutral-800 dark:text-neutral-100 flex items-start justify-between gap-2"
+    >
+      <div class="min-w-0 flex-1 whitespace-pre-wrap break-all select-text">
+        <span class="font-medium text-amber-700 dark:text-amber-400 mr-1">备注：</span>{{ detail.note }}
+      </div>
+      <button
+        v-if="!editing"
+        type="button"
+        data-testid="preview-note-inline-edit-btn"
+        class="shrink-0 text-[11px] text-amber-700 dark:text-amber-400 hover:underline"
+        @click="startNoteEdit"
+      >
+        修改
+      </button>
     </div>
 
     <div ref="contentEl" tabindex="-1" class="flex-1 overflow-y-auto my-2.5 focus:outline-none">

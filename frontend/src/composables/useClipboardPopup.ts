@@ -11,9 +11,10 @@ import type {
 
 export const BROWSE_CONTEXT_TTL_MS = 3 * 60 * 1000
 
-export const BUILTIN_TABS: { key: FilterTab; label: string }[] = [
+export const BUILTIN_TABS: { key: FilterTab; label: string; title?: string }[] = [
   { key: 'all', label: '全部' },
-  { key: 'pinned', label: '📌' },
+  { key: 'pinned', label: '📌', title: '置顶' },
+  { key: 'favorite', label: '⭐', title: '收藏' },
   { key: 'today', label: '今天' },
   { key: 'text', label: '文本' },
   { key: 'image', label: '图片' },
