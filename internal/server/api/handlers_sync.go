@@ -181,7 +181,7 @@ func (s *Server) handleConfirmBlobs(w http.ResponseWriter, r *http.Request) {
 				missingS3 = append(missingS3, bid)
 				continue
 			}
-			writeError(w, http.StatusInternalServerError, syncproto.ErrCodeInternal, "failed to stat s3 object")
+			writeError(w, http.StatusInternalServerError, syncproto.ErrCodeInternal, "failed to stat blob object")
 			return
 		}
 		if actualSize != b.CipherBytes {
@@ -195,7 +195,7 @@ func (s *Server) handleConfirmBlobs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(missingS3) > 0 {
-		writeError(w, http.StatusBadRequest, syncproto.ErrCodeMissingBlob, "uploaded s3 object not found", missingS3...)
+		writeError(w, http.StatusBadRequest, syncproto.ErrCodeMissingBlob, "uploaded blob object not found", missingS3...)
 		return
 	}
 
