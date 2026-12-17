@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +16,7 @@ import (
 	"strings"
 	stdsync "sync"
 	"time"
+	"unicode/utf8"
 
 	"clipgear/internal/platform"
 	"clipgear/pkg/model"
@@ -131,7 +133,7 @@ type clientAuthState struct {
 	expiresAtMs  int64
 }
 
-// APIClient 封装共享 HTTP/2 Keep-Alive 连接池、互斥单飞 RefreshToken 续期及 S3 预签名直传/直下。
+// APIClient 封装共享 HTTP/2 Keep-Alive 连接池、互斥单飞 RefreshToken 续期及对象预签名直传/直下。
 type APIClient struct {
 	httpClient *http.Client
 
@@ -567,11 +569,14 @@ func (c *APIClient) PutPresigned(ctx context.Context, uploadURL string, cipherBy
 		return err
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("s3 presigned put failed with status %d", resp.StatusCode)
+		if detail := readPresignedErrorDetail(resp.Body); detail != "" {
+			return fmt.Errorf("blob presigned put failed with status %d: %s", resp.StatusCode, detail)
+		}
+		return fmt.Errorf("blob presigned put failed with status %d", resp.StatusCode)
 	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxPresignedErrInspectBytes))
 	return nil
 }
 
@@ -590,21 +595,107 @@ func (c *APIClient) GetPresigned(ctx context.Context, downloadURL string) ([]byt
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		detail := readPresignedErrorDetail(resp.Body)
 		if resp.StatusCode == http.StatusNotFound {
+			msg := "blob object not found"
+			if detail != "" {
+				msg = detail
+			}
 			return nil, &APIError{
 				StatusCode: http.StatusNotFound,
 				Code:       syncproto.ErrCodeMissingBlob,
-				Message:    "s3 object not found",
+				Message:    msg,
 			}
 		}
-		return nil, fmt.Errorf("s3 presigned get failed with status %d", resp.StatusCode)
+		if detail != "" {
+			return nil, fmt.Errorf("blob presigned get failed with status %d: %s", resp.StatusCode, detail)
+		}
+		return nil, fmt.Errorf("blob presigned get failed with status %d", resp.StatusCode)
 	}
 
 	const maxSingleBlobCipherBytes = 128 << 20 // 128 MiB hard cap
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxSingleBlobCipherBytes))
 	if err != nil {
-		return nil, fmt.Errorf("read s3 presigned get body: %w", err)
+		return nil, fmt.Errorf("read blob presigned get body: %w", err)
 	}
 	return data, nil
+}
+
+const (
+	maxPresignedErrInspectBytes = 4096
+	maxPresignedErrDetailRunes  = 160
+)
+
+// readPresignedErrorDetail 从预签名上传/下载的非 2xx 响应体中提取安全的单行简短错误摘要。
+// 兼容服务端本地存储纯文本错误（如 http.Error）、JSON 错误响应与 S3 XML <Error>，并自动忽略 HTML 网关错误页。
+func readPresignedErrorDetail(body io.Reader) string {
+	if body == nil {
+		return ""
+	}
+	raw, _ := io.ReadAll(io.LimitReader(body, maxPresignedErrInspectBytes))
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, maxPresignedErrInspectBytes))
+	return summarizePresignedErrorBody(raw)
+}
+
+func summarizePresignedErrorBody(raw []byte) string {
+	if len(raw) == 0 || !utf8.Valid(raw) || bytes.IndexByte(raw, 0) >= 0 {
+		return ""
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return ""
+	}
+
+	if strings.HasPrefix(trimmed, "{") {
+		var jsonErr struct {
+			Message string `json:"message"`
+			Error   string `json:"error"`
+		}
+		if json.Unmarshal([]byte(trimmed), &jsonErr) == nil {
+			if msg := strings.TrimSpace(jsonErr.Message); msg != "" {
+				return compactPresignedErrorText(msg)
+			}
+			if errText := strings.TrimSpace(jsonErr.Error); errText != "" {
+				return compactPresignedErrorText(errText)
+			}
+		}
+	}
+
+	if strings.HasPrefix(trimmed, "<") {
+		lower := strings.ToLower(trimmed)
+		if strings.HasPrefix(lower, "<!doctype html") || strings.HasPrefix(lower, "<html") {
+			return ""
+		}
+		var xmlErr struct {
+			Code    string `xml:"Code"`
+			Message string `xml:"Message"`
+		}
+		if xml.Unmarshal([]byte(trimmed), &xmlErr) == nil {
+			code := strings.TrimSpace(xmlErr.Code)
+			msg := strings.TrimSpace(xmlErr.Message)
+			switch {
+			case code != "" && msg != "":
+				return compactPresignedErrorText(code + ": " + msg)
+			case msg != "":
+				return compactPresignedErrorText(msg)
+			case code != "":
+				return compactPresignedErrorText(code)
+			}
+		}
+		return ""
+	}
+
+	return compactPresignedErrorText(trimmed)
+}
+
+func compactPresignedErrorText(s string) string {
+	singleLine := strings.Join(strings.Fields(s), " ")
+	if singleLine == "" {
+		return ""
+	}
+	runes := []rune(singleLine)
+	if len(runes) > maxPresignedErrDetailRunes {
+		return string(runes[:maxPresignedErrDetailRunes]) + "..."
+	}
+	return singleLine
 }
