@@ -52,6 +52,12 @@ type AppConfig struct {
 	ForcePopupInputSource  bool     `json:"forcePopupInputSource"`
 	PopupInputSourceID    string   `json:"popupInputSourceId"`
 	PopupPosition         string   `json:"popupPosition"`
+	PopupCustomPos        bool     `json:"popupCustomPos,omitempty"`
+	PopupPosX             int      `json:"popupPosX,omitempty"`
+	PopupPosY             int      `json:"popupPosY,omitempty"`
+	PhrasesCustomPos      bool     `json:"phrasesCustomPos,omitempty"`
+	PhrasesPosX           int      `json:"phrasesPosX,omitempty"`
+	PhrasesPosY           int      `json:"phrasesPosY,omitempty"`
 	ScratchpadCustomPos   bool     `json:"scratchpadCustomPos,omitempty"`
 	ScratchpadPosX        int      `json:"scratchpadPosX,omitempty"`
 	ScratchpadPosY        int      `json:"scratchpadPosY,omitempty"`
@@ -318,6 +324,14 @@ func normalizeConfig(c *AppConfig) {
 	if c.PopupPosition != "tray" && c.PopupPosition != "cursor" && c.PopupPosition != "center" {
 		c.PopupPosition = "tray"
 	}
+	if !c.PopupCustomPos {
+		c.PopupPosX = 0
+		c.PopupPosY = 0
+	}
+	if !c.PhrasesCustomPos {
+		c.PhrasesPosX = 0
+		c.PhrasesPosY = 0
+	}
 	if !c.ScratchpadCustomPos {
 		c.ScratchpadPosX = 0
 		c.ScratchpadPosY = 0
@@ -376,6 +390,37 @@ func normalizeConfig(c *AppConfig) {
 func cloneConfig(c AppConfig) AppConfig {
 	c.IgnoredAppBundleIDs = slices.Clone(c.IgnoredAppBundleIDs)
 	return c
+}
+
+// EqualExceptFloatingPanelPos reports whether two configs are identical apart from
+// local floating window coordinates (Clipboard, Quick Phrases, and Scratchpad).
+func (c AppConfig) EqualExceptFloatingPanelPos(other AppConfig) bool {
+	if !slices.Equal(c.IgnoredAppBundleIDs, other.IgnoredAppBundleIDs) {
+		return false
+	}
+	a := c
+	b := other
+	a.IgnoredAppBundleIDs = nil
+	b.IgnoredAppBundleIDs = nil
+	a.PopupCustomPos = false
+	a.PopupPosX = 0
+	a.PopupPosY = 0
+	a.PhrasesCustomPos = false
+	a.PhrasesPosX = 0
+	a.PhrasesPosY = 0
+	a.ScratchpadCustomPos = false
+	a.ScratchpadPosX = 0
+	a.ScratchpadPosY = 0
+	b.PopupCustomPos = false
+	b.PopupPosX = 0
+	b.PopupPosY = 0
+	b.PhrasesCustomPos = false
+	b.PhrasesPosX = 0
+	b.PhrasesPosY = 0
+	b.ScratchpadCustomPos = false
+	b.ScratchpadPosX = 0
+	b.ScratchpadPosY = 0
+	return reflect.DeepEqual(a, b)
 }
 
 // EqualExceptScratchpadPos reports whether two configs are identical apart from

@@ -57,6 +57,8 @@ export interface BackendAPI {
   updateConfig(cfg: AppConfig): Promise<AppConfig>
   setPauseCapture(paused: boolean): Promise<AppConfig>
   hidePopup(): Promise<void>
+  startPopupDrag?(): Promise<void>
+  resetPopupPosition?(): Promise<void>
   openSettingsWindow(): Promise<void>
   openSettingsTab(tab: string): Promise<void>
   consumePendingSettingsTab(): Promise<string>
@@ -112,6 +114,8 @@ export interface BackendAPI {
   triggerWindowAction?(action: WindowAction): Promise<WindowActionResult>
   showPhrasesPopup?(): Promise<void>
   hidePhrasesPopup?(): Promise<void>
+  startPhrasesDrag?(): Promise<void>
+  resetPhrasesPosition?(): Promise<void>
   listPhraseGroups?(): Promise<PhraseGroup[]>
   createPhraseGroup?(name: string): Promise<PhraseGroup>
   renamePhraseGroup?(id: string, name: string): Promise<void>
@@ -166,6 +170,8 @@ export const defaultBackendAPI: BackendAPI = {
   updateConfig: (cfg) => Call.ByName(BINDING_PREFIX + 'UpdateConfig', cfg),
   setPauseCapture: (paused) => Call.ByName(BINDING_PREFIX + 'SetPauseCapture', paused),
   hidePopup: () => Call.ByName(BINDING_PREFIX + 'HidePopup'),
+  startPopupDrag: () => Call.ByName(BINDING_PREFIX + 'StartPopupDrag'),
+  resetPopupPosition: () => Call.ByName(BINDING_PREFIX + 'ResetPopupPosition'),
   openSettingsWindow: () => Call.ByName(BINDING_PREFIX + 'OpenSettingsWindow'),
   openSettingsTab: (tab) => Call.ByName(BINDING_PREFIX + 'OpenSettingsTab', tab),
   consumePendingSettingsTab: () => Call.ByName(BINDING_PREFIX + 'ConsumePendingSettingsTab'),
@@ -226,6 +232,8 @@ export const defaultBackendAPI: BackendAPI = {
   triggerWindowAction: (action) => Call.ByName(BINDING_PREFIX + 'TriggerWindowAction', action),
   showPhrasesPopup: () => Call.ByName(BINDING_PREFIX + 'ShowPhrasesPopup'),
   hidePhrasesPopup: () => Call.ByName(BINDING_PREFIX + 'HidePhrasesPopup'),
+  startPhrasesDrag: () => Call.ByName(BINDING_PREFIX + 'StartPhrasesDrag'),
+  resetPhrasesPosition: () => Call.ByName(BINDING_PREFIX + 'ResetPhrasesPosition'),
   listPhraseGroups: () => Call.ByName(BINDING_PREFIX + 'ListPhraseGroups'),
   createPhraseGroup: (name) => Call.ByName(BINDING_PREFIX + 'CreatePhraseGroup', name),
   renamePhraseGroup: (id, name) => Call.ByName(BINDING_PREFIX + 'RenamePhraseGroup', id, name),

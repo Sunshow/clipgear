@@ -114,6 +114,33 @@ func absInt(v int) int {
 	return v
 }
 
+// QueryWindowPosition inspects live Hyprland client geometry so user-dragged Wayland
+// floating panels report accurate global coordinates even when GTK4 lacks root coordinates.
+func (a *Adapter) QueryWindowPosition(nativeWindowPtr uintptr) (int, int, bool) {
+	if nativeWindowPtr == 0 || a.hypr == nil || !a.hypr.Available() {
+		return 0, 0, false
+	}
+	wantTitle := queryNativeGTKWindowTitle(nativeWindowPtr)
+	if wantTitle == "" {
+		return 0, 0, false
+	}
+	selfPID := os.Getpid()
+	clients, err := a.hypr.Clients()
+	if err != nil {
+		return 0, 0, false
+	}
+	for i := range clients {
+		c := &clients[i]
+		if c.PID != selfPID || !c.Mapped || c.Hidden {
+			continue
+		}
+		if c.Title == wantTitle || c.InitialTitle == wantTitle {
+			return c.At[0], c.At[1], true
+		}
+	}
+	return 0, 0, false
+}
+
 func (a *Adapter) SetSettingsWindowOpen(nativeWindowPtr uintptr, open bool) error {
 	a.focusMu.Lock()
 	if nativeWindowPtr != 0 {

@@ -171,6 +171,12 @@ export interface AppConfig {
   forcePopupInputSource?: boolean
   popupInputSourceId?: string
   popupPosition: 'tray' | 'cursor' | 'center'
+  popupCustomPos?: boolean
+  popupPosX?: number
+  popupPosY?: number
+  phrasesCustomPos?: boolean
+  phrasesPosX?: number
+  phrasesPosY?: number
   scratchpadCustomPos?: boolean
   scratchpadPosX?: number
   scratchpadPosY?: number

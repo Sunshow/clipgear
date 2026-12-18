@@ -27,6 +27,8 @@ const emit = defineEmits<{
   (e: 'startColorPicker'): void
   (e: 'toggleKeepAwake'): void
   (e: 'openSettings'): void
+  (e: 'dragMouseDown', ev: MouseEvent): void
+  (e: 'resetPosition'): void
 }>()
 
 const inputEl = ref<HTMLInputElement | null>(null)
@@ -38,9 +40,29 @@ defineExpose({
 </script>
 
 <template>
-  <div class="flex items-center gap-2 px-3 pt-2.5 pb-2 border-b border-black/8 dark:border-white/10">
-    <div class="relative flex-1">
-      <span class="absolute left-2.5 top-1/2 -translate-y-1/2 text-xs text-neutral-400">🔍</span>
+  <div
+    data-testid="popup-titlebar"
+    class="flex items-center gap-1.5 px-2.5 pt-2.5 pb-2 border-b border-black/8 dark:border-white/10 select-none cursor-grab active:cursor-grabbing"
+    @mousedown="emit('dragMouseDown', $event)"
+  >
+    <div
+      data-testid="popup-drag-handle"
+      title="按住拖动浮窗（双击恢复默认位置）"
+      class="flex items-center justify-center px-1 py-1 rounded text-neutral-400 hover:text-neutral-600 dark:text-neutral-500 dark:hover:text-neutral-300 shrink-0 cursor-grab active:cursor-grabbing"
+      @dblclick.stop="emit('resetPosition')"
+    >
+      <svg class="w-3 h-3" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
+        <circle cx="4" cy="2.5" r="1" />
+        <circle cx="8" cy="2.5" r="1" />
+        <circle cx="4" cy="6" r="1" />
+        <circle cx="8" cy="6" r="1" />
+        <circle cx="4" cy="9.5" r="1" />
+        <circle cx="8" cy="9.5" r="1" />
+      </svg>
+    </div>
+
+    <div class="relative flex-1 min-w-0">
+      <span class="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-xs text-neutral-400">🔍</span>
       <input
         ref="inputEl"
         type="text"
@@ -50,13 +72,13 @@ defineExpose({
         autocorrect="off"
         autocapitalize="off"
         autocomplete="off"
-        class="w-full pl-7 pr-6 py-1.5 text-xs rounded-lg bg-black/5 dark:bg-white/10 text-neutral-900 dark:text-neutral-100 placeholder:text-neutral-400 focus:outline-none focus:ring-1 focus:ring-blue-500"
+        class="w-full pl-7 pr-6 py-1.5 text-xs rounded-lg bg-black/5 dark:bg-white/10 text-neutral-900 dark:text-neutral-100 placeholder:text-neutral-400 focus:outline-none focus:ring-1 focus:ring-blue-500 cursor-text"
         @input="emit('update:modelValue', ($event.target as HTMLInputElement).value)"
       />
       <button
         v-if="modelValue"
         type="button"
-        class="absolute right-2 top-1/2 -translate-y-1/2 text-[11px] text-neutral-400 hover:text-neutral-600"
+        class="absolute right-2 top-1/2 -translate-y-1/2 text-[11px] text-neutral-400 hover:text-neutral-600 cursor-pointer"
         @mousedown.prevent
         @click="emit('update:modelValue', '')"
       >

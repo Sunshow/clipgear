@@ -1517,6 +1517,52 @@ describe('SettingsView four tabs & interactions', () => {
 
     wrapper.unmount()
   })
+
+  it('displays remembered custom panel positions in General tab and supports individual or batch reset to default', async () => {
+    const { api } = createSettingsMockAPI()
+    api.getConfig = vi.fn(async () =>
+      makeDefaultConfig({
+        popupCustomPos: true,
+        popupPosX: 280,
+        popupPosY: 160,
+        phrasesCustomPos: true,
+        phrasesPosX: 620,
+        phrasesPosY: 220,
+        scratchpadCustomPos: true,
+        scratchpadPosX: 900,
+        scratchpadPosY: 300,
+      }),
+    )
+    api.resetPopupPosition = vi.fn(async () => {})
+    api.resetPhrasesPosition = vi.fn(async () => {})
+    api.resetScratchpadPosition = vi.fn(async () => {})
+
+    const wrapper = mount(SettingsView, { props: { api } })
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="custom-panel-pos-card"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="settings-reset-popup-pos"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="settings-reset-phrases-pos"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="settings-reset-scratchpad-pos"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="settings-reset-all-pos"]').exists()).toBe(true)
+
+    // 单独重置剪贴板位置：仅调用 resetPopupPosition，其余两个面板仍保持自定义状态
+    await wrapper.find('[data-testid="settings-reset-popup-pos"]').trigger('click')
+    await flushPromises()
+    expect(api.resetPopupPosition).toHaveBeenCalledTimes(1)
+    expect(api.resetPhrasesPosition).toHaveBeenCalledTimes(0)
+    expect(wrapper.find('[data-testid="settings-reset-popup-pos"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="settings-reset-phrases-pos"]').exists()).toBe(true)
+
+    // 点击「全部恢复默认」一键重置剩余自定义位置面板，卡片自动收起隐藏
+    await wrapper.find('[data-testid="settings-reset-all-pos"]').trigger('click')
+    await flushPromises()
+    expect(api.resetPhrasesPosition).toHaveBeenCalledTimes(1)
+    expect(api.resetScratchpadPosition).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-testid="custom-panel-pos-card"]').exists()).toBe(false)
+
+    wrapper.unmount()
+  })
 })
 
 describe('App.vue query routing and main.ts entrypoint', () => {

@@ -228,6 +228,10 @@ func (m *mockWinCtrl) HidePopup() {
 	m.hideCount++
 }
 
+func (m *mockWinCtrl) StartPopupDrag() {}
+
+func (m *mockWinCtrl) ResetPopupPosition() {}
+
 func (m *mockWinCtrl) ShowPhrasesPopup() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -245,6 +249,10 @@ func (m *mockWinCtrl) TogglePhrasesPopup() {
 	defer m.mu.Unlock()
 	m.showPhrasesCount++
 }
+
+func (m *mockWinCtrl) StartPhrasesDrag() {}
+
+func (m *mockWinCtrl) ResetPhrasesPosition() {}
 
 func (m *mockWinCtrl) ShowScratchpadPopup() {
 	m.mu.Lock()

@@ -235,6 +235,48 @@ const hasCustomAppearanceChanges = computed(() => {
   )
 })
 
+const customPanelPosCount = computed(() => {
+  if (!cfg.value) return 0
+  return (
+    (cfg.value.popupCustomPos ? 1 : 0) +
+    (cfg.value.phrasesCustomPos ? 1 : 0) +
+    (cfg.value.scratchpadCustomPos ? 1 : 0)
+  )
+})
+
+const hasAnyCustomPanelPos = computed(() => customPanelPosCount.value > 0)
+
+async function onResetPanelPosition(target: 'popup' | 'phrases' | 'scratchpad' | 'all') {
+  if (!cfg.value) return
+  try {
+    const tasks: Array<Promise<unknown>> = []
+    if ((target === 'popup' || target === 'all') && cfg.value.popupCustomPos) {
+      if (props.api.resetPopupPosition) tasks.push(props.api.resetPopupPosition())
+      cfg.value.popupCustomPos = false
+      cfg.value.popupPosX = 0
+      cfg.value.popupPosY = 0
+    }
+    if ((target === 'phrases' || target === 'all') && cfg.value.phrasesCustomPos) {
+      if (props.api.resetPhrasesPosition) tasks.push(props.api.resetPhrasesPosition())
+      cfg.value.phrasesCustomPos = false
+      cfg.value.phrasesPosX = 0
+      cfg.value.phrasesPosY = 0
+    }
+    if ((target === 'scratchpad' || target === 'all') && cfg.value.scratchpadCustomPos) {
+      if (props.api.resetScratchpadPosition) tasks.push(props.api.resetScratchpadPosition())
+      cfg.value.scratchpadCustomPos = false
+      cfg.value.scratchpadPosX = 0
+      cfg.value.scratchpadPosY = 0
+    }
+    await Promise.all(tasks)
+    if (!unmounted) {
+      showNotice('已恢复默认弹窗位置')
+    }
+  } catch (err) {
+    reportError(err)
+  }
+}
+
 function resetDefaultAppearance() {
   if (!cfg.value) return
   cfg.value.popupOpacity = DEFAULT_PANEL_OPACITY
@@ -259,6 +301,9 @@ function normalizeConfig(raw: AppConfig): AppConfig {
   const prefetchFile = Number(raw.autoPrefetchFileMaxMB)
   return {
     ...withDefaultShortcuts(raw, hostPlatform),
+    popupCustomPos: Boolean(raw.popupCustomPos),
+    phrasesCustomPos: Boolean(raw.phrasesCustomPos),
+    scratchpadCustomPos: Boolean(raw.scratchpadCustomPos),
     popupOpacity: clampPanelOpacity(raw.popupOpacity),
     phrasesOpacity: clampPanelOpacity(raw.phrasesOpacity),
     scratchpadOpacity: clampPanelOpacity(raw.scratchpadOpacity),
@@ -921,6 +966,22 @@ onMounted(async () => {
       ++cfgSeq
       cfg.value = normalizeConfig(next)
     }),
+    props.api.onEvent('panel:position-reset', (payload: any) => {
+      if (unmounted || !cfg.value) return
+      if (payload?.panel === 'popup') {
+        cfg.value.popupCustomPos = false
+        cfg.value.popupPosX = 0
+        cfg.value.popupPosY = 0
+      } else if (payload?.panel === 'phrases') {
+        cfg.value.phrasesCustomPos = false
+        cfg.value.phrasesPosX = 0
+        cfg.value.phrasesPosY = 0
+      } else if (payload?.panel === 'scratchpad') {
+        cfg.value.scratchpadCustomPos = false
+        cfg.value.scratchpadPosX = 0
+        cfg.value.scratchpadPosY = 0
+      }
+    }),
     props.api.onEvent('update:status', (next: UpdateStatus) => {
       if (unmounted || !next) return
       ++updateSeq
@@ -1061,6 +1122,54 @@ onUnmounted(() => {
               <option value="light">浅色模式</option>
               <option value="dark">深色模式</option>
             </select>
+          </div>
+        </div>
+
+        <div
+          v-if="hasAnyCustomPanelPos"
+          data-testid="custom-panel-pos-card"
+          class="px-3 py-2 rounded-xl border border-black/10 dark:border-white/10 bg-black/[0.02] dark:bg-white/[0.03] flex flex-wrap items-center justify-between gap-2"
+        >
+          <div class="text-[11px] text-neutral-600 dark:text-neutral-300">
+            已记住手动拖动位置（优先于默认唤起位置）：
+          </div>
+          <div class="flex flex-wrap items-center gap-1.5">
+            <button
+              v-if="cfg.popupCustomPos"
+              type="button"
+              data-testid="settings-reset-popup-pos"
+              class="px-2 py-0.5 rounded-md border border-black/12 dark:border-white/15 bg-white dark:bg-neutral-800 hover:bg-black/5 dark:hover:bg-white/10 text-[11px] transition-colors"
+              @click="onResetPanelPosition('popup')"
+            >
+              重置剪贴板 ↺
+            </button>
+            <button
+              v-if="cfg.phrasesCustomPos"
+              type="button"
+              data-testid="settings-reset-phrases-pos"
+              class="px-2 py-0.5 rounded-md border border-black/12 dark:border-white/15 bg-white dark:bg-neutral-800 hover:bg-black/5 dark:hover:bg-white/10 text-[11px] transition-colors"
+              @click="onResetPanelPosition('phrases')"
+            >
+              重置快捷短语 ↺
+            </button>
+            <button
+              v-if="cfg.scratchpadCustomPos"
+              type="button"
+              data-testid="settings-reset-scratchpad-pos"
+              class="px-2 py-0.5 rounded-md border border-black/12 dark:border-white/15 bg-white dark:bg-neutral-800 hover:bg-black/5 dark:hover:bg-white/10 text-[11px] transition-colors"
+              @click="onResetPanelPosition('scratchpad')"
+            >
+              重置随手记 ↺
+            </button>
+            <button
+              v-if="customPanelPosCount > 1"
+              type="button"
+              data-testid="settings-reset-all-pos"
+              class="px-2 py-0.5 rounded-md bg-blue-600 text-white hover:bg-blue-700 text-[11px] transition-colors"
+              @click="onResetPanelPosition('all')"
+            >
+              全部恢复默认
+            </button>
           </div>
         </div>
 

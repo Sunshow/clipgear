@@ -1572,4 +1572,80 @@ describe('QuickPreviewModal specialized types', () => {
 
     popup.unmount()
   })
+
+  it('supports dragging Clipboard popup from handle, search header blank area, and bottom statusbar, remembering custom state, and restoring default position', async () => {
+    const listeners = new Map<string, (data: any) => void>()
+    const api: BackendAPI = {
+      ...createMockAPI(sampleItems),
+      startPopupDrag: vi.fn(async () => {}),
+      resetPopupPosition: vi.fn(async () => {}),
+      onEvent: vi.fn((name: string, cb: (data: any) => void) => {
+        listeners.set(name, cb)
+        return () => listeners.delete(name)
+      }),
+    }
+
+    const wrapper = mount(PopupView, { props: { api } })
+    await flushPromises()
+
+    const handle = wrapper.find('[data-testid="popup-drag-handle"]')
+    const titlebar = wrapper.find('[data-testid="popup-titlebar"]')
+    const statusbar = wrapper.find('[data-testid="popup-statusbar"]')
+    expect(handle.exists()).toBe(true)
+    expect(titlebar.exists()).toBe(true)
+    expect(statusbar.exists()).toBe(true)
+    expect(wrapper.find('[data-testid="popup-reset-pos-btn"]').exists()).toBe(false)
+
+    // 1. 微小抖动 (<2px) 不误触发拖拽；超过阈值后移交系统原生拖拽并显示「默认位置」恢复入口
+    await handle.trigger('mousedown', { button: 0, detail: 1, clientX: 16, clientY: 16 })
+    window.dispatchEvent(new MouseEvent('mousemove', { buttons: 1, clientX: 17, clientY: 16 }))
+    expect(api.startPopupDrag).toHaveBeenCalledTimes(0)
+
+    window.dispatchEvent(new MouseEvent('mousemove', { buttons: 1, clientX: 26, clientY: 22 }))
+    await flushPromises()
+    expect(api.startPopupDrag).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-testid="popup-reset-pos-btn"]').exists()).toBe(true)
+
+    // 2. 顶部搜索栏空白区与底部状态栏同样支持按住拖动
+    await titlebar.trigger('mousedown', { button: 0, detail: 1, clientX: 260, clientY: 14 })
+    window.dispatchEvent(new MouseEvent('mousemove', { buttons: 1, clientX: 270, clientY: 20 }))
+    expect(api.startPopupDrag).toHaveBeenCalledTimes(2)
+
+    await statusbar.trigger('mousedown', { button: 0, detail: 1, clientX: 240, clientY: 748 })
+    window.dispatchEvent(new MouseEvent('mousemove', { buttons: 1, clientX: 252, clientY: 748 }))
+    expect(api.startPopupDrag).toHaveBeenCalledTimes(3)
+
+    // 3. 搜索输入框、工具按钮及底部同步徽章点击拖动绝不误触发窗口移动
+    for (const sel of [
+      'input[placeholder="Type to Search..."]',
+      '[data-testid="popup-phrases-btn"]',
+      '[data-testid="popup-scratchpad-btn"]',
+      '[data-testid="popup-sync-status"]',
+      '[data-testid="popup-reset-pos-btn"]',
+    ]) {
+      await wrapper.find(sel).trigger('mousedown', { button: 0, detail: 1, clientX: 40, clientY: 40 })
+      window.dispatchEvent(new MouseEvent('mousemove', { buttons: 1, clientX: 90, clientY: 90 }))
+      window.dispatchEvent(new MouseEvent('mouseup', { button: 0 }))
+    }
+    expect(api.startPopupDrag).toHaveBeenCalledTimes(3)
+
+    // 4. 点击状态栏「↺ 默认位置」按钮恢复默认，隐藏按钮并显示绿色状态提示（非红色报错吐司）
+    await wrapper.find('[data-testid="popup-reset-pos-btn"]').trigger('click')
+    await flushPromises()
+    expect(api.resetPopupPosition).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-testid="popup-reset-pos-btn"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="popup-position-notice"]').text()).toBe('已恢复默认位置')
+
+    // 5. 后端再次唤起推送 customPosition=true 时同步显示恢复按钮，双击左上角手柄同样可恢复默认
+    listeners.get('popup:shown')?.({ accessibilityTrusted: true, customPosition: true })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="popup-reset-pos-btn"]').exists()).toBe(true)
+
+    await handle.trigger('dblclick')
+    await flushPromises()
+    expect(api.resetPopupPosition).toHaveBeenCalledTimes(2)
+    expect(wrapper.find('[data-testid="popup-reset-pos-btn"]').exists()).toBe(false)
+
+    wrapper.unmount()
+  })
 })

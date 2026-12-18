@@ -371,6 +371,12 @@ func TestSyncedSettingsExtractApplyAndOSIsolation(t *testing.T) {
 	macLocalChanged.LaunchAtLogin = false
 	macLocalChanged.DeviceName = "Renamed Mac"
 	macLocalChanged.SyncEnabled = true
+	macLocalChanged.PopupCustomPos = true
+	macLocalChanged.PopupPosX = 320
+	macLocalChanged.PopupPosY = 140
+	macLocalChanged.PhrasesCustomPos = true
+	macLocalChanged.PhrasesPosX = 640
+	macLocalChanged.PhrasesPosY = 260
 	macLocalChanged.ScratchpadCustomPos = true
 	macLocalChanged.ScratchpadPosX = 480
 	macLocalChanged.ScratchpadPosY = 220
@@ -383,6 +389,22 @@ func TestSyncedSettingsExtractApplyAndOSIsolation(t *testing.T) {
 	onlyPosChanged.ScratchpadPosY = 220
 	if !macCfg.EqualExceptScratchpadPos(onlyPosChanged) {
 		t.Fatal("expected EqualExceptScratchpadPos=true when only scratchpad coordinates differ")
+	}
+	allPanelsPosChanged := macCfg
+	allPanelsPosChanged.PopupCustomPos = true
+	allPanelsPosChanged.PopupPosX = 320
+	allPanelsPosChanged.PopupPosY = 140
+	allPanelsPosChanged.PhrasesCustomPos = true
+	allPanelsPosChanged.PhrasesPosX = 640
+	allPanelsPosChanged.PhrasesPosY = 260
+	allPanelsPosChanged.ScratchpadCustomPos = true
+	allPanelsPosChanged.ScratchpadPosX = 480
+	allPanelsPosChanged.ScratchpadPosY = 220
+	if !macCfg.EqualExceptFloatingPanelPos(allPanelsPosChanged) {
+		t.Fatal("expected EqualExceptFloatingPanelPos=true when only floating panel coordinates differ")
+	}
+	if macCfg.EqualExceptFloatingPanelPos(macLocalChanged) {
+		t.Fatal("expected EqualExceptFloatingPanelPos=false when other local settings also differ")
 	}
 	if macCfg.EqualExceptScratchpadPos(macLocalChanged) {
 		t.Fatal("expected EqualExceptScratchpadPos=false when other local settings also differ")

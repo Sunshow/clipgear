@@ -449,4 +449,76 @@ describe('Quick Phrases HUD, Settings Panel, and Popup Integration', () => {
     expect(api.saveClipItemToPhraseSlot).toHaveBeenCalledWith('clip-1', expect.objectContaining({ groupId: 'grp-1', slotNum: 2, content: '' }), '先出方案')
     wrapper.unmount()
   })
+
+  it('supports dragging Quick Phrases popup from handle, header, and bottom bar while excluding interactive controls and restoring default position', async () => {
+    const listeners = new Map<string, (data: any) => void>()
+    const { api } = createPhrasesMockEnv()
+    api.startPhrasesDrag = vi.fn(async () => {})
+    api.resetPhrasesPosition = vi.fn(async () => {})
+    api.onEvent = vi.fn((name: string, cb: (data: any) => void) => {
+      listeners.set(name, cb)
+      return () => listeners.delete(name)
+    })
+
+    const wrapper = mount(PhrasesView, { props: { api } })
+    await flushPromises()
+
+    const handle = wrapper.find('[data-testid="phrases-drag-handle"]')
+    const titlebar = wrapper.find('[data-testid="phrases-titlebar"]')
+    const statusbar = wrapper.find('[data-testid="phrases-statusbar"]')
+    expect(handle.exists()).toBe(true)
+    expect(titlebar.exists()).toBe(true)
+    expect(statusbar.exists()).toBe(true)
+    expect(wrapper.find('[data-testid="phrases-reset-pos-btn"]').exists()).toBe(false)
+
+    // 1. 拖拽手柄、顶部空白处与底部提示栏均可触发原生拖拽，并展示右上角恢复按钮
+    await handle.trigger('mousedown', { button: 0, detail: 1, clientX: 18, clientY: 16 })
+    window.dispatchEvent(new MouseEvent('mousemove', { buttons: 1, clientX: 19, clientY: 16 }))
+    expect(api.startPhrasesDrag).toHaveBeenCalledTimes(0)
+
+    window.dispatchEvent(new MouseEvent('mousemove', { buttons: 1, clientX: 28, clientY: 22 }))
+    await flushPromises()
+    expect(api.startPhrasesDrag).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-testid="phrases-reset-pos-btn"]').exists()).toBe(true)
+
+    await titlebar.trigger('mousedown', { button: 0, detail: 1, clientX: 280, clientY: 16 })
+    window.dispatchEvent(new MouseEvent('mousemove', { buttons: 1, clientX: 295, clientY: 20 }))
+    expect(api.startPhrasesDrag).toHaveBeenCalledTimes(2)
+
+    await statusbar.trigger('mousedown', { button: 0, detail: 1, clientX: 160, clientY: 490 })
+    window.dispatchEvent(new MouseEvent('mousemove', { buttons: 1, clientX: 175, clientY: 490 }))
+    expect(api.startPhrasesDrag).toHaveBeenCalledTimes(3)
+
+    // 2. 分组标签、新建分组、编辑/设置按钮及短语槽位不会误触发窗口拖动
+    for (const sel of [
+      '[data-testid="phrase-group-tab-1"]',
+      '[data-testid="phrase-group-add-btn"]',
+      '[data-testid="phrase-edit-selected-btn"]',
+      '[data-testid="phrase-open-settings-btn"]',
+      '[data-testid="phrase-slot-1"]',
+    ]) {
+      await wrapper.find(sel).trigger('mousedown', { button: 0, detail: 1, clientX: 50, clientY: 50 })
+      window.dispatchEvent(new MouseEvent('mousemove', { buttons: 1, clientX: 100, clientY: 100 }))
+      window.dispatchEvent(new MouseEvent('mouseup', { button: 0 }))
+    }
+    expect(api.startPhrasesDrag).toHaveBeenCalledTimes(3)
+
+    // 3. 点击右上角 ↺ 恢复按钮或双击拖拽手柄均可恢复默认位置
+    await wrapper.find('[data-testid="phrases-reset-pos-btn"]').trigger('click')
+    await flushPromises()
+    expect(api.resetPhrasesPosition).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-testid="phrases-reset-pos-btn"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="phrases-toast"]').text()).toBe('已恢复默认位置')
+
+    listeners.get('phrases:shown')?.({ accessibilityTrusted: true, customPosition: true })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="phrases-reset-pos-btn"]').exists()).toBe(true)
+
+    await handle.trigger('dblclick')
+    await flushPromises()
+    expect(api.resetPhrasesPosition).toHaveBeenCalledTimes(2)
+    expect(wrapper.find('[data-testid="phrases-reset-pos-btn"]').exists()).toBe(false)
+
+    wrapper.unmount()
+  })
 })

@@ -3,6 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import { defaultBackendAPI, type BackendAPI } from '../api/bridge'
 import { useTheme } from '../composables/useTheme'
 import { usePanelAppearance } from '../composables/usePanelAppearance'
+import { useWindowDrag } from '../composables/useWindowDrag'
 import {
   detectHostPlatform,
   extractDigitSlotNum,
@@ -29,6 +30,7 @@ const groups = ref<PhraseGroup[]>([])
 const activeGroupId = ref('')
 const selectedSlotNum = ref(1)
 const accessibilityTrusted = ref(true)
+const hasCustomPosition = ref(false)
 const toastMessage = ref('')
 
 const previewSlotNum = ref<number | null>(null)
@@ -325,6 +327,25 @@ function onOpenSettingsPhrases() {
   void props.api.openSettingsTab('phrases').catch(reportError)
 }
 
+const { onDragAreaMouseDown, clearDragCandidate } = useWindowDrag(() => {
+  groupMenu.value = null
+  hasCustomPosition.value = true
+  void props.api.startPhrasesDrag?.()
+})
+
+function onResetPosition() {
+  clearDragCandidate()
+  if (!props.api.resetPhrasesPosition) return
+  void props.api
+    .resetPhrasesPosition()
+    .then(() => {
+      if (unmounted) return
+      hasCustomPosition.value = false
+      showToast('已恢复默认位置')
+    })
+    .catch(reportError)
+}
+
 async function onRequestAccessibility() {
   try {
     const ok = await props.api.requestAccessibilityPermission()
@@ -531,6 +552,7 @@ function closeMenusOnClick() {
 }
 
 function onWindowBlur() {
+  clearDragCandidate()
   pendingSend = null
 }
 
@@ -544,6 +566,7 @@ onMounted(async () => {
   unsubs.push(
     props.api.onEvent('phrases:shown', (data: any) => {
       if (unmounted) return
+      clearDragCandidate()
       if (activeGroup.value) pendingSend = null
       groupMenu.value = null
       previewSlotNum.value = null
@@ -552,7 +575,15 @@ onMounted(async () => {
       if (typeof data?.accessibilityTrusted === 'boolean') {
         accessibilityTrusted.value = data.accessibilityTrusted
       }
+      if (typeof data?.customPosition === 'boolean') {
+        hasCustomPosition.value = data.customPosition
+      }
       void loadPopupGroups().catch(reportError)
+    }),
+    props.api.onEvent('phrases:hidden', () => {
+      if (unmounted) return
+      clearDragCandidate()
+      pendingSend = null
     }),
     props.api.onEvent('phrases:changed', () => {
       if (unmounted) return
@@ -561,6 +592,15 @@ onMounted(async () => {
     props.api.onEvent('config:changed', (cfg: AppConfig) => {
       if (unmounted || !cfg) return
       config.value = cfg
+      if (typeof cfg.phrasesCustomPos === 'boolean') {
+        hasCustomPosition.value = cfg.phrasesCustomPos
+      }
+    }),
+    props.api.onEvent('panel:position-reset', (payload: any) => {
+      if (unmounted) return
+      if (payload?.panel === 'phrases') {
+        hasCustomPosition.value = false
+      }
     }),
     props.api.onEvent('app:toast', (t: any) => {
       if (unmounted) return
@@ -578,6 +618,9 @@ onMounted(async () => {
     ])
     if (unmounted) return
     config.value = cfg
+    if (typeof cfg?.phrasesCustomPos === 'boolean') {
+      hasCustomPosition.value = cfg.phrasesCustomPos
+    }
     accessibilityTrusted.value = trusted
   } catch (err) {
     reportError(err)
@@ -586,6 +629,7 @@ onMounted(async () => {
 
 onUnmounted(() => {
   unmounted = true
+  clearDragCandidate()
   pendingSend = null
   window.removeEventListener('blur', onWindowBlur)
   window.removeEventListener('keydown', onGlobalKeyDown)
@@ -606,8 +650,28 @@ onUnmounted(() => {
     :style="panelAppearanceStyle"
   >
     <!-- 顶部栏：分组胶囊与快捷操作 -->
-    <div class="flex items-center justify-between gap-2 px-3 py-2 border-b border-black/8 dark:border-white/10">
-      <div class="flex items-center gap-1.5 min-w-0 flex-1 overflow-x-auto no-scrollbar">
+    <div
+      data-testid="phrases-titlebar"
+      class="flex items-center justify-between gap-2 px-2.5 py-2 border-b border-black/8 dark:border-white/10 cursor-grab active:cursor-grabbing"
+      @mousedown="onDragAreaMouseDown"
+    >
+      <div class="flex items-center gap-1 min-w-0 flex-1 overflow-x-auto no-scrollbar">
+        <div
+          data-testid="phrases-drag-handle"
+          title="按住拖动浮窗（双击恢复默认位置）"
+          class="flex items-center justify-center px-1 py-1 rounded text-neutral-400 hover:text-neutral-600 dark:text-neutral-500 dark:hover:text-neutral-300 shrink-0 cursor-grab active:cursor-grabbing"
+          @dblclick.stop="onResetPosition"
+        >
+          <svg class="w-3 h-3" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
+            <circle cx="4" cy="2.5" r="1" />
+            <circle cx="8" cy="2.5" r="1" />
+            <circle cx="4" cy="6" r="1" />
+            <circle cx="8" cy="6" r="1" />
+            <circle cx="4" cy="9.5" r="1" />
+            <circle cx="8" cy="9.5" r="1" />
+          </svg>
+        </div>
+
         <span class="shrink-0 text-amber-500 font-semibold text-xs flex items-center gap-1 pr-1">
           <span>⚡</span>
           <span>短语</span>
@@ -676,6 +740,17 @@ onUnmounted(() => {
       </div>
 
       <div class="flex items-center gap-1 shrink-0">
+        <button
+          v-if="hasCustomPosition"
+          type="button"
+          data-testid="phrases-reset-pos-btn"
+          title="恢复默认唤起位置（也可双击左上角拖拽手柄）"
+          class="px-1.5 py-0.5 rounded-md text-xs text-neutral-500 hover:text-neutral-800 dark:text-neutral-400 dark:hover:text-neutral-200 hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
+          @mousedown.prevent
+          @click="onResetPosition"
+        >
+          ↺
+        </button>
         <button
           type="button"
           data-testid="phrase-edit-selected-btn"
@@ -803,7 +878,11 @@ onUnmounted(() => {
     </div>
 
     <!-- 底部操作提示栏 -->
-    <div class="px-3 py-1.5 border-t border-black/8 dark:border-white/10 flex items-center justify-between gap-2 text-[10.5px] text-neutral-500">
+    <div
+      data-testid="phrases-statusbar"
+      class="px-3 py-1.5 border-t border-black/8 dark:border-white/10 flex items-center justify-between gap-2 text-[10.5px] text-neutral-500 cursor-grab active:cursor-grabbing"
+      @mousedown="onDragAreaMouseDown"
+    >
       <span class="truncate">
         {{
           !accessibilityTrusted

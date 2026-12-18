@@ -32,9 +32,13 @@ var (
 
 type WindowController interface {
 	HidePopup()
+	StartPopupDrag()
+	ResetPopupPosition()
 	ShowPhrasesPopup()
 	HidePhrasesPopup()
 	TogglePhrasesPopup()
+	StartPhrasesDrag()
+	ResetPhrasesPosition()
 	ShowScratchpadPopup()
 	HideScratchpadPopup()
 	ToggleScratchpadPopup()
@@ -343,6 +347,18 @@ func (b *ClipGearBinding) SetItemCollections(itemID string, collectionIDs []stri
 	return b.svc.SetItemCollections(context.Background(), itemID, collectionIDs)
 }
 
+func (b *ClipGearBinding) StartPopupDrag() {
+	if b.winCtrl != nil {
+		b.winCtrl.StartPopupDrag()
+	}
+}
+
+func (b *ClipGearBinding) ResetPopupPosition() {
+	if b.winCtrl != nil {
+		b.winCtrl.ResetPopupPosition()
+	}
+}
+
 func (b *ClipGearBinding) ShowPhrasesPopup() {
 	if b.winCtrl != nil {
 		b.winCtrl.ShowPhrasesPopup()
@@ -352,6 +368,18 @@ func (b *ClipGearBinding) ShowPhrasesPopup() {
 func (b *ClipGearBinding) HidePhrasesPopup() {
 	if b.winCtrl != nil {
 		b.winCtrl.HidePhrasesPopup()
+	}
+}
+
+func (b *ClipGearBinding) StartPhrasesDrag() {
+	if b.winCtrl != nil {
+		b.winCtrl.StartPhrasesDrag()
+	}
+}
+
+func (b *ClipGearBinding) ResetPhrasesPosition() {
+	if b.winCtrl != nil {
+		b.winCtrl.ResetPhrasesPosition()
 	}
 }
 
@@ -768,10 +796,22 @@ func (b *ClipGearBinding) UpdateConfig(next config.AppConfig) (config.AppConfig,
 		next.SyncUserID = c.SyncUserID
 		next.SyncUsername = c.SyncUsername
 		if popupPosChanged {
+			next.PopupCustomPos = false
+			next.PopupPosX = 0
+			next.PopupPosY = 0
+			next.PhrasesCustomPos = false
+			next.PhrasesPosX = 0
+			next.PhrasesPosY = 0
 			next.ScratchpadCustomPos = false
 			next.ScratchpadPosX = 0
 			next.ScratchpadPosY = 0
 		} else {
+			next.PopupCustomPos = c.PopupCustomPos
+			next.PopupPosX = c.PopupPosX
+			next.PopupPosY = c.PopupPosY
+			next.PhrasesCustomPos = c.PhrasesCustomPos
+			next.PhrasesPosX = c.PhrasesPosX
+			next.PhrasesPosY = c.PhrasesPosY
 			next.ScratchpadCustomPos = c.ScratchpadCustomPos
 			next.ScratchpadPosX = c.ScratchpadPosX
 			next.ScratchpadPosY = c.ScratchpadPosY

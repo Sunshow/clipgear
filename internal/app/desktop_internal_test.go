@@ -759,6 +759,248 @@ func TestDesktopApp_ScratchpadDragPinPositionPersistenceAndScreenClamp(t *testin
 	}
 }
 
+type mockTrayAndCenterOriginPlatform struct {
+	*platform.MockPlatform
+	trayClickCalls int
+}
+
+func (m *mockTrayAndCenterOriginPlatform) ComputePopupOrigin(pos platform.PopupPosition, _, _ int) (int, int, error) {
+	if pos == platform.PositionCenter {
+		return 510, 190, nil
+	}
+	return 1044, 33, nil
+}
+
+func (m *mockTrayAndCenterOriginPlatform) ComputeTrayPopupOrigin(_ bool, _, _ int) (int, int, error) {
+	m.trayClickCalls++
+	return 1409, 33, nil
+}
+
+func TestDesktopApp_PopupAndPhrasesDragPositionPersistenceIndependenceAndReset(t *testing.T) {
+	cfgPath := t.TempDir() + "/config.json"
+	cfgMgr, err := config.NewFileManager(cfgPath)
+	if err != nil {
+		t.Fatalf("NewFileManager() error = %v", err)
+	}
+	mockPlat := &mockTrayAndCenterOriginPlatform{MockPlatform: platform.NewMockPlatform()}
+
+	var (
+		popupX, popupY     int
+		popupVis           bool
+		phrasesX, phrasesY int
+		phrasesVis         bool
+		configChangedCnt   atomic.Int32
+		lastPopupCustom    bool
+		lastPhrasesCustom  bool
+		resetPanels        []string
+		workAreas          = []application.Rect{
+			{X: 0, Y: 25, Width: 1512, Height: 957},
+			{X: 1512, Y: 0, Width: 2560, Height: 1440},
+		}
+	)
+
+	d := &DesktopApp{
+		cfgMgr: cfgMgr,
+		winInt: mockPlat,
+		emitFn: func(eventName string, payload any) {
+			switch eventName {
+			case "config:changed":
+				configChangedCnt.Add(1)
+			case "popup:shown":
+				if m, ok := payload.(map[string]any); ok {
+					lastPopupCustom, _ = m["customPosition"].(bool)
+				}
+			case "phrases:shown":
+				if m, ok := payload.(map[string]any); ok {
+					lastPhrasesCustom, _ = m["customPosition"].(bool)
+				}
+			case "panel:position-reset":
+				if m, ok := payload.(map[string]any); ok {
+					if p, ok := m["panel"].(string); ok {
+						resetPanels = append(resetPanels, p)
+					}
+				}
+			}
+		},
+		setPopupPosFn: func(x, y int) {
+			popupX, popupY = x, y
+		},
+		getPopupPosFn: func() (int, int, bool) {
+			return popupX, popupY, true
+		},
+		isPopupVisFn: func() bool {
+			return popupVis
+		},
+		setPhrasesPosFn: func(x, y int) {
+			phrasesX, phrasesY = x, y
+		},
+		getPhrasesPosFn: func() (int, int, bool) {
+			return phrasesX, phrasesY, true
+		},
+		isPhrasesVisFn: func() bool {
+			return phrasesVis
+		},
+		getScreenWorkAreasFn: func() []application.Rect {
+			return workAreas
+		},
+	}
+	d.setupConfigSync()
+	defer func() {
+		if d.unsubCfg != nil {
+			d.unsubCfg()
+		}
+	}()
+
+	binding := NewClipGearBinding(t.TempDir(), cfgMgr, nil, mockPlat, d, d)
+
+	// 1. 首次唤起剪贴板与快捷短语：均走默认定位，且程序内部 SetPosition 不会误记为自定义位置
+	d.ShowPopup()
+	popupVis = true
+	d.onPopupWindowMoved()
+	if popupX != 1044 || popupY != 33 || lastPopupCustom || cfgMgr.Get().PopupCustomPos {
+		t.Fatalf("initial ShowPopup() pos=(%d,%d) custom=%v, want (1044,33) custom=false", popupX, popupY, lastPopupCustom)
+	}
+
+	// 2. 用户拖动剪贴板到 (280, 160)，随后直接切换呼出快捷短语：
+	//    剪贴板位置在切换隐藏前立即落盘，且快捷短语保持独立默认位置 (1044, 33)
+	popupX, popupY = 280, 160
+	binding.StartPopupDrag()
+	d.onPopupWindowMoved()
+	if mockPlat.StartWindowDragCalls != 1 {
+		t.Fatalf("expected StartWindowDragCalls=1 after StartPopupDrag, got %d", mockPlat.StartWindowDragCalls)
+	}
+
+	d.ShowPhrasesPopup()
+	popupVis = false
+	phrasesVis = true
+	d.onPhrasesWindowMoved()
+	if gotCfg := cfgMgr.Get(); !gotCfg.PopupCustomPos || gotCfg.PopupPosX != 280 || gotCfg.PopupPosY != 160 {
+		t.Fatalf("expected switching to phrases to flush popup custom pos (280,160), got %+v", gotCfg)
+	}
+	if phrasesX != 1044 || phrasesY != 33 || lastPhrasesCustom || cfgMgr.Get().PhrasesCustomPos {
+		t.Fatalf("expected phrases popup to stay at independent default pos (1044,33), got (%d,%d) custom=%v",
+			phrasesX, phrasesY, lastPhrasesCustom)
+	}
+	if configChangedCnt.Load() != 0 {
+		t.Fatalf("expected 0 config:changed events from local popup coordinate save, got %d", configChangedCnt.Load())
+	}
+
+	// 3. 用户拖动快捷短语到副屏 (2100, 240)，随后通过托盘点击唤起剪贴板：
+	//    快捷短语坐标自动落盘；剪贴板即使通过托盘点击唤起也优先记住用户拖动的 (280, 160)
+	phrasesX, phrasesY = 2100, 240
+	binding.StartPhrasesDrag()
+	d.onPhrasesWindowMoved()
+	if mockPlat.StartWindowDragCalls != 2 {
+		t.Fatalf("expected StartWindowDragCalls=2 after StartPhrasesDrag, got %d", mockPlat.StartWindowDragCalls)
+	}
+
+	popupX, popupY = 0, 0
+	trayCallsBefore := mockPlat.trayClickCalls
+	d.togglePopupInternal(true)
+	phrasesVis = false
+	popupVis = true
+	if popupX != 280 || popupY != 160 || !lastPopupCustom {
+		t.Fatalf("tray click ShowPopup with custom pos = (%d,%d) custom=%v, want (280,160) custom=true",
+			popupX, popupY, lastPopupCustom)
+	}
+	if mockPlat.trayClickCalls != trayCallsBefore {
+		t.Fatalf("expected custom popup position to bypass tray origin, trayClickCalls=%d -> %d",
+			trayCallsBefore, mockPlat.trayClickCalls)
+	}
+	if gotCfg := cfgMgr.Get(); !gotCfg.PhrasesCustomPos || gotCfg.PhrasesPosX != 2100 || gotCfg.PhrasesPosY != 240 {
+		t.Fatalf("expected phrases custom pos (2100,240) persisted, got %+v", gotCfg)
+	}
+
+	// 4. 模拟重启新建实例与拔掉副屏：两个面板均从磁盘恢复，副屏上的快捷短语被自动救援回主屏工作区
+	var restartedPopupX, restartedPopupY, restartedPhrasesX, restartedPhrasesY int
+	workAreas = []application.Rect{{X: 0, Y: 25, Width: 1512, Height: 957}}
+	dRestarted := &DesktopApp{
+		cfgMgr: cfgMgr,
+		winInt: mockPlat,
+		emitFn: func(string, any) {},
+		setPopupPosFn: func(x, y int) {
+			restartedPopupX, restartedPopupY = x, y
+		},
+		setPhrasesPosFn: func(x, y int) {
+			restartedPhrasesX, restartedPhrasesY = x, y
+		},
+		getScreenWorkAreasFn: func() []application.Rect {
+			return workAreas
+		},
+	}
+	dRestarted.ShowPopup()
+	dRestarted.ShowPhrasesPopup()
+	wantClampedPhrasesX := 1512 - PhrasesPopupWidth - 8
+	if restartedPopupX != 280 || restartedPopupY != 160 {
+		t.Fatalf("restarted popup pos = (%d,%d), want (280,160)", restartedPopupX, restartedPopupY)
+	}
+	if restartedPhrasesX != wantClampedPhrasesX || restartedPhrasesY != 240 {
+		t.Fatalf("restarted phrases rescued pos = (%d,%d), want (%d,240)", restartedPhrasesX, restartedPhrasesY, wantClampedPhrasesX)
+	}
+
+	// 5. 修改无关设置（如切换深色主题）保留两者自定义位置；单独重置剪贴板不影响快捷短语，且剪贴板恢复托盘点击定位
+	nextCfg := cfgMgr.Get()
+	nextCfg.Theme = "dark"
+	if _, err := binding.UpdateConfig(nextCfg); err != nil {
+		t.Fatalf("UpdateConfig(theme=dark) error = %v", err)
+	}
+	if got := cfgMgr.Get(); !got.PopupCustomPos || !got.PhrasesCustomPos {
+		t.Fatalf("expected UpdateConfig(theme) to preserve both custom positions, got %+v", got)
+	}
+
+	binding.ResetPopupPosition()
+	if popupX != 1044 || popupY != 33 || cfgMgr.Get().PopupCustomPos {
+		t.Fatalf("ResetPopupPosition() pos=(%d,%d) custom=%v, want (1044,33) false",
+			popupX, popupY, cfgMgr.Get().PopupCustomPos)
+	}
+	if !cfgMgr.Get().PhrasesCustomPos {
+		t.Fatal("expected ResetPopupPosition() not to clear PhrasesCustomPos")
+	}
+	d.HidePopup()
+	popupVis = false
+	d.togglePopupInternal(true)
+	if popupX != 1409 || popupY != 33 {
+		t.Fatalf("tray click after ResetPopupPosition() = (%d,%d), want tray origin (1409,33)", popupX, popupY)
+	}
+
+	// 6. 单独重置快捷短语，以及在偏好设置切换全局弹窗唤起位置时联动重置全部自定义坐标
+	binding.ResetPhrasesPosition()
+	if phrasesX != 1044 || phrasesY != 33 || cfgMgr.Get().PhrasesCustomPos {
+		t.Fatalf("ResetPhrasesPosition() pos=(%d,%d) custom=%v, want (1044,33) false",
+			phrasesX, phrasesY, cfgMgr.Get().PhrasesCustomPos)
+	}
+	if len(resetPanels) != 2 || resetPanels[0] != "popup" || resetPanels[1] != "phrases" {
+		t.Fatalf("expected panel:position-reset events [popup phrases], got %v", resetPanels)
+	}
+
+	popupX, popupY = 300, 200
+	binding.StartPopupDrag()
+	d.onPopupWindowMoved()
+	d.HidePopup()
+	phrasesX, phrasesY = 420, 260
+	binding.StartPhrasesDrag()
+	d.onPhrasesWindowMoved()
+	d.HidePhrasesPopup()
+	if !cfgMgr.Get().PopupCustomPos || !cfgMgr.Get().PhrasesCustomPos {
+		t.Fatal("expected both custom positions recorded before PopupPosition switch")
+	}
+
+	centerCfg := cfgMgr.Get()
+	centerCfg.PopupPosition = "center"
+	if _, err := binding.UpdateConfig(centerCfg); err != nil {
+		t.Fatalf("UpdateConfig(popupPosition=center) error = %v", err)
+	}
+	if cfgMgr.Get().PopupCustomPos || cfgMgr.Get().PhrasesCustomPos {
+		t.Fatalf("expected switching PopupPosition in Settings to reset both custom positions, got %+v", cfgMgr.Get())
+	}
+	d.ShowPopup()
+	d.ShowPhrasesPopup()
+	if popupX != 510 || popupY != 190 || phrasesX != 510 || phrasesY != 190 {
+		t.Fatalf("positions after switching to center: popup=(%d,%d) phrases=(%d,%d), want (510,190)",
+			popupX, popupY, phrasesX, phrasesY)
+	}
+}
+
 func TestDesktopApp_PreShowPopupHookAndIdempotentPopupHiddenEvent(t *testing.T) {
 	cfgMgr, err := config.NewFileManager(t.TempDir() + "/config.json")
 	if err != nil {

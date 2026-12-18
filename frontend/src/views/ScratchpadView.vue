@@ -3,6 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import { defaultBackendAPI, type BackendAPI } from '../api/bridge'
 import { useTheme } from '../composables/useTheme'
 import { usePanelAppearance } from '../composables/usePanelAppearance'
+import { useWindowDrag } from '../composables/useWindowDrag'
 import {
   detectHostPlatform,
   isDesktopCtrlPlatform,
@@ -14,7 +15,6 @@ import type { AppConfig, ScratchNote } from '../types/models'
 
 const LAST_NOTE_STORAGE_KEY = 'clipgear:lastScratchNoteId'
 const AUTOSAVE_DEBOUNCE_MS = 320
-const DRAG_THRESHOLD_PX = 2
 
 const props = withDefaults(defineProps<{ api?: BackendAPI }>(), {
   api: () => defaultBackendAPI,
@@ -31,6 +31,7 @@ const draftContent = ref('')
 const isDirty = ref(false)
 const saving = ref(false)
 const pinned = ref(false)
+const hasCustomPosition = ref(false)
 const statusNotice = ref('')
 const errorMessage = ref('')
 
@@ -39,7 +40,6 @@ const titleInputEl = ref<HTMLInputElement | null>(null)
 
 let saveTimer: ReturnType<typeof setTimeout> | null = null
 let noticeTimer: ReturnType<typeof setTimeout> | null = null
-let dragCandidate: { startX: number; startY: number } | null = null
 let loadSeq = 0
 let unmounted = false
 
@@ -323,58 +323,17 @@ function togglePin() {
   void props.api.setScratchpadPinned?.(pinned.value)
 }
 
-function isInteractiveDragExcluded(target: EventTarget | null): boolean {
-  if (!(target instanceof Element)) return false
-  return Boolean(
-    target.closest('button, input, textarea, select, a, [role="button"], [data-no-drag]'),
-  )
-}
-
-function clearDragCandidate() {
-  if (!dragCandidate) return
-  dragCandidate = null
-  window.removeEventListener('mousemove', onWindowDragMouseMove, true)
-  window.removeEventListener('mouseup', onWindowDragMouseUp, true)
-}
-
-function onWindowDragMouseMove(e: MouseEvent) {
-  if (!dragCandidate) return
-  if (typeof e.buttons === 'number' && (e.buttons & 1) === 0) {
-    clearDragCandidate()
-    return
-  }
-  const dx = e.clientX - dragCandidate.startX
-  const dy = e.clientY - dragCandidate.startY
-  if (dx * dx + dy * dy < DRAG_THRESHOLD_PX * DRAG_THRESHOLD_PX) {
-    return
-  }
-  clearDragCandidate()
+const { onDragAreaMouseDown, clearDragCandidate } = useWindowDrag(() => {
+  hasCustomPosition.value = true
   void props.api.startScratchpadDrag?.()
-}
-
-function onWindowDragMouseUp() {
-  clearDragCandidate()
-}
-
-function onDragAreaMouseDown(e: MouseEvent) {
-  if (e.button !== 0 || isInteractiveDragExcluded(e.target)) {
-    return
-  }
-  e.preventDefault()
-  if (e.detail > 1) {
-    clearDragCandidate()
-    return
-  }
-  clearDragCandidate()
-  dragCandidate = { startX: e.clientX, startY: e.clientY }
-  window.addEventListener('mousemove', onWindowDragMouseMove, true)
-  window.addEventListener('mouseup', onWindowDragMouseUp, true)
-}
+})
 
 function onResetPosition() {
   clearDragCandidate()
   if (!props.api.resetScratchpadPosition) return
   void props.api.resetScratchpadPosition().then(() => {
+    if (unmounted) return
+    hasCustomPosition.value = false
     flashNotice('已恢复默认位置')
   })
 }
@@ -464,13 +423,28 @@ onMounted(async () => {
   window.addEventListener('keydown', onKeyDown)
   unsubs.push(
     props.api.onEvent('config:changed', (nextCfg: AppConfig) => {
-      if (nextCfg) config.value = nextCfg
+      if (nextCfg) {
+        config.value = nextCfg
+        if (typeof nextCfg.scratchpadCustomPos === 'boolean') {
+          hasCustomPosition.value = nextCfg.scratchpadCustomPos
+        }
+      }
+    }),
+  )
+  unsubs.push(
+    props.api.onEvent('panel:position-reset', (payload: any) => {
+      if (payload?.panel === 'scratchpad') {
+        hasCustomPosition.value = false
+      }
     }),
   )
   unsubs.push(
     props.api.onEvent('scratchpad:shown', (payload: any) => {
       if (payload && typeof payload.pinned === 'boolean') {
         pinned.value = payload.pinned
+      }
+      if (payload && typeof payload.customPosition === 'boolean') {
+        hasCustomPosition.value = payload.customPosition
       }
       void loadNotes(true).then(() => {
         void nextTick(() => editorEl.value?.focus())
@@ -494,6 +468,9 @@ onMounted(async () => {
 
   try {
     config.value = await props.api.getConfig()
+    if (typeof config.value?.scratchpadCustomPos === 'boolean') {
+      hasCustomPosition.value = config.value.scratchpadCustomPos
+    }
   } catch {
     // 忽略配置读取异常
   }
@@ -577,6 +554,16 @@ onUnmounted(() => {
       </div>
 
       <div class="flex items-center gap-1 shrink-0">
+        <button
+          v-if="hasCustomPosition"
+          type="button"
+          data-testid="scratchpad-reset-pos-btn"
+          title="恢复默认唤起位置（也可双击左上角拖拽手柄）"
+          class="px-1.5 py-1 rounded-lg text-xs text-neutral-500 hover:text-neutral-800 dark:text-neutral-400 dark:hover:text-neutral-200 hover:bg-black/5 dark:hover:bg-white/10 transition-colors cursor-pointer"
+          @click="onResetPosition"
+        >
+          ↺
+        </button>
         <button
           type="button"
           data-testid="scratchpad-pin-btn"

@@ -4,6 +4,7 @@ import { defaultBackendAPI, type BackendAPI } from '../api/bridge'
 import { useClipboardPopup } from '../composables/useClipboardPopup'
 import { usePanelAppearance } from '../composables/usePanelAppearance'
 import { useTheme } from '../composables/useTheme'
+import { useWindowDrag } from '../composables/useWindowDrag'
 import SearchBar from '../components/SearchBar.vue'
 import FilterTabs from '../components/FilterTabs.vue'
 import VirtualClipList from '../components/VirtualClipList.vue'
@@ -57,8 +58,11 @@ const noteModalInputEl = ref<HTMLInputElement | null>(null)
 const syncStatus = ref<SyncStatus | null>(null)
 const updateStatus = ref<UpdateStatus | null>(null)
 const keepAwakeStatus = ref<KeepAwakeStatus>({ active: false, mode: 'display' })
+const hasCustomPosition = ref(false)
+const statusNotice = ref('')
 
 let toastTimer: ReturnType<typeof setTimeout> | null = null
+let statusNoticeTimer: ReturnType<typeof setTimeout> | null = null
 let syncStatusSeq = 0
 let updateStatusSeq = 0
 let keepAwakeSeq = 0
@@ -226,6 +230,40 @@ function showToast(msg: string) {
       state.toastMessage.value = ''
     }, 3500)
   }
+}
+
+function flashStatusNotice(msg: string) {
+  if (unmounted) return
+  if (statusNoticeTimer) {
+    clearTimeout(statusNoticeTimer)
+    statusNoticeTimer = null
+  }
+  statusNotice.value = msg
+  if (msg) {
+    statusNoticeTimer = setTimeout(() => {
+      statusNoticeTimer = null
+      statusNotice.value = ''
+    }, 1800)
+  }
+}
+
+const { onDragAreaMouseDown, clearDragCandidate } = useWindowDrag(() => {
+  closeContextMenu()
+  hasCustomPosition.value = true
+  void props.api.startPopupDrag?.()
+})
+
+function onResetPosition() {
+  clearDragCandidate()
+  if (!props.api.resetPopupPosition) return
+  void props.api
+    .resetPopupPosition()
+    .then(() => {
+      if (unmounted) return
+      hasCustomPosition.value = false
+      flashStatusNotice('已恢复默认位置')
+    })
+    .catch(reportError)
 }
 
 function reportError(err: unknown) {
@@ -1062,6 +1100,7 @@ onMounted(async () => {
     }),
     props.api.onEvent('popup:hidden', () => {
       if (unmounted) return
+      clearDragCandidate()
       closeContextMenu()
       savePhraseModal.value = null
       noteModal.value = null
@@ -1069,9 +1108,13 @@ onMounted(async () => {
     }),
     props.api.onEvent('popup:shown', (data: any) => {
       if (unmounted) return
+      clearDragCandidate()
       closeContextMenu()
       savePhraseModal.value = null
       noteModal.value = null
+      if (typeof data?.customPosition === 'boolean') {
+        hasCustomPosition.value = data.customPosition
+      }
       state.handlePopupShown(data)
       if (state.keyword.value === '') {
         searchBarRef.value?.blur()
@@ -1098,12 +1141,21 @@ onMounted(async () => {
     props.api.onEvent('config:changed', (cfg: any) => {
       if (unmounted) return
       state.config.value = cfg
+      if (cfg && typeof cfg.popupCustomPos === 'boolean') {
+        hasCustomPosition.value = cfg.popupCustomPos
+      }
       if (cfg && !cfg.keepAwakeEnabled && keepAwakeStatus.value.active) {
         ++keepAwakeSeq
         keepAwakeStatus.value = {
           active: false,
           mode: cfg.keepAwakeMode === 'system' ? 'system' : 'display',
         }
+      }
+    }),
+    props.api.onEvent('panel:position-reset', (payload: any) => {
+      if (unmounted) return
+      if (payload?.panel === 'popup') {
+        hasCustomPosition.value = false
       }
     }),
     props.api.onEvent('app:toast', (t: any) => {
@@ -1120,6 +1172,9 @@ onMounted(async () => {
     const cfg = await props.api.getConfig()
     if (unmounted) return
     state.config.value = cfg
+    if (typeof cfg?.popupCustomPos === 'boolean') {
+      hasCustomPosition.value = cfg.popupCustomPos
+    }
 
     const trusted = await props.api.getAccessibilityStatus()
     if (unmounted) return
@@ -1137,12 +1192,17 @@ onMounted(async () => {
 
 onUnmounted(() => {
   unmounted = true
+  clearDragCandidate()
   window.removeEventListener('keydown', onGlobalKeyDown)
   window.removeEventListener('click', closeContextMenu)
   closeContextMenu()
   if (toastTimer) {
     clearTimeout(toastTimer)
     toastTimer = null
+  }
+  if (statusNoticeTimer) {
+    clearTimeout(statusNoticeTimer)
+    statusNoticeTimer = null
   }
   unsubs.forEach((fn) => fn())
 })
@@ -1176,6 +1236,8 @@ onUnmounted(() => {
       @start-color-picker="onStartColorPicker"
       @toggle-keep-awake="onToggleKeepAwake"
       @open-settings="onOpenSettings"
+      @drag-mouse-down="onDragAreaMouseDown"
+      @reset-position="onResetPosition"
     />
 
     <FilterTabs
@@ -1234,7 +1296,11 @@ onUnmounted(() => {
       {{ state.toastMessage.value }}
     </div>
 
-    <div class="px-3 py-1.5 border-t border-black/8 dark:border-white/10 flex items-center justify-between gap-2 text-[11px] text-neutral-500">
+    <div
+      data-testid="popup-statusbar"
+      class="px-3 py-1.5 border-t border-black/8 dark:border-white/10 flex items-center justify-between gap-2 text-[11px] text-neutral-500 select-none cursor-grab active:cursor-grabbing"
+      @mousedown="onDragAreaMouseDown"
+    >
       <div class="flex items-center gap-1.5 min-w-0">
         <span class="shrink-0">{{ statusCountLabel }}</span>
         <template v-if="state.selectedCount.value > 1">
@@ -1331,6 +1397,25 @@ onUnmounted(() => {
         </button>
       </div>
       <div class="flex items-center gap-2 shrink-0">
+        <span
+          v-if="statusNotice"
+          data-testid="popup-position-notice"
+          class="text-emerald-600 dark:text-emerald-400 font-medium shrink-0"
+        >
+          {{ statusNotice }}
+        </span>
+        <button
+          v-if="hasCustomPosition"
+          type="button"
+          data-testid="popup-reset-pos-btn"
+          title="恢复默认唤起位置（也可双击左上角拖拽手柄）"
+          class="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md text-neutral-500 hover:text-neutral-800 dark:text-neutral-400 dark:hover:text-neutral-200 hover:bg-black/5 dark:hover:bg-white/10 transition-colors cursor-pointer"
+          @mousedown.prevent
+          @click="onResetPosition"
+        >
+          <span>↺</span>
+          <span>默认位置</span>
+        </button>
         <button
           v-if="popupUpdateLabel"
           type="button"
