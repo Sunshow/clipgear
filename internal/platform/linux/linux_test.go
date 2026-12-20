@@ -3,6 +3,7 @@
 package linux_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
@@ -625,6 +626,7 @@ Exec=ghostty
 
 	adapter := linuxplat.NewAdapter(
 		linuxplat.WithHyprlandSocketPath(hypr.sockPath),
+		linuxplat.WithDBusSessionAddress("unix:path="+filepath.Join(t.TempDir(), "no-host-dbus.sock")),
 		linuxplat.WithDisableWaylandDataControl(true),
 		linuxplat.WithDesktopSearchDirs([]string{appDir}, []string{iconBase}),
 		linuxplat.WithExecutablePath("/usr/local/bin/clipgear"),
@@ -814,9 +816,9 @@ Exec=ghostty
 	})
 	hypr.mu.Unlock()
 
-	const fakePhrasesPtr = uintptr(0x9988)
-	_ = adapter.ConfigureFloatingPanelNamed(fakePhrasesPtr, "ClipGear Quick Phrases", 1488, 44, 420, 500)
-	adapter.FocusFloatingPanel(fakePhrasesPtr)
+	// Pass nativeWindowPtr=0 in headless CGO tests so we don't dereference a non-GTK pointer in C.
+	_ = adapter.ConfigureFloatingPanelNamed(0, "ClipGear Quick Phrases", 1488, 44, 420, 500)
+	adapter.FocusFloatingPanel(0)
 
 	time.Sleep(35 * time.Millisecond)
 	hypr.mu.Lock()
@@ -1084,26 +1086,37 @@ func TestXDGGlobalShortcutsPortal_DBusEndToEnd(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(shortDir) })
 	sockPath := filepath.Join(shortDir, "bus.sock")
-
-	addrR, addrW, err := os.Pipe()
-	if err != nil {
-		t.Fatalf("os.Pipe: %v", err)
+	confPath := filepath.Join(shortDir, "bus.conf")
+	busConf := `<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <listen>unix:path=` + sockPath + `</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>`
+	if err := os.WriteFile(confPath, []byte(busConf), 0o600); err != nil {
+		t.Fatalf("WriteFile bus.conf: %v", err)
 	}
+
 	cmd := exec.Command(
 		dbusDaemonPath,
-		"--session",
+		"--config-file="+confPath,
 		"--nofork",
 		"--nopidfile",
-		"--address=unix:path="+sockPath,
-		"--print-address=3",
+		"--print-address",
 	)
-	cmd.ExtraFiles = []*os.File{addrW}
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatalf("StdoutPipe: %v", err)
+	}
 	if err := cmd.Start(); err != nil {
-		_ = addrR.Close()
-		_ = addrW.Close()
 		t.Fatalf("start dbus-daemon: %v", err)
 	}
-	_ = addrW.Close()
 	t.Cleanup(func() {
 		if cmd.Process != nil {
 			_ = cmd.Process.Kill()
@@ -1111,12 +1124,26 @@ func TestXDGGlobalShortcutsPortal_DBusEndToEnd(t *testing.T) {
 		}
 	})
 
-	addrBytes, err := io.ReadAll(io.LimitReader(addrR, 256))
-	_ = addrR.Close()
-	if err != nil {
-		t.Fatalf("read dbus address: %v", err)
+	type addrResult struct {
+		line string
+		err  error
 	}
-	busAddr := strings.TrimSpace(strings.Split(string(addrBytes), "\n")[0])
+	addrCh := make(chan addrResult, 1)
+	go func() {
+		line, rErr := bufio.NewReader(stdoutPipe).ReadString('\n')
+		addrCh <- addrResult{line: line, err: rErr}
+	}()
+
+	var busAddr string
+	select {
+	case res := <-addrCh:
+		if res.err != nil {
+			t.Fatalf("read dbus address: %v", res.err)
+		}
+		busAddr = strings.TrimSpace(res.line)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for dbus-daemon --print-address")
+	}
 	if busAddr == "" {
 		t.Fatal("empty dbus-daemon address")
 	}

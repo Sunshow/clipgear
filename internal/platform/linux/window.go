@@ -57,9 +57,7 @@ func (a *Adapter) ConfigureFloatingPanel(nativeWindowPtr uintptr) error {
 	prev.Seq++
 	title = prev.Title
 	w, h = prev.W, prev.H
-	if nativeWindowPtr != 0 {
-		a.panelSpecs[nativeWindowPtr] = prev
-	}
+	a.panelSpecs[nativeWindowPtr] = prev
 	a.focusMu.Unlock()
 
 	if nativeWindowPtr != 0 {
@@ -86,9 +84,7 @@ func (a *Adapter) ConfigureFloatingPanelNamed(nativeWindowPtr uintptr, title str
 		H:      h,
 		Seq:    prev.Seq + 1,
 	}
-	if nativeWindowPtr != 0 {
-		a.panelSpecs[nativeWindowPtr] = spec
-	}
+	a.panelSpecs[nativeWindowPtr] = spec
 	a.focusMu.Unlock()
 
 	if nativeWindowPtr != 0 {
@@ -111,9 +107,7 @@ func (a *Adapter) FocusFloatingPanel(nativeWindowPtr uintptr) {
 		a.nextPanelPos = false
 	}
 	spec.Seq++
-	if nativeWindowPtr != 0 {
-		a.panelSpecs[nativeWindowPtr] = spec
-	}
+	a.panelSpecs[nativeWindowPtr] = spec
 	a.focusMu.Unlock()
 
 	if a.hypr == nil || !a.hypr.Available() {
@@ -134,17 +128,15 @@ func (a *Adapter) focusFloatingPanelAsync(nativeWindowPtr uintptr, spec floating
 
 	var target *hyprWindow
 	for {
-		if nativeWindowPtr != 0 {
-			a.focusMu.Lock()
-			curSeq := a.panelSpecs[nativeWindowPtr].Seq
-			a.focusMu.Unlock()
-			if curSeq != spec.Seq {
+		a.focusMu.Lock()
+		curSeq := a.panelSpecs[nativeWindowPtr].Seq
+		a.focusMu.Unlock()
+		if curSeq != spec.Seq {
+			return
+		}
+		if nativeWindowPtr != 0 && time.Since(startedAt) > 120*time.Millisecond {
+			if vis, supported := checkNativeGTKWindowVisible(nativeWindowPtr); supported && !vis {
 				return
-			}
-			if time.Since(startedAt) > 120*time.Millisecond {
-				if vis, supported := checkNativeGTKWindowVisible(nativeWindowPtr); supported && !vis {
-					return
-				}
 			}
 		}
 
