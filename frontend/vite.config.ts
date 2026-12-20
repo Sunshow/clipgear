@@ -4,7 +4,7 @@ import tailwindcss from '@tailwindcss/vite'
 
 export default defineConfig({
   define: {
-    __APP_VERSION__: JSON.stringify(process.env.VITE_APP_VERSION || '0.8.3'),
+    __APP_VERSION__: JSON.stringify(process.env.VITE_APP_VERSION || '0.8.4'),
   },
   plugins: [vue(), tailwindcss()],
   test: {

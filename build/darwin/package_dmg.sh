@@ -2,7 +2,7 @@
 set -euo pipefail
 
 RAW_ARCH="${1:-}"
-RAW_VERSION="${2:-0.8.3}"
+RAW_VERSION="${2:-0.8.4}"
 ICON_PATH="${3:-}"
 
 _CLI_IDENTITY="${CODESIGN_IDENTITY:-}"
