@@ -5,9 +5,17 @@
 @layer base {
   :root {
     color-scheme: light;
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
   }
   :root.dark {
     color-scheme: dark;
+  }
+
+  body {
+    touch-action: manipulation;
+    overscroll-behavior: none;
+    -webkit-touch-callout: none;
   }
 
   input[type="checkbox"],
@@ -69,6 +77,19 @@ select:disabled {
 ::-webkit-scrollbar-thumb {
   background: rgba(134, 134, 139, 0.35);
   border-radius: 9999px;
+}
+@media (pointer: coarse) {
+  ::-webkit-scrollbar {
+    width: 7px;
+    height: 7px;
+  }
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  scrollbar-width: none;
 }
 
 .cg-panel-root {

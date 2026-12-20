@@ -247,11 +247,22 @@ function flashStatusNotice(msg: string) {
   }
 }
 
-const { onDragAreaMouseDown, clearDragCandidate } = useWindowDrag(() => {
-  closeContextMenu()
-  hasCustomPosition.value = true
-  void props.api.startPopupDrag?.()
-})
+const {
+  onDragAreaMouseDown,
+  onDragAreaTouchStart,
+  onDragHandleDblClick,
+  onDragHandleTouchStart,
+  onDragHandleTouchEnd,
+  onDragHandleTouchCancel,
+  clearDragCandidate,
+} = useWindowDrag(
+  () => {
+    closeContextMenu()
+    hasCustomPosition.value = true
+    void props.api.startPopupDrag?.()
+  },
+  () => onResetPosition(),
+)
 
 function onResetPosition() {
   clearDragCandidate()
@@ -1237,7 +1248,11 @@ onUnmounted(() => {
       @toggle-keep-awake="onToggleKeepAwake"
       @open-settings="onOpenSettings"
       @drag-mouse-down="onDragAreaMouseDown"
-      @reset-position="onResetPosition"
+      @drag-touch-start="onDragAreaTouchStart"
+      @handle-touch-start="onDragHandleTouchStart"
+      @handle-touch-end="onDragHandleTouchEnd"
+      @handle-touch-cancel="onDragHandleTouchCancel"
+      @reset-position="onDragHandleDblClick"
     />
 
     <FilterTabs
@@ -1300,6 +1315,7 @@ onUnmounted(() => {
       data-testid="popup-statusbar"
       class="px-3 py-1.5 border-t border-black/8 dark:border-white/10 flex items-center justify-between gap-2 text-[11px] text-neutral-500 select-none cursor-grab active:cursor-grabbing"
       @mousedown="onDragAreaMouseDown"
+      @touchstart="onDragAreaTouchStart"
     >
       <div class="flex items-center gap-1.5 min-w-0">
         <span class="shrink-0">{{ statusCountLabel }}</span>
@@ -1441,9 +1457,14 @@ onUnmounted(() => {
     <!-- 右键操作菜单 -->
     <div
       v-if="contextMenu"
-      class="fixed z-40 w-48 py-1 rounded-xl shadow-xl border border-black/10 dark:border-white/15 bg-white dark:bg-neutral-800 text-xs"
-      :style="{ left: `${Math.min(contextMenu.x, 224)}px`, top: `${Math.min(contextMenu.y, 500)}px` }"
+      data-testid="popup-context-menu"
+      class="fixed z-40 w-48 max-h-[75vh] overflow-y-auto py-1 rounded-xl shadow-xl border border-black/10 dark:border-white/15 bg-white dark:bg-neutral-800 text-xs"
+      :style="{
+        left: `${Math.max(8, Math.min(contextMenu.x, 224))}px`,
+        top: `${Math.max(8, Math.min(contextMenu.y, 440))}px`,
+      }"
       @click.stop
+      @touchstart.stop
     >
       <template v-if="state.selectedCount.value > 1 && state.isItemSelected(contextMenu.item.id)">
         <button
@@ -1643,6 +1664,7 @@ onUnmounted(() => {
       :detail="state.previewDetail.value"
       :editing="state.isEditingPreview.value"
       @close="onClosePreview"
+      @paste="pasteFromPreview"
       @start-edit="state.isEditingPreview.value = true"
       @cancel-edit="state.isEditingPreview.value = false"
       @save-edit="onSaveEdit"

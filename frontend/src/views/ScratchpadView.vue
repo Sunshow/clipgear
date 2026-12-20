@@ -323,10 +323,21 @@ function togglePin() {
   void props.api.setScratchpadPinned?.(pinned.value)
 }
 
-const { onDragAreaMouseDown, clearDragCandidate } = useWindowDrag(() => {
-  hasCustomPosition.value = true
-  void props.api.startScratchpadDrag?.()
-})
+const {
+  onDragAreaMouseDown,
+  onDragAreaTouchStart,
+  onDragHandleDblClick,
+  onDragHandleTouchStart,
+  onDragHandleTouchEnd,
+  onDragHandleTouchCancel,
+  clearDragCandidate,
+} = useWindowDrag(
+  () => {
+    hasCustomPosition.value = true
+    void props.api.startScratchpadDrag?.()
+  },
+  () => onResetPosition(),
+)
 
 function onResetPosition() {
   clearDragCandidate()
@@ -507,13 +518,17 @@ onUnmounted(() => {
       data-testid="scratchpad-titlebar"
       class="flex items-center justify-between gap-1.5 px-2.5 pt-2 pb-1.5 border-b border-black/8 dark:border-white/10 select-none cursor-grab active:cursor-grabbing"
       @mousedown="onDragAreaMouseDown"
+      @touchstart="onDragAreaTouchStart"
     >
       <div class="flex items-center gap-1 min-w-0 flex-1 overflow-x-auto no-scrollbar">
         <div
           data-testid="scratchpad-drag-handle"
           title="按住拖动浮窗（双击恢复默认位置）"
           class="flex items-center justify-center px-1 py-1 rounded text-neutral-400 hover:text-neutral-600 dark:text-neutral-500 dark:hover:text-neutral-300 shrink-0 cursor-grab active:cursor-grabbing"
-          @dblclick.stop="onResetPosition"
+          @dblclick.stop="onDragHandleDblClick"
+          @touchstart="onDragHandleTouchStart"
+          @touchend="onDragHandleTouchEnd"
+          @touchcancel="onDragHandleTouchCancel"
         >
           <svg class="w-3 h-3" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
             <circle cx="4" cy="2.5" r="1" />
@@ -695,6 +710,7 @@ onUnmounted(() => {
       data-testid="scratchpad-statusbar"
       class="px-3 py-1.5 border-t border-black/8 dark:border-white/10 flex items-center justify-between text-[11px] text-neutral-500 dark:text-neutral-400 select-none cursor-grab active:cursor-grabbing"
       @mousedown="onDragAreaMouseDown"
+      @touchstart="onDragAreaTouchStart"
     >
       <span data-testid="scratchpad-stats">{{ charCount }} 字符 · {{ lineCount }} 行</span>
       <span

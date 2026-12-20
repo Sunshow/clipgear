@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { defaultBackendAPI, type BackendAPI } from '../api/bridge'
+import { findTouchById, getFirstTouch } from '../composables/useTouchGestures'
 import type { ColorFormat, ColorPickerSessionInfo, ColorSample } from '../types/models'
 
 const props = withDefaults(defineProps<{ api?: BackendAPI }>(), {
@@ -9,6 +10,9 @@ const props = withDefaults(defineProps<{ api?: BackendAPI }>(), {
 
 const GRID_RADIUS = 5
 const GRID_SIZE = GRID_RADIUS * 2 + 1 // 11x11
+const TOUCH_DRAG_TOLERANCE_PX = 10
+const TOUCH_DOUBLE_TAP_MS = 320
+const TOUCH_DOUBLE_TAP_DIST_PX = 22
 
 const rootEl = ref<HTMLElement | null>(null)
 const imgEl = ref<HTMLImageElement | null>(null)
@@ -19,18 +23,29 @@ const clientPos = ref<{ x: number; y: number }>({ x: 160, y: 160 })
 const currentSample = ref<ColorSample | null>(null)
 const gridColors = ref<string[]>([])
 const submitting = ref(false)
+const touchMode = ref(false)
 
 let offscreenCanvas: HTMLCanvasElement | null = null
 let offscreenCtx: CanvasRenderingContext2D | null = null
+let activeTouchId: number | null = null
+let touchStartClient: { x: number; y: number } | null = null
+let touchDragged = false
+let lastTouchAt = 0
+let lastCanvasTap: { x: number; y: number; at: number } | null = null
 let sampleSeq = 0
 let unmounted = false
+
+function isRecentTouch(): boolean {
+  return lastTouchAt > 0 && Date.now() - lastTouchAt < 500
+}
 
 function clamp(val: number, minVal: number, maxVal: number): number {
   return Math.max(minVal, Math.min(maxVal, val))
 }
 
 function rgbToHex(r: number, g: number, b: number): string {
-  const toHex = (n: number) => clamp(Math.round(n), 0, 255).toString(16).padStart(2, '0').toUpperCase()
+  const toHex = (n: number) =>
+    clamp(Math.round(n), 0, 255).toString(16).padStart(2, '0').toUpperCase()
   return `#${toHex(r)}${toHex(g)}${toHex(b)}`
 }
 
@@ -85,9 +100,9 @@ const displayColorValue = computed(() => {
 const hudStyle = computed(() => {
   const vw = rootEl.value?.clientWidth || window.innerWidth || 800
   const vh = rootEl.value?.clientHeight || window.innerHeight || 600
-  const hudW = 224
-  const hudH = gridColors.value.length > 0 ? 236 : 112
-  const offset = 20
+  const hudW = 232
+  const hudH = gridColors.value.length > 0 ? 268 : 140
+  const offset = touchMode.value ? 36 : 20
 
   let left = clientPos.value.x + offset
   let top = clientPos.value.y + offset
@@ -102,6 +117,11 @@ const hudStyle = computed(() => {
     top: `${Math.round(top)}px`,
   }
 })
+
+const reticleStyle = computed(() => ({
+  left: `${Math.round(clientPos.value.x)}px`,
+  top: `${Math.round(clientPos.value.y)}px`,
+}))
 
 function clientToImagePoint(clientX: number, clientY: number): { x: number; y: number } {
   const sess = session.value
@@ -118,8 +138,16 @@ function clientToImagePoint(clientX: number, clientY: number): { x: number; y: n
     (rect && rect.height > 0 ? rect.height : window.innerHeight) || sess.pixelHeight,
   )
   return {
-    x: clamp(Math.floor(((clientX - left) / vw) * sess.pixelWidth), 0, Math.max(0, sess.pixelWidth - 1)),
-    y: clamp(Math.floor(((clientY - top) / vh) * sess.pixelHeight), 0, Math.max(0, sess.pixelHeight - 1)),
+    x: clamp(
+      Math.floor(((clientX - left) / vw) * sess.pixelWidth),
+      0,
+      Math.max(0, sess.pixelWidth - 1),
+    ),
+    y: clamp(
+      Math.floor(((clientY - top) / vh) * sess.pixelHeight),
+      0,
+      Math.max(0, sess.pixelHeight - 1),
+    ),
   }
 }
 
@@ -237,6 +265,11 @@ function applySession(next: ColorPickerSessionInfo | null) {
   ++sampleSeq
   offscreenCanvas = null
   offscreenCtx = null
+  activeTouchId = null
+  touchStartClient = null
+  touchDragged = false
+  lastCanvasTap = null
+  touchMode.value = false
   gridColors.value = []
   submitting.value = false
   session.value = next
@@ -244,8 +277,7 @@ function applySession(next: ColorPickerSessionInfo | null) {
     currentSample.value = null
     return
   }
-  activeFormat.value =
-    next.format === 'rgb' || next.format === 'hsl' ? next.format : 'hex'
+  activeFormat.value = next.format === 'rgb' || next.format === 'hsl' ? next.format : 'hex'
   const initX = Math.floor(Math.max(0, next.pixelWidth - 1) / 2)
   const initY = Math.floor(Math.max(0, next.pixelHeight - 1) / 2)
   pointerPos.value = { x: initX, y: initY }
@@ -253,11 +285,107 @@ function applySession(next: ColorPickerSessionInfo | null) {
   void refreshSampleAt(initX, initY)
 }
 
-function onMouseMove(e: MouseEvent) {
+function sampleAtClient(clientX: number, clientY: number) {
   if (!session.value || submitting.value) return
-  clientPos.value = { x: e.clientX, y: e.clientY }
-  const pt = clientToImagePoint(e.clientX, e.clientY)
+  clientPos.value = { x: clientX, y: clientY }
+  const pt = clientToImagePoint(clientX, clientY)
   void refreshSampleAt(pt.x, pt.y)
+}
+
+function onMouseMove(e: MouseEvent) {
+  if (isRecentTouch()) return
+  touchMode.value = false
+  sampleAtClient(e.clientX, e.clientY)
+}
+
+function onOverlayClick() {
+  if (isRecentTouch()) return
+  void confirmPick()
+}
+
+function onOverlayTouchStart(e: TouchEvent) {
+  lastTouchAt = Date.now()
+  if (!e.touches || e.touches.length !== 1 || !session.value || submitting.value) return
+  const t = getFirstTouch(e.touches)
+  if (!t) return
+  if (e.cancelable) {
+    e.preventDefault()
+  }
+  touchMode.value = true
+  activeTouchId = t.identifier
+  touchStartClient = { x: t.clientX, y: t.clientY }
+  touchDragged = false
+  sampleAtClient(t.clientX, t.clientY)
+}
+
+function onWindowTouchMove(e: TouchEvent) {
+  lastTouchAt = Date.now()
+  if (activeTouchId === null) return
+  const t = findTouchById(e.touches, activeTouchId)
+  if (!t) return
+  if (e.cancelable) {
+    e.preventDefault()
+  }
+  if (touchStartClient && !touchDragged) {
+    const dx = t.clientX - touchStartClient.x
+    const dy = t.clientY - touchStartClient.y
+    if (dx * dx + dy * dy > TOUCH_DRAG_TOLERANCE_PX * TOUCH_DRAG_TOLERANCE_PX) {
+      touchDragged = true
+      lastCanvasTap = null
+    }
+  }
+  sampleAtClient(t.clientX, t.clientY)
+}
+
+function onWindowTouchEnd(e: TouchEvent) {
+  lastTouchAt = Date.now()
+  if (activeTouchId === null) return
+  const t = findTouchById(e.changedTouches, activeTouchId)
+  if (!t) return
+  activeTouchId = null
+  if (e.cancelable) {
+    e.preventDefault()
+  }
+  sampleAtClient(t.clientX, t.clientY)
+
+  if (!touchDragged) {
+    const now = Date.now()
+    if (
+      lastCanvasTap &&
+      now - lastCanvasTap.at <= TOUCH_DOUBLE_TAP_MS &&
+      (t.clientX - lastCanvasTap.x) * (t.clientX - lastCanvasTap.x) +
+        (t.clientY - lastCanvasTap.y) * (t.clientY - lastCanvasTap.y) <=
+        TOUCH_DOUBLE_TAP_DIST_PX * TOUCH_DOUBLE_TAP_DIST_PX
+    ) {
+      lastCanvasTap = null
+      void confirmPick()
+      return
+    }
+    lastCanvasTap = { x: t.clientX, y: t.clientY, at: now }
+  }
+  touchStartClient = null
+  touchDragged = false
+}
+
+function onWindowTouchCancel() {
+  lastTouchAt = Date.now()
+  activeTouchId = null
+  touchStartClient = null
+  touchDragged = false
+}
+
+function nudgeByLoupeCell(idx: number) {
+  const sess = session.value
+  if (!sess || submitting.value) return
+  const gx = idx % GRID_SIZE
+  const gy = Math.floor(idx / GRID_SIZE)
+  const dx = gx - GRID_RADIUS
+  const dy = gy - GRID_RADIUS
+  if (dx === 0 && dy === 0) return
+  const nx = clamp(pointerPos.value.x + dx, 0, Math.max(0, sess.pixelWidth - 1))
+  const ny = clamp(pointerPos.value.y + dy, 0, Math.max(0, sess.pixelHeight - 1))
+  clientPos.value = imageToClientPoint(nx, ny)
+  void refreshSampleAt(nx, ny)
 }
 
 function setFormat(fmt: ColorFormat) {
@@ -293,6 +421,12 @@ function cancelPick() {
   const sid = session.value?.sessionId ?? ''
   applySession(null)
   void props.api.cancelColorPicker?.(sid)
+}
+
+function onContextMenu(e: MouseEvent) {
+  e.preventDefault()
+  if (isRecentTouch()) return
+  cancelPick()
 }
 
 function onKeyDown(e: KeyboardEvent) {
@@ -363,6 +497,9 @@ const unsubs: Array<() => void> = []
 
 onMounted(async () => {
   window.addEventListener('keydown', onKeyDown)
+  window.addEventListener('touchmove', onWindowTouchMove, { passive: false })
+  window.addEventListener('touchend', onWindowTouchEnd, { passive: false })
+  window.addEventListener('touchcancel', onWindowTouchCancel)
   unsubs.push(
     props.api.onEvent('colorpicker:session', (data: ColorPickerSessionInfo) => {
       if (data && data.sessionId) {
@@ -390,6 +527,9 @@ onMounted(async () => {
 onUnmounted(() => {
   unmounted = true
   window.removeEventListener('keydown', onKeyDown)
+  window.removeEventListener('touchmove', onWindowTouchMove)
+  window.removeEventListener('touchend', onWindowTouchEnd)
+  window.removeEventListener('touchcancel', onWindowTouchCancel)
   unsubs.forEach((fn) => fn())
 })
 </script>
@@ -398,10 +538,11 @@ onUnmounted(() => {
   <div
     ref="rootEl"
     data-testid="color-picker-overlay"
-    class="relative w-screen h-screen overflow-hidden select-none cursor-crosshair bg-black"
+    class="relative w-screen h-screen overflow-hidden select-none touch-none cursor-crosshair bg-black"
     @mousemove="onMouseMove"
-    @click="confirmPick"
-    @contextmenu.prevent="cancelPick"
+    @click="onOverlayClick"
+    @touchstart="onOverlayTouchStart"
+    @contextmenu="onContextMenu"
   >
     <img
       v-if="session"
@@ -414,12 +555,27 @@ onUnmounted(() => {
       @load="onDisplayLoaded"
     />
 
+    <!-- 触控模式下的精准采样准星 -->
+    <div
+      v-if="session && touchMode"
+      data-testid="color-picker-reticle"
+      class="fixed z-20 w-6 h-6 -translate-x-1/2 -translate-y-1/2 pointer-events-none flex items-center justify-center"
+      :style="reticleStyle"
+    >
+      <div class="w-5 h-5 rounded-full border-2 border-white shadow-[0_0_0_1px_rgba(0,0,0,0.75)]" />
+      <div class="absolute w-1 h-1 rounded-full bg-white shadow-[0_0_0_1px_rgba(0,0,0,0.85)]" />
+    </div>
+
     <!-- 放大镜与颜色读数浮窗 -->
     <div
       v-if="session"
       data-testid="color-picker-hud"
-      class="fixed z-30 w-56 p-2.5 rounded-xl shadow-2xl border border-white/20 bg-neutral-900/92 backdrop-blur-md text-white text-xs space-y-2"
+      class="fixed z-30 w-58 p-2.5 rounded-xl shadow-2xl border border-white/20 bg-neutral-900/92 backdrop-blur-md text-white text-xs space-y-2 cursor-default touch-manipulation"
       :style="hudStyle"
+      @mousedown.stop
+      @touchstart.stop
+      @pointerdown.stop
+      @click.stop
     >
       <div
         v-if="gridColors.length === GRID_SIZE * GRID_SIZE"
@@ -434,13 +590,15 @@ onUnmounted(() => {
         <div
           v-for="(hex, idx) in gridColors"
           :key="idx"
-          class="border-[0.5px] border-black/15"
+          :data-testid="`color-picker-cell-${idx}`"
+          class="border-[0.5px] border-black/15 cursor-pointer"
           :class="
             idx === GRID_RADIUS * GRID_SIZE + GRID_RADIUS
               ? 'ring-2 ring-white z-10 shadow-xs'
               : ''
           "
           :style="{ backgroundColor: hex }"
+          @click.stop="nudgeByLoupeCell(idx)"
         />
       </div>
 
@@ -460,14 +618,14 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <div class="flex items-center justify-between gap-1 pt-1 border-t border-white/12">
+      <div class="flex items-center justify-between gap-1.5 pt-1.5 border-t border-white/12">
         <div class="flex items-center gap-1">
           <button
             v-for="fmt in (['hex', 'rgb', 'hsl'] as ColorFormat[])"
             :key="fmt"
             type="button"
             :data-testid="`color-format-${fmt}`"
-            class="px-1.5 py-0.5 rounded text-[10px] font-mono uppercase transition-colors cursor-pointer"
+            class="px-1.5 [@media(pointer:coarse)]:px-2 py-0.5 [@media(pointer:coarse)]:py-1 rounded text-[10px] font-mono uppercase transition-colors cursor-pointer"
             :class="
               activeFormat === fmt
                 ? 'bg-blue-500 text-white font-semibold'
@@ -478,7 +636,28 @@ onUnmounted(() => {
             {{ fmt }}
           </button>
         </div>
-        <span class="text-[10px] text-neutral-400">单击复制 · Tab 切格式</span>
+
+        <div class="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            data-testid="color-picker-cancel-btn"
+            title="取消取色 (Esc)"
+            class="px-2 py-0.5 [@media(pointer:coarse)]:py-1 rounded bg-white/10 hover:bg-white/18 active:bg-white/24 text-[11px] text-neutral-300 transition-colors cursor-pointer"
+            @click.stop="cancelPick"
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            data-testid="color-picker-confirm-btn"
+            :disabled="submitting"
+            title="复制当前颜色 (Enter)"
+            class="px-2.5 py-0.5 [@media(pointer:coarse)]:py-1 rounded bg-blue-600 hover:bg-blue-500 active:bg-blue-700 text-[11px] text-white font-medium transition-colors disabled:opacity-50 cursor-pointer"
+            @click.stop="confirmPick"
+          >
+            复制
+          </button>
+        </div>
       </div>
     </div>
   </div>

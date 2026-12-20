@@ -28,6 +28,10 @@ const emit = defineEmits<{
   (e: 'toggleKeepAwake'): void
   (e: 'openSettings'): void
   (e: 'dragMouseDown', ev: MouseEvent): void
+  (e: 'dragTouchStart', ev: TouchEvent): void
+  (e: 'handleTouchStart', ev: TouchEvent): void
+  (e: 'handleTouchEnd', ev: TouchEvent): void
+  (e: 'handleTouchCancel'): void
   (e: 'resetPosition'): void
 }>()
 
@@ -44,12 +48,16 @@ defineExpose({
     data-testid="popup-titlebar"
     class="flex items-center gap-1.5 px-2.5 pt-2.5 pb-2 border-b border-black/8 dark:border-white/10 select-none cursor-grab active:cursor-grabbing"
     @mousedown="emit('dragMouseDown', $event)"
+    @touchstart="emit('dragTouchStart', $event)"
   >
     <div
       data-testid="popup-drag-handle"
       title="按住拖动浮窗（双击恢复默认位置）"
       class="flex items-center justify-center px-1 py-1 rounded text-neutral-400 hover:text-neutral-600 dark:text-neutral-500 dark:hover:text-neutral-300 shrink-0 cursor-grab active:cursor-grabbing"
       @dblclick.stop="emit('resetPosition')"
+      @touchstart="emit('handleTouchStart', $event)"
+      @touchend="emit('handleTouchEnd', $event)"
+      @touchcancel="emit('handleTouchCancel')"
     >
       <svg class="w-3 h-3" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
         <circle cx="4" cy="2.5" r="1" />

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { BUILTIN_TABS } from '../composables/useClipboardPopup'
+import { createTouchLongPress } from '../composables/useTouchGestures'
 import type { Collection, FilterTab } from '../types/models'
 
 const props = defineProps<{
@@ -61,10 +62,23 @@ function submitCreate() {
   }
 }
 
-function openColMenu(col: Collection, ev: MouseEvent) {
-  menuPos.value = { x: Math.min(ev.clientX, 290), y: ev.clientY + 6 }
+function openColMenuAt(col: Collection, clientX: number, clientY: number) {
+  menuPos.value = { x: Math.min(clientX, 290), y: clientY + 6 }
   menuCol.value = menuCol.value?.id === col.id ? null : col
 }
+
+function openColMenu(col: Collection, ev: MouseEvent) {
+  if (colLongPress.shouldIgnoreContextMenu()) return
+  openColMenuAt(col, ev.clientX, ev.clientY)
+}
+
+const colLongPress = createTouchLongPress<Collection>({
+  excludeSelector: null,
+  onLongPress: ({ x, y, payload }) => {
+    menuPos.value = { x: Math.min(x, 290), y: y + 6 }
+    menuCol.value = payload
+  },
+})
 
 function closeColMenu() {
   menuCol.value = null
@@ -95,7 +109,10 @@ function submitRename(id: string) {
 }
 
 onMounted(() => window.addEventListener('click', closeColMenu))
-onUnmounted(() => window.removeEventListener('click', closeColMenu))
+onUnmounted(() => {
+  colLongPress.cancel()
+  window.removeEventListener('click', closeColMenu)
+})
 </script>
 
 <template>
@@ -149,6 +166,10 @@ onUnmounted(() => window.removeEventListener('click', closeColMenu))
         "
         @mousedown.prevent
         @click="emit('selectCollection', col.id)"
+        @touchstart="colLongPress.onTouchStart($event, col)"
+        @touchmove="colLongPress.onTouchMove"
+        @touchend="colLongPress.onTouchEnd"
+        @touchcancel="colLongPress.onTouchCancel"
         @contextmenu.prevent.stop="openColMenu(col, $event)"
       >
         {{ col.name }}

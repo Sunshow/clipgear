@@ -23,7 +23,20 @@ const props = withDefaults(
 
 const emit = defineEmits<{
   (e: 'locate'): void
+  (e: 'openMenu', pos: { x: number; y: number }): void
 }>()
+
+function onMoreClick(ev: MouseEvent) {
+  const el = ev.currentTarget as HTMLElement | null
+  if (el) {
+    const rect = el.getBoundingClientRect()
+    if (rect.width > 0 || rect.height > 0) {
+      emit('openMenu', { x: Math.round(rect.left), y: Math.round(rect.bottom + 4) })
+      return
+    }
+  }
+  emit('openMenu', { x: ev.clientX || 120, y: ev.clientY || 120 })
+}
 
 const isWin = isDesktopCtrlPlatform()
 
@@ -110,7 +123,7 @@ const formattedTime = computed(() => {
       </span>
     </div>
 
-    <div class="flex-1 min-w-0" :class="showLocate ? 'pr-16' : 'pr-10'">
+    <div class="flex-1 min-w-0" :class="showLocate ? 'pr-20' : 'pr-14'">
       <div v-if="item.primaryType === 'image'" class="flex justify-center py-0.5">
         <img
           v-if="meta.thumbReady && meta.blobHash"
@@ -165,10 +178,7 @@ const formattedTime = computed(() => {
       <span>{{ formattedTime }}</span>
     </div>
 
-    <div
-      v-if="showLocate || displayQuickIndex"
-      class="absolute right-2 bottom-1.5 flex items-center gap-1"
-    >
+    <div class="absolute right-2 bottom-1.5 flex items-center gap-1">
       <button
         v-if="showLocate"
         type="button"
@@ -176,6 +186,7 @@ const formattedTime = computed(() => {
         title="定位到所在位置（清空搜索条件）"
         class="p-0.5 rounded-md opacity-65 hover:opacity-100 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-black/6 dark:hover:bg-white/12 transition-all"
         @mousedown.stop
+        @touchstart.stop
         @click.stop="emit('locate')"
         @dblclick.stop
       >
@@ -190,6 +201,23 @@ const formattedTime = computed(() => {
           <circle cx="8" cy="8" r="4.5" />
           <circle cx="8" cy="8" r="1.2" fill="currentColor" stroke="none" />
           <path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2" />
+        </svg>
+      </button>
+      <button
+        type="button"
+        data-testid="card-more-btn"
+        title="更多操作"
+        aria-label="更多操作"
+        class="p-0.5 rounded-md opacity-0 group-hover:opacity-65 [@media(hover:none),(pointer:coarse)]:opacity-70 hover:!opacity-100 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-black/6 dark:hover:bg-white/12 transition-all"
+        @mousedown.stop
+        @touchstart.stop
+        @click.stop="onMoreClick"
+        @dblclick.stop
+      >
+        <svg class="w-3.5 h-3.5" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+          <circle cx="3.5" cy="8" r="1.25" />
+          <circle cx="8" cy="8" r="1.25" />
+          <circle cx="12.5" cy="8" r="1.25" />
         </svg>
       </button>
       <span v-if="displayQuickIndex" class="text-[10px] font-medium opacity-60 pr-0.5">

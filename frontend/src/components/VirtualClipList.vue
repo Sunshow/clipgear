@@ -6,6 +6,7 @@ import {
   useVirtualizer,
 } from '@tanstack/vue-virtual'
 import ClipCard from './ClipCard.vue'
+import { createTouchDoubleTap, createTouchLongPress } from '../composables/useTouchGestures'
 import type { ClipItemSummary } from '../types/models'
 
 const DEFAULT_RECT = { width: 420, height: 640 }
@@ -169,9 +170,69 @@ function setRowRef(el: unknown) {
 
 onUnmounted(() => {
   isUnmounted = true
+  cardLongPress.cancel()
+  cardDoubleTap.reset()
 })
 
+let longPressConsumedCurrentTouch = false
+
+const cardLongPress = createTouchLongPress<ClipItemSummary>({
+  onLongPress: ({ x, y, payload }) => {
+    longPressConsumedCurrentTouch = true
+    cardDoubleTap.reset()
+    emit('contextMenu', { item: payload, x, y })
+  },
+})
+
+const cardDoubleTap = createTouchDoubleTap<string>({
+  onDoubleTap: ({ key }) => {
+    const idx = props.items.findIndex((i) => i.id === key)
+    if (idx !== -1) {
+      emit('select', idx)
+      emit('paste', idx)
+    }
+  },
+})
+
+function onCardTouchStart(e: TouchEvent, item: ClipItemSummary) {
+  longPressConsumedCurrentTouch = false
+  cardLongPress.onTouchStart(e, item)
+  cardDoubleTap.onTouchStart(e, item.id)
+}
+
+function onCardTouchMove(e: TouchEvent) {
+  cardLongPress.onTouchMove(e)
+  cardDoubleTap.onTouchMove(e)
+}
+
+function onCardTouchEnd(e: TouchEvent) {
+  cardLongPress.onTouchEnd(e)
+  cardDoubleTap.onTouchEnd(e, longPressConsumedCurrentTouch)
+  longPressConsumedCurrentTouch = false
+}
+
+function onCardTouchCancel() {
+  longPressConsumedCurrentTouch = false
+  cardLongPress.onTouchCancel()
+  cardDoubleTap.onTouchCancel()
+}
+
+function onCardDblClick(index: number, ev: MouseEvent) {
+  if (cardDoubleTap.shouldIgnoreNativeDblClick()) return
+  if (!(ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey)) {
+    emit('paste', index)
+  }
+}
+
+function onCardContextMenu(item: ClipItemSummary, ev: MouseEvent) {
+  ev.preventDefault()
+  if (cardLongPress.shouldIgnoreContextMenu()) return
+  emit('contextMenu', { item, x: ev.clientX, y: ev.clientY })
+}
+
 function onScroll(ev: Event) {
+  cardLongPress.cancel()
+  cardDoubleTap.reset()
   const el = ev.target as HTMLElement
   if (!programmaticTopReset) {
     emit('scrollState', el.scrollTop > 24)
@@ -220,14 +281,16 @@ function onScroll(ev: Event) {
               emit('select', vRow.index);
               emit('cardClick', { index: vRow.index, event: $event })
             "
-            @dblclick="
-              !($event.metaKey || $event.ctrlKey || $event.shiftKey || $event.altKey) &&
-                emit('paste', vRow.index)
-            "
+            @dblclick="onCardDblClick(vRow.index, $event)"
+            @touchstart="onCardTouchStart($event, items[vRow.index])"
+            @touchmove="onCardTouchMove"
+            @touchend="onCardTouchEnd"
+            @touchcancel="onCardTouchCancel"
             @locate="emit('locate', items[vRow.index])"
-            @contextmenu.prevent="
-              emit('contextMenu', { item: items[vRow.index], x: $event.clientX, y: $event.clientY })
+            @open-menu="
+              emit('contextMenu', { item: items[vRow.index], x: $event.x, y: $event.y })
             "
+            @contextmenu="onCardContextMenu(items[vRow.index], $event)"
           />
         </div>
       </template>

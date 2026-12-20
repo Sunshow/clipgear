@@ -19,6 +19,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'close'): void
+  (e: 'paste', mode: 'original' | 'plaintext'): void
   (e: 'startEdit'): void
   (e: 'cancelEdit'): void
   (e: 'saveEdit', newText: string): void
@@ -157,6 +158,16 @@ const totalFileBytes = computed(() => {
         {{ detail.sourceAppName || '剪贴板详情' }}
       </div>
       <div class="flex items-center gap-1.5 shrink-0">
+        <button
+          v-if="!editing"
+          type="button"
+          data-testid="preview-paste-btn"
+          :title="isWin ? '原格式粘贴 (Enter)' : '原格式粘贴 (↩)'"
+          class="px-2 py-0.5 text-xs rounded bg-blue-600 hover:bg-blue-500 text-white font-medium transition-colors"
+          @click="emit('paste', 'original')"
+        >
+          粘贴
+        </button>
         <button
           v-if="!editing"
           type="button"
