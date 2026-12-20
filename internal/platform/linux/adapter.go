@@ -72,6 +72,18 @@ func WithDisablePortalShortcuts(disable bool) Option {
 	}
 }
 
+func WithPortalRetryBackoffs(delays ...time.Duration) Option {
+	return func(a *Adapter) {
+		copied := make([]time.Duration, 0, len(delays))
+		for _, d := range delays {
+			if d > 0 {
+				copied = append(copied, d)
+			}
+		}
+		a.portalRetryBackoffs = copied
+	}
+}
+
 func WithCommandRunner(runner CommandRunner, lookPath LookPathFunc) Option {
 	return func(a *Adapter) {
 		if runner != nil {
@@ -134,6 +146,7 @@ type Adapter struct {
 	dbusSessionAddr        string
 	disableWaylandDC       bool
 	disablePortalShortcuts bool
+	portalRetryBackoffs    []time.Duration
 	desktopDirsOverride    []string
 	iconDirsOverride       []string
 
@@ -174,9 +187,13 @@ type Adapter struct {
 	desktopReady bool
 
 	// XDG GlobalShortcuts Portal & IPC action registry
+	portalSyncMu    sync.Mutex
 	shortcutMu      sync.Mutex
 	portalClient    *portalShortcutsClient
+	portalWatcher   *portalBusWatcher
 	portalSpecs     []platform.PortalShortcutSpec
+	portalRetryGen  uint64
+	portalStopCh    chan struct{}
 	ipcCallbacks    map[string]func()
 	onPortalChanged func()
 	closed          bool
@@ -222,6 +239,7 @@ func NewAdapter(opts ...Option) *Adapter {
 		desktopIndex:   make(map[string]desktopAppMeta),
 		panelSpecs:     make(map[uintptr]floatingPanelSpec),
 		ipcCallbacks:   make(map[string]func()),
+		portalStopCh:   make(chan struct{}),
 		loginInhibitFD: -1,
 	}
 	a.clipSeq.Store(1)

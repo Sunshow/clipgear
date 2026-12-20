@@ -1433,3 +1433,243 @@ hl.bind(
 		t.Fatalf("MinimizeAllToggle (restore) in Lua mode = (%+v, %v), want 1", resRes, err)
 	}
 }
+
+func TestXDGGlobalShortcutsPortal_DelayedStartAndPortalRestartRecovery(t *testing.T) {
+	dbusDaemonPath, err := exec.LookPath("dbus-daemon")
+	if err != nil {
+		t.Skip("dbus-daemon not installed, skipping live D-Bus portal recovery test")
+	}
+
+	shortDir, err := os.MkdirTemp("/tmp", "cg-dbus-rec-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(shortDir) })
+	sockPath := filepath.Join(shortDir, "bus.sock")
+	confPath := filepath.Join(shortDir, "bus.conf")
+	busConf := `<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <listen>unix:path=` + sockPath + `</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>`
+	if err := os.WriteFile(confPath, []byte(busConf), 0o600); err != nil {
+		t.Fatalf("WriteFile bus.conf: %v", err)
+	}
+
+	cmd := exec.Command(
+		dbusDaemonPath,
+		"--config-file="+confPath,
+		"--nofork",
+		"--nopidfile",
+		"--print-address",
+	)
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatalf("StdoutPipe: %v", err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start dbus-daemon: %v", err)
+	}
+	t.Cleanup(func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+			_, _ = cmd.Process.Wait()
+		}
+	})
+
+	type addrResult struct {
+		line string
+		err  error
+	}
+	addrCh := make(chan addrResult, 1)
+	go func() {
+		line, rErr := bufio.NewReader(stdoutPipe).ReadString('\n')
+		addrCh <- addrResult{line: line, err: rErr}
+	}()
+
+	var busAddr string
+	select {
+	case res := <-addrCh:
+		if res.err != nil {
+			t.Fatalf("read dbus address: %v", res.err)
+		}
+		busAddr = strings.TrimSpace(res.line)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for dbus-daemon --print-address")
+	}
+
+	const portalPath = dbus.ObjectPath("/org/freedesktop/portal/desktop")
+	startMockPortalOwner := func() (*dbus.Conn, *mockPortalHostRegistry, *mockPortalGlobalShortcuts) {
+		t.Helper()
+		conn, cErr := dbus.Connect(busAddr)
+		if cErr != nil {
+			t.Fatalf("dbus.Connect mock portal server: %v", cErr)
+		}
+		reg := &mockPortalHostRegistry{}
+		gs := &mockPortalGlobalShortcuts{conn: conn, registry: reg}
+		props := &mockPortalProperties{registry: reg, version: 1}
+		if eErr := conn.Export(reg, portalPath, "org.freedesktop.host.portal.Registry"); eErr != nil {
+			t.Fatalf("Export Registry: %v", eErr)
+		}
+		if eErr := conn.Export(gs, portalPath, "org.freedesktop.portal.GlobalShortcuts"); eErr != nil {
+			t.Fatalf("Export GlobalShortcuts: %v", eErr)
+		}
+		if eErr := conn.Export(props, portalPath, "org.freedesktop.DBus.Properties"); eErr != nil {
+			t.Fatalf("Export Properties: %v", eErr)
+		}
+		reply, rErr := conn.RequestName("org.freedesktop.portal.Desktop", dbus.NameFlagDoNotQueue)
+		if rErr != nil || reply != dbus.RequestNameReplyPrimaryOwner {
+			t.Fatalf("RequestName org.freedesktop.portal.Desktop = (%v, %v)", reply, rErr)
+		}
+		return conn, reg, gs
+	}
+
+	adapter := linuxplat.NewAdapter(
+		linuxplat.WithDBusSessionAddress(busAddr),
+		linuxplat.WithDisableWaylandDataControl(true),
+		linuxplat.WithPortalRetryBackoffs(25*time.Millisecond, 50*time.Millisecond),
+		linuxplat.WithDataRoot(t.TempDir()),
+	)
+	defer adapter.Close()
+
+	changedCh := make(chan struct{}, 8)
+	adapter.SetOnPortalShortcutsChanged(func() {
+		select {
+		case changedCh <- struct{}{}:
+		default:
+		}
+	})
+
+	activatedCh := make(chan string, 8)
+	// Phase 1: ClipGear starts BEFORE org.freedesktop.portal.Desktop is available (or lacking GlobalShortcuts).
+	if syncErr := adapter.SyncPortalGlobalShortcuts([]platform.PortalShortcutSpec{
+		{
+			PortalID:         "toggle_popup",
+			Description:      "Show/Hide Clipboard",
+			PreferredTrigger: "Alt+Shift+V",
+			Callback:         func() { activatedCh <- "toggle_popup" },
+		},
+		{
+			PortalID:         "quick_phrases",
+			Description:      "Show/Hide Quick Phrases",
+			PreferredTrigger: "Alt+Shift+K",
+			Callback:         func() { activatedCh <- "quick_phrases" },
+		},
+	}); syncErr == nil {
+		t.Fatal("expected initial SyncPortalGlobalShortcuts to fail while portal is offline")
+	}
+
+	// Wait past initial backoff budget so recovery relies on NameOwnerChanged when portal finally starts.
+	time.Sleep(150 * time.Millisecond)
+
+	srvConn1, reg1, gs1 := startMockPortalOwner()
+	t.Cleanup(func() { _ = srvConn1.Close() })
+
+	select {
+	case <-changedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for ClipGear to bind shortcuts after delayed portal startup")
+	}
+
+	reg1.mu.Lock()
+	gotAppID1 := reg1.registeredID
+	orderOK1 := reg1.registerSeq > 0 && reg1.registerSeq < reg1.propGetSeq
+	reg1.mu.Unlock()
+	if gotAppID1 != "com.sunshow.clipgear" || !orderOK1 {
+		t.Fatalf("phase 1 expected Registry.Register before Properties.Get, got appID=%q regSeq=%d propSeq=%d",
+			gotAppID1, reg1.registerSeq, reg1.propGetSeq)
+	}
+
+	gs1.mu.Lock()
+	sess1 := gs1.lastSession
+	bound1 := len(gs1.boundEntries)
+	gs1.mu.Unlock()
+	if sess1 == "" || bound1 != 2 {
+		t.Fatalf("phase 1 expected 2 bound shortcuts on active session, got sess=%q count=%d", sess1, bound1)
+	}
+
+	if emitErr := srvConn1.Emit(
+		portalPath,
+		"org.freedesktop.portal.GlobalShortcuts.Activated",
+		sess1,
+		"toggle_popup",
+		uint64(1),
+		map[string]dbus.Variant{},
+	); emitErr != nil {
+		t.Fatalf("phase 1 Emit Activated: %v", emitErr)
+	}
+	select {
+	case got := <-activatedCh:
+		if got != "toggle_popup" {
+			t.Fatalf("phase 1 expected toggle_popup, got %q", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("phase 1 timed out waiting for toggle_popup activation")
+	}
+
+	// Phase 2: Simulate `systemctl --user restart xdg-desktop-portal.service` (old daemon exits WITHOUT Session.Closed,
+	// new daemon starts with an empty in-memory host Registry).
+	drainChanged:
+	for {
+		select {
+		case <-changedCh:
+		default:
+			break drainChanged
+		}
+	}
+
+	_ = srvConn1.Close()
+	time.Sleep(30 * time.Millisecond)
+
+	srvConn2, reg2, gs2 := startMockPortalOwner()
+	t.Cleanup(func() { _ = srvConn2.Close() })
+
+	select {
+	case <-changedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for ClipGear to re-register shortcuts after portal daemon restart")
+	}
+
+	reg2.mu.Lock()
+	gotAppID2 := reg2.registeredID
+	orderOK2 := reg2.registerSeq > 0 && reg2.registerSeq < reg2.propGetSeq
+	reg2.mu.Unlock()
+	if gotAppID2 != "com.sunshow.clipgear" || !orderOK2 {
+		t.Fatalf("phase 2 expected fresh D-Bus connection calling Registry.Register before Properties.Get, got appID=%q regSeq=%d propSeq=%d",
+			gotAppID2, reg2.registerSeq, reg2.propGetSeq)
+	}
+
+	gs2.mu.Lock()
+	sess2 := gs2.lastSession
+	bound2 := len(gs2.boundEntries)
+	gs2.mu.Unlock()
+	if sess2 == "" || bound2 != 2 {
+		t.Fatalf("phase 2 expected 2 bound shortcuts on new session, got sess=%q count=%d", sess2, bound2)
+	}
+
+	if emitErr := srvConn2.Emit(
+		portalPath,
+		"org.freedesktop.portal.GlobalShortcuts.Activated",
+		sess2,
+		"quick_phrases",
+		uint64(2),
+		map[string]dbus.Variant{},
+	); emitErr != nil {
+		t.Fatalf("phase 2 Emit Activated: %v", emitErr)
+	}
+	select {
+	case got := <-activatedCh:
+		if got != "quick_phrases" {
+			t.Fatalf("phase 2 expected quick_phrases, got %q", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("phase 2 timed out waiting for quick_phrases activation")
+	}
+}

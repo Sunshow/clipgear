@@ -22,13 +22,26 @@ import (
 )
 
 const (
-	portalDesktopDest       = "org.freedesktop.portal.Desktop"
-	portalDesktopPath       = dbus.ObjectPath("/org/freedesktop/portal/desktop")
-	portalHostRegistryIf    = "org.freedesktop.host.portal.Registry"
-	portalGlobalShortcutsIf = "org.freedesktop.portal.GlobalShortcuts"
-	portalRequestIf         = "org.freedesktop.portal.Request"
-	portalSessionIf         = "org.freedesktop.portal.Session"
+	portalDesktopDest         = "org.freedesktop.portal.Desktop"
+	portalBackendDestPrefix   = "org.freedesktop.impl.portal.desktop."
+	portalGTKBackendDest      = "org.freedesktop.impl.portal.desktop.gtk"
+	portalDesktopPath         = dbus.ObjectPath("/org/freedesktop/portal/desktop")
+	portalHostRegistryIf      = "org.freedesktop.host.portal.Registry"
+	portalGlobalShortcutsIf   = "org.freedesktop.portal.GlobalShortcuts"
+	portalRequestIf           = "org.freedesktop.portal.Request"
+	portalSessionIf           = "org.freedesktop.portal.Session"
+	dbusDaemonDest            = "org.freedesktop.DBus"
+	dbusNameOwnerChangedMatch = "NameOwnerChanged"
 )
+
+var defaultPortalRetryBackoffs = []time.Duration{
+	400 * time.Millisecond,
+	800 * time.Millisecond,
+	1600 * time.Millisecond,
+	3200 * time.Millisecond,
+	5 * time.Second,
+	8 * time.Second,
+}
 
 // portalShortcutBindEntry marshals to D-Bus signature (sa{sv}) inside a(sa{sv}).
 type portalShortcutBindEntry struct {
@@ -48,7 +61,8 @@ type portalShortcutsClient struct {
 	senderSlug string
 	onActivate func(portalID string)
 	onChanged  func()
-	onClosed   func()
+	onClosed   func(client *portalShortcutsClient)
+	doneCh     chan struct{}
 
 	mu          sync.Mutex
 	seq         atomic.Uint64
@@ -66,7 +80,7 @@ func newPortalShortcutsClient(
 	appID string,
 	onActivate func(portalID string),
 	onChanged func(),
-	onClosed func(),
+	onClosed func(client *portalShortcutsClient),
 ) (*portalShortcutsClient, error) {
 	var (
 		conn *dbus.Conn
@@ -135,6 +149,7 @@ func newPortalShortcutsClient(
 		onActivate:  onActivate,
 		onChanged:   onChanged,
 		onClosed:    onClosed,
+		doneCh:      make(chan struct{}),
 		triggers:    make(map[string]string),
 		pendingReqs: make(map[dbus.ObjectPath]chan portalResponse),
 		earlyResps:  make(map[dbus.ObjectPath]portalResponse),
@@ -288,7 +303,7 @@ func (c *portalShortcutsClient) signalLoop(sigCh <-chan *dbus.Signal) {
 			c.mu.Unlock()
 
 			if wasActive && c.onClosed != nil {
-				c.onClosed()
+				c.onClosed(c)
 			}
 		}
 	}
@@ -349,6 +364,9 @@ func (c *portalShortcutsClient) callRequest(
 	case resp := <-waitCh:
 		cleanupPending()
 		return resp, nil
+	case <-c.doneCh:
+		cleanupPending()
+		return portalResponse{}, errors.New("portal client closed")
 	case <-timer.C:
 		cleanupPending()
 		return portalResponse{}, errors.New("timed out waiting for portal Request.Response")
@@ -541,19 +559,44 @@ func (c *portalShortcutsClient) snapshotTriggers() (version uint32, hasSession b
 	return c.version, c.sessionPath != "", out
 }
 
-func (c *portalShortcutsClient) Close() {
-	c.closeActiveSession()
+func (c *portalShortcutsClient) hasActiveSession() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return !c.closed && c.sessionPath != ""
+}
+
+// Abort tears down the D-Bus connection immediately without invoking remote Session.Close,
+// used when xdg-desktop-portal or its backend has exited/restarted so we do not block on or
+// auto-activate a dying bus name.
+func (c *portalShortcutsClient) Abort() {
+	if c == nil {
+		return
+	}
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
 		return
 	}
 	c.closed = true
+	c.sessionPath = ""
+	c.boundIDs = nil
+	close(c.doneCh)
 	conn := c.conn
 	c.mu.Unlock()
 	if conn != nil {
 		_ = conn.Close()
 	}
+}
+
+func (c *portalShortcutsClient) Close() {
+	if c == nil {
+		return
+	}
+	c.closeActiveSession()
+	c.Abort()
 }
 
 func parsePortalShortcutTriggers(raw any) map[string]string {
@@ -1102,6 +1145,33 @@ func normalizeIPCActionAliases(portalID string) []string {
 	}
 }
 
+type portalBusWatcher struct {
+	conn *dbus.Conn
+}
+
+func (w *portalBusWatcher) Close() {
+	if w != nil && w.conn != nil {
+		_ = w.conn.Close()
+	}
+}
+
+func isRelevantPortalBusName(busName string) bool {
+	name := strings.TrimSpace(busName)
+	if name == portalDesktopDest {
+		return true
+	}
+	return strings.HasPrefix(name, portalBackendDestPrefix) && name != portalGTKBackendDest
+}
+
+func hasNonEmptyPortalSpecs(specs []platform.PortalShortcutSpec) bool {
+	for _, s := range specs {
+		if strings.TrimSpace(s.PortalID) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *Adapter) UsesPortalGlobalShortcuts() bool {
 	if a.disablePortalShortcuts {
 		return false
@@ -1115,43 +1185,269 @@ func (a *Adapter) SetOnPortalShortcutsChanged(fn func()) {
 	a.shortcutMu.Unlock()
 }
 
-func (a *Adapter) ensurePortalClientLocked() (*portalShortcutsClient, error) {
-	if a.portalClient != nil {
-		return a.portalClient, nil
+func (a *Adapter) notifyPortalChanged() {
+	a.shortcutMu.Lock()
+	cb := a.onPortalChanged
+	a.shortcutMu.Unlock()
+	if cb != nil {
+		cb()
 	}
-	client, err := newPortalShortcutsClient(
+}
+
+func (a *Adapter) retryBackoffs() []time.Duration {
+	if len(a.portalRetryBackoffs) > 0 {
+		return slices.Clone(a.portalRetryBackoffs)
+	}
+	return slices.Clone(defaultPortalRetryBackoffs)
+}
+
+func (a *Adapter) reconnectDelays(initial time.Duration) []time.Duration {
+	backoffs := a.retryBackoffs()
+	if initial <= 0 {
+		return backoffs
+	}
+	if len(backoffs) > 0 && backoffs[0] < initial {
+		initial = backoffs[0]
+	}
+	out := make([]time.Duration, 0, 1+len(backoffs))
+	out = append(out, initial)
+	out = append(out, backoffs...)
+	return out
+}
+
+func (a *Adapter) ensurePortalWatcherLocked() {
+	a.shortcutMu.Lock()
+	alreadyRunning := a.closed || !a.UsesPortalGlobalShortcuts() || a.portalWatcher != nil
+	dbusAddr := a.dbusSessionAddr
+	a.shortcutMu.Unlock()
+	if alreadyRunning {
+		return
+	}
+
+	var (
+		conn *dbus.Conn
+		err  error
+	)
+	if strings.TrimSpace(dbusAddr) != "" {
+		conn, err = dbus.Connect(strings.TrimSpace(dbusAddr))
+	} else {
+		conn, err = dbus.ConnectSessionBus()
+	}
+	if err != nil {
+		return
+	}
+
+	sigCh := make(chan *dbus.Signal, 32)
+	conn.Signal(sigCh)
+	_ = conn.AddMatchSignal(
+		dbus.WithMatchSender(dbusDaemonDest),
+		dbus.WithMatchInterface(dbusDaemonDest),
+		dbus.WithMatchMember(dbusNameOwnerChangedMatch),
+	)
+
+	watcher := &portalBusWatcher{conn: conn}
+	a.shortcutMu.Lock()
+	if a.closed || a.portalWatcher != nil {
+		a.shortcutMu.Unlock()
+		watcher.Close()
+		return
+	}
+	a.portalWatcher = watcher
+	stopCh := a.portalStopCh
+	a.shortcutMu.Unlock()
+
+	go func() {
+		for {
+			select {
+			case <-stopCh:
+				return
+			case sig, ok := <-sigCh:
+				if !ok {
+					a.shortcutMu.Lock()
+					if a.portalWatcher == watcher {
+						a.portalWatcher = nil
+					}
+					a.shortcutMu.Unlock()
+					return
+				}
+				if sig == nil || sig.Name != dbusDaemonDest+"."+dbusNameOwnerChangedMatch || len(sig.Body) < 3 {
+					continue
+				}
+				busName, _ := sig.Body[0].(string)
+				oldOwner, _ := sig.Body[1].(string)
+				newOwner, _ := sig.Body[2].(string)
+				if !isRelevantPortalBusName(busName) {
+					continue
+				}
+				a.handlePortalBusOwnerChanged(strings.TrimSpace(oldOwner), strings.TrimSpace(newOwner))
+			}
+		}
+	}()
+}
+
+func (a *Adapter) handlePortalBusOwnerChanged(oldOwner, newOwner string) {
+	if oldOwner != "" {
+		// Previous xdg-desktop-portal or backend process exited/restarted: discard stale connection
+		// so the next sync creates a fresh private D-Bus connection and re-runs host Registry.Register.
+		a.dropPortalClient(true)
+	}
+	if newOwner != "" {
+		a.schedulePortalRetries(a.reconnectDelays(60 * time.Millisecond))
+	}
+}
+
+func (a *Adapter) dropPortalClient(abort bool) {
+	a.shortcutMu.Lock()
+	client := a.portalClient
+	a.portalClient = nil
+	a.shortcutMu.Unlock()
+	if client != nil {
+		if abort {
+			client.Abort()
+		} else {
+			client.Close()
+		}
+	}
+}
+
+func (a *Adapter) dropSpecificPortalClient(target *portalShortcutsClient, abort bool) {
+	if target == nil {
+		return
+	}
+	a.shortcutMu.Lock()
+	matched := a.portalClient == target
+	if matched {
+		a.portalClient = nil
+	}
+	a.shortcutMu.Unlock()
+	if abort {
+		target.Abort()
+	} else {
+		target.Close()
+	}
+}
+
+func (a *Adapter) newAdapterPortalClient() (*portalShortcutsClient, error) {
+	return newPortalShortcutsClient(
 		a.dbusSessionAddr,
 		model.AppBundleID,
 		func(portalID string) {
 			a.DispatchShortcutAction(portalID)
 		},
 		func() {
-			a.shortcutMu.Lock()
-			cb := a.onPortalChanged
-			a.shortcutMu.Unlock()
-			if cb != nil {
-				cb()
-			}
+			a.notifyPortalChanged()
 		},
-		func() {
-			// Automatically recover if xdg-desktop-portal or xdg-desktop-portal-hyprland restarts.
-			go func() {
-				time.Sleep(450 * time.Millisecond)
-				a.shortcutMu.Lock()
-				specs := slices.Clone(a.portalSpecs)
-				closed := a.closed
-				a.shortcutMu.Unlock()
-				if !closed && len(specs) > 0 {
-					_ = a.SyncPortalGlobalShortcuts(specs)
-				}
-			}()
+		func(closedClient *portalShortcutsClient) {
+			// Automatically recover with a fresh registered D-Bus connection if the session closes.
+			a.dropSpecificPortalClient(closedClient, true)
+			a.schedulePortalRetries(a.reconnectDelays(150 * time.Millisecond))
 		},
 	)
-	if err != nil {
-		return nil, err
+}
+
+func (a *Adapter) performPortalSync() (*portalShortcutsClient, bool, error) {
+	a.portalSyncMu.Lock()
+	defer a.portalSyncMu.Unlock()
+
+	a.ensurePortalWatcherLocked()
+
+	a.shortcutMu.Lock()
+	if a.closed || !a.UsesPortalGlobalShortcuts() {
+		a.shortcutMu.Unlock()
+		return nil, false, nil
 	}
-	a.portalClient = client
-	return client, nil
+	specs := slices.Clone(a.portalSpecs)
+	client := a.portalClient
+	a.shortcutMu.Unlock()
+
+	if client == nil {
+		created, err := a.newAdapterPortalClient()
+		if err != nil {
+			return nil, false, err
+		}
+		a.shortcutMu.Lock()
+		if a.closed {
+			a.shortcutMu.Unlock()
+			created.Abort()
+			return nil, false, errors.New("portal adapter closed")
+		}
+		a.portalClient = created
+		specs = slices.Clone(a.portalSpecs)
+		client = created
+		a.shortcutMu.Unlock()
+	}
+
+	hadSession := client.hasActiveSession()
+	if err := client.syncShortcuts(specs); err != nil {
+		if !client.hasActiveSession() {
+			a.dropSpecificPortalClient(client, true)
+		}
+		return nil, false, err
+	}
+	established := !hadSession && client.hasActiveSession()
+	return client, established, nil
+}
+
+func (a *Adapter) cancelPortalRetry() {
+	a.shortcutMu.Lock()
+	a.portalRetryGen++
+	a.shortcutMu.Unlock()
+}
+
+func (a *Adapter) shouldContinuePortalRetry(gen uint64) bool {
+	a.shortcutMu.Lock()
+	defer a.shortcutMu.Unlock()
+	return !a.closed && a.UsesPortalGlobalShortcuts() && a.portalRetryGen == gen && hasNonEmptyPortalSpecs(a.portalSpecs)
+}
+
+func (a *Adapter) waitPortalRetryDelay(d time.Duration, gen uint64) bool {
+	if !a.shouldContinuePortalRetry(gen) {
+		return false
+	}
+	if d <= 0 {
+		return true
+	}
+	a.shortcutMu.Lock()
+	stopCh := a.portalStopCh
+	a.shortcutMu.Unlock()
+
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-stopCh:
+		return false
+	case <-timer.C:
+		return a.shouldContinuePortalRetry(gen)
+	}
+}
+
+func (a *Adapter) schedulePortalRetries(delays []time.Duration) {
+	if len(delays) == 0 {
+		return
+	}
+	a.shortcutMu.Lock()
+	if a.closed || !a.UsesPortalGlobalShortcuts() || !hasNonEmptyPortalSpecs(a.portalSpecs) {
+		a.shortcutMu.Unlock()
+		return
+	}
+	a.portalRetryGen++
+	gen := a.portalRetryGen
+	a.shortcutMu.Unlock()
+
+	go func() {
+		for _, d := range delays {
+			if !a.waitPortalRetryDelay(d, gen) {
+				return
+			}
+			_, established, err := a.performPortalSync()
+			if err == nil {
+				if established {
+					a.notifyPortalChanged()
+				}
+				return
+			}
+		}
+	}()
 }
 
 func (a *Adapter) SyncPortalGlobalShortcuts(specs []platform.PortalShortcutSpec) error {
@@ -1166,16 +1462,21 @@ func (a *Adapter) SyncPortalGlobalShortcuts(specs []platform.PortalShortcutSpec)
 			a.ipcCallbacks[alias] = s.Callback
 		}
 	}
-	if !a.UsesPortalGlobalShortcuts() || a.closed {
-		a.shortcutMu.Unlock()
+	canUse := a.UsesPortalGlobalShortcuts() && !a.closed
+	a.shortcutMu.Unlock()
+	if !canUse {
 		return nil
 	}
-	client, err := a.ensurePortalClientLocked()
-	a.shortcutMu.Unlock()
+
+	_, _, err := a.performPortalSync()
 	if err != nil {
+		if hasNonEmptyPortalSpecs(specs) {
+			a.schedulePortalRetries(a.retryBackoffs())
+		}
 		return err
 	}
-	return client.syncShortcuts(specs)
+	a.cancelPortalRetry()
+	return nil
 }
 
 func (a *Adapter) GetGlobalShortcutsPortalStatus() model.GlobalShortcutsPortalStatus {
@@ -1183,23 +1484,18 @@ func (a *Adapter) GetGlobalShortcutsPortalStatus() model.GlobalShortcutsPortalSt
 		return model.GlobalShortcutsPortalStatus{ManagedByPortal: false}
 	}
 
+	client, _, _ := a.performPortalSync()
+
 	a.shortcutMu.Lock()
 	specs := slices.Clone(a.portalSpecs)
-	client, _ := a.ensurePortalClientLocked()
 	a.shortcutMu.Unlock()
 
 	var (
 		portalVer      uint32
-		hasSession     bool
 		portalTriggers map[string]string
 	)
 	if client != nil {
-		portalVer, hasSession, portalTriggers = client.snapshotTriggers()
-		if !hasSession && len(specs) > 0 {
-			if client.syncShortcuts(specs) == nil {
-				portalVer, _, portalTriggers = client.snapshotTriggers()
-			}
-		}
+		portalVer, _, portalTriggers = client.snapshotTriggers()
 	}
 
 	appID := model.AppBundleID
@@ -1241,18 +1537,12 @@ func (a *Adapter) ConfigurePortalGlobalShortcuts() error {
 	if !a.UsesPortalGlobalShortcuts() {
 		return errors.New("当前桌面会话未使用 XDG GlobalShortcuts Portal")
 	}
-	a.shortcutMu.Lock()
-	specs := slices.Clone(a.portalSpecs)
-	client, err := a.ensurePortalClientLocked()
-	a.shortcutMu.Unlock()
+	client, _, err := a.performPortalSync()
 	if err != nil {
 		return err
 	}
-	_, hasSession, _ := client.snapshotTriggers()
-	if !hasSession && len(specs) > 0 {
-		if err := client.syncShortcuts(specs); err != nil {
-			return err
-		}
+	if client == nil {
+		return errors.New("GlobalShortcuts portal 连接已关闭")
 	}
 	return client.configureShortcuts()
 }
@@ -1274,12 +1564,23 @@ func (a *Adapter) DispatchShortcutAction(actionID string) bool {
 
 func (a *Adapter) closePortalShortcuts() {
 	a.shortcutMu.Lock()
+	if a.closed {
+		a.shortcutMu.Unlock()
+		return
+	}
 	a.closed = true
+	a.portalRetryGen++
+	close(a.portalStopCh)
 	client := a.portalClient
 	a.portalClient = nil
+	watcher := a.portalWatcher
+	a.portalWatcher = nil
 	a.ipcCallbacks = make(map[string]func())
 	a.shortcutMu.Unlock()
 
+	if watcher != nil {
+		watcher.Close()
+	}
 	if client != nil {
 		client.Close()
 	}
