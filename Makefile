@@ -1,5 +1,5 @@
 APP_NAME := ClipGear
-VERSION ?= 0.8.1
+VERSION ?= 0.8.2
 CLEAN_VERSION := $(patsubst v%,%,$(VERSION))
 UNAME_S := $(shell uname -s)
 HOST_ARCH := $(shell uname -m)
