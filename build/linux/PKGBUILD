@@ -4,7 +4,7 @@
 #   cd build/linux && makepkg -si
 
 pkgname=clipgear
-pkgver=0.8.2
+pkgver=0.8.3
 pkgrel=1
 pkgdesc="Cross-platform local-first clipboard manager with native Hyprland/Omarchy Wayland support and zero-knowledge E2EE sync"
 arch=('x86_64' 'aarch64')
