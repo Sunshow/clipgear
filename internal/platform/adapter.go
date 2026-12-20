@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"image"
+	"net"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -245,10 +247,146 @@ func InputSourcesMatch(currentID, targetID string) bool {
 	return false
 }
 
+func isLocalOrIPHost(host string) bool {
+	h := strings.TrimSpace(strings.ToLower(host))
+	if h == "" {
+		return false
+	}
+	if idx := strings.IndexByte(h, '%'); idx >= 0 {
+		h = h[:idx]
+	}
+	if _, err := netip.ParseAddr(h); err == nil {
+		return true
+	}
+	if h == "localhost" || !strings.Contains(h, ".") {
+		return true
+	}
+	for _, suffix := range []string{".localhost", ".local", ".lan", ".internal", ".home.arpa"} {
+		if strings.HasSuffix(h, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func completeMissingScheme(raw string) (string, bool) {
+	if raw == "" || strings.HasPrefix(raw, "/") || strings.ContainsAny(raw, " \t\r\n") {
+		return "", false
+	}
+	authority := raw
+	rest := ""
+	if idx := strings.IndexAny(raw, "/?#"); idx >= 0 {
+		authority = raw[:idx]
+		rest = raw[idx:]
+	}
+	if authority == "" || strings.Contains(authority, "@") {
+		return "", false
+	}
+
+	// 支持未加方括号的裸 IPv6 地址（如 fd00::1 或 ::1）
+	if addr, err := netip.ParseAddr(authority); err == nil && addr.Is6() {
+		return "http://[" + addr.String() + "]" + rest, true
+	}
+
+	var host string
+	if strings.HasPrefix(authority, "[") {
+		if strings.HasSuffix(authority, "]") {
+			inner := authority[1 : len(authority)-1]
+			if _, err := netip.ParseAddr(inner); err != nil {
+				return "", false
+			}
+			host = inner
+		} else {
+			h, p, err := net.SplitHostPort(authority)
+			if err != nil || h == "" {
+				return "", false
+			}
+			portNum, convErr := strconv.Atoi(p)
+			if convErr != nil || portNum < 1 || portNum > 65535 {
+				return "", false
+			}
+			if _, ipErr := netip.ParseAddr(h); ipErr != nil {
+				return "", false
+			}
+			host = h
+		}
+	} else if strings.Contains(authority, ":") {
+		h, p, err := net.SplitHostPort(authority)
+		if err != nil || h == "" {
+			return "", false
+		}
+		portNum, convErr := strconv.Atoi(p)
+		if convErr != nil || portNum < 1 || portNum > 65535 {
+			return "", false
+		}
+		host = h
+	} else {
+		host = authority
+	}
+
+	if isLocalOrIPHost(host) {
+		return "http://" + authority + rest, true
+	}
+	return "https://" + authority + rest, true
+}
+
+// ValidateAndNormalizeServerURL 校验并归一化用户输入的同步服务端地址。
+// 未显式包含协议头时，对 IP（IPv4/IPv6）、localhost 及局域网主机名自动补全 http://，对多级域名默认补全 https://。
+func ValidateAndNormalizeServerURL(serverURL string) (string, error) {
+	s := strings.TrimSpace(serverURL)
+	if s == "" {
+		return "", errors.New("请填写同步服务端地址")
+	}
+	if strings.ContainsAny(s, " \t\r\n") {
+		return "", errors.New("同步服务端地址不能包含空格")
+	}
+
+	candidate := s
+	if !strings.Contains(s, "://") {
+		completed, ok := completeMissingScheme(s)
+		if !ok {
+			return "", errors.New("同步服务端地址格式无效，请填写如 https://sync.example.com 或 http://192.168.1.10:8090")
+		}
+		candidate = completed
+	}
+
+	u, err := url.Parse(candidate)
+	if err != nil {
+		return "", errors.New("同步服务端地址格式无效，请填写如 https://sync.example.com 或 http://192.168.1.10:8090")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", errors.New("同步服务端地址仅支持 http:// 或 https:// 协议")
+	}
+	if u.User != nil {
+		return "", errors.New("同步服务端地址不支持包含用户名或密码")
+	}
+	if u.Hostname() == "" {
+		return "", errors.New("同步服务端地址缺少有效的主机名或 IP")
+	}
+	if portStr := u.Port(); portStr != "" {
+		portNum, convErr := strconv.Atoi(portStr)
+		if convErr != nil || portNum < 1 || portNum > 65535 {
+			return "", errors.New("同步服务端端口号无效（需在 1 ~ 65535 之间）")
+		}
+	}
+
+	u.Scheme = scheme
+	u.Host = strings.ToLower(u.Host)
+	u.Path = strings.TrimRight(u.Path, "/")
+	u.RawPath = ""
+	u.RawQuery = ""
+	u.Fragment = ""
+	return u.String(), nil
+}
+
 func NormalizeServerURL(serverURL string) string {
 	s := strings.TrimSpace(serverURL)
 	if s == "" {
 		return ""
+	}
+	if norm, err := ValidateAndNormalizeServerURL(s); err == nil {
+		return norm
 	}
 	u, err := url.Parse(s)
 	if err == nil && u.Scheme != "" && u.Host != "" {

@@ -806,6 +806,7 @@ type mockSyncController struct {
 	calls             []string
 	lastSwitchServer  string
 	lastSwitchUser    string
+	lastUpdatedServer string
 	lastAuthInput     model.SyncAuthInput
 	lastPassphrase    string
 	lastOldPassphrase string
@@ -863,6 +864,15 @@ func (m *mockSyncController) Login(_ context.Context, input model.SyncAuthInput)
 	m.status.State = model.SyncStateVaultLocked
 	m.status.ServerURL = input.ServerURL
 	m.status.Username = input.Username
+	return m.statusCopy(), nil
+}
+
+func (m *mockSyncController) UpdateServerURL(_ context.Context, newServerURL string) (*model.SyncStatus, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.record("UpdateServerURL")
+	m.lastUpdatedServer = newServerURL
+	m.status.ServerURL = newServerURL
 	return m.statusCopy(), nil
 }
 
@@ -1146,6 +1156,9 @@ func TestClipGearBinding_SetSyncControllerAndAll14NewBindings(t *testing.T) {
 	if loginSt, err := binding.SyncLogin(authIn); err != nil || loginSt.State != model.SyncStateVaultLocked {
 		t.Fatalf("SyncLogin() = (%+v, %v)", loginSt, err)
 	}
+	if updSrvSt, err := binding.SyncUpdateServerURL("192.168.9.6:8090"); err != nil || updSrvSt.ServerURL != "192.168.9.6:8090" || mockCtrl.lastUpdatedServer != "192.168.9.6:8090" {
+		t.Fatalf("SyncUpdateServerURL() = (%+v, %v), last=%q", updSrvSt, err, mockCtrl.lastUpdatedServer)
+	}
 	if initSt, err := binding.SyncInitVault("vault-secret-1"); err != nil || !initSt.VaultInitialized || initSt.VaultEpoch != 1 {
 		t.Fatalf("SyncInitVault() = (%+v, %v)", initSt, err)
 	}
@@ -1173,8 +1186,8 @@ func TestClipGearBinding_SetSyncControllerAndAll14NewBindings(t *testing.T) {
 	if outSt, err := binding.SyncLogout(); err != nil || outSt.State != model.SyncStateDisabled {
 		t.Fatalf("SyncLogout() = (%+v, %v)", outSt, err)
 	}
-	if len(mockCtrl.calls) != 13 {
-		t.Fatalf("expected all 13 sync controller methods invoked once, got %d: %v", len(mockCtrl.calls), mockCtrl.calls)
+	if len(mockCtrl.calls) != 14 {
+		t.Fatalf("expected all 14 sync controller methods invoked once, got %d: %v", len(mockCtrl.calls), mockCtrl.calls)
 	}
 }
 

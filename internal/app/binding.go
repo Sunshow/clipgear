@@ -1069,6 +1069,14 @@ func (b *ClipGearBinding) SyncLogin(input model.SyncAuthInput) (*model.SyncStatu
 	return ctrl.Login(context.Background(), input)
 }
 
+func (b *ClipGearBinding) SyncUpdateServerURL(serverURL string) (*model.SyncStatus, error) {
+	ctrl, err := b.requireSyncController()
+	if err != nil {
+		return nil, err
+	}
+	return ctrl.UpdateServerURL(context.Background(), serverURL)
+}
+
 func (b *ClipGearBinding) SyncLogout() (*model.SyncStatus, error) {
 	ctrl, err := b.requireSyncController()
 	if err != nil {

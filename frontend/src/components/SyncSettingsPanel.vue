@@ -66,7 +66,13 @@ const deviceNameTouched = ref(false)
 const switchConfirmInfo = ref<SyncAccountSwitchCheck | null>(null)
 
 // 状态 2：会话失效重登表单
+const reauthServerInput = ref('')
+const reauthServerTouched = ref(false)
 const reauthPassword = ref('')
+
+// 状态 3 & 4：在线无损切换服务端地址
+const editingServerUrl = ref(false)
+const serverUrlDraft = ref('')
 
 // 状态 3：保险库初始化 / 解锁 / 重置
 const initPass = ref('')
@@ -263,8 +269,12 @@ function resetDeviceFetchState(clearList: boolean) {
 }
 
 function syncFormDefaultsFromLoaded(st: SyncStatus, loadedCfg: AppConfig | null) {
+  const effectiveServer = st.serverUrl || loadedCfg?.syncServerUrl || ''
   if (!serverInput.value) {
-    serverInput.value = st.serverUrl || loadedCfg?.syncServerUrl || ''
+    serverInput.value = effectiveServer
+  }
+  if (!reauthServerTouched.value) {
+    reauthServerInput.value = effectiveServer
   }
   if (!deviceNameTouched.value && loadedCfg?.deviceName) {
     deviceNameInput.value = loadedCfg.deviceName
@@ -275,6 +285,9 @@ function applySyncStatus(next: SyncStatus) {
   const prevKey = accountKeyOf(syncStatus.value)
   const nextMode = resolveViewMode(next)
   syncStatus.value = next
+  if (nextMode !== 'expired') {
+    reauthServerTouched.value = false
+  }
   syncFormDefaultsFromLoaded(next, cfg.value)
 
   if (nextMode !== 'unauth') {
@@ -283,6 +296,10 @@ function applySyncStatus(next: SyncStatus) {
   }
   if (nextMode !== 'expired') {
     reauthPassword.value = ''
+  }
+  if (nextMode !== 'vault' && nextMode !== 'panel') {
+    editingServerUrl.value = false
+    serverUrlDraft.value = ''
   }
   if (nextMode !== 'vault') {
     initPass.value = ''
@@ -458,10 +475,21 @@ async function onSubmitAuth(forceClearLocal = false) {
     switchConfirmInfo.value = null
     passwordInput.value = ''
     inviteCodeInput.value = ''
+    serverInput.value = nextStatus.serverUrl || serverUrl
     applySyncStatus(nextStatus)
     await refreshAndEmitConfig()
     showNotice(isRegister ? '注册成功，请设置同步主密码' : '登录成功')
   } catch (err) {
+    const rawErr = err instanceof Error ? err.message : String(err)
+    if (!forceClearLocal && rawErr.includes('ClearLocalOnSwitch')) {
+      const m = rawErr.match(/previous account:\s*([^)]+)/i)
+      switchConfirmInfo.value = {
+        needsConfirm: true,
+        boundUsername: m?.[1]?.trim() || username,
+      }
+      errorMsg.value = ''
+      return
+    }
     showError(err)
   } finally {
     if (!unmounted) {
@@ -472,6 +500,11 @@ async function onSubmitAuth(forceClearLocal = false) {
 
 async function onReauthenticate() {
   if (busy.value) return
+  const targetServer = reauthServerInput.value.trim() || syncStatus.value.serverUrl
+  if (!targetServer) {
+    showError('请填写同步服务端地址')
+    return
+  }
   if (!reauthPassword.value) {
     showError('请输入账号登录密码')
     return
@@ -480,16 +513,62 @@ async function onReauthenticate() {
   errorMsg.value = ''
   try {
     const nextStatus = await props.api.syncLogin({
-      serverUrl: syncStatus.value.serverUrl,
+      serverUrl: targetServer,
       username: syncStatus.value.username,
       password: reauthPassword.value,
     })
     if (unmounted) return
     ++statusSeq
     reauthPassword.value = ''
+    reauthServerTouched.value = false
     applySyncStatus(nextStatus)
     await refreshAndEmitConfig()
     showNotice('已恢复登录会话')
+  } catch (err) {
+    showError(err)
+  } finally {
+    if (!unmounted) {
+      busy.value = false
+    }
+  }
+}
+
+function startEditServerUrl() {
+  if (busy.value) return
+  serverUrlDraft.value = syncStatus.value.serverUrl
+  editingServerUrl.value = true
+  errorMsg.value = ''
+}
+
+function cancelEditServerUrl() {
+  if (busy.value) return
+  editingServerUrl.value = false
+  serverUrlDraft.value = ''
+}
+
+async function saveServerUrl() {
+  if (busy.value) return
+  const trimmed = serverUrlDraft.value.trim()
+  if (!trimmed) {
+    showError('请填写同步服务端地址')
+    return
+  }
+  if (!props.api.syncUpdateServerURL) {
+    showError('当前运行环境不支持在线切换服务端地址')
+    return
+  }
+  busy.value = true
+  errorMsg.value = ''
+  try {
+    const nextStatus = await props.api.syncUpdateServerURL(trimmed)
+    if (unmounted) return
+    ++statusSeq
+    editingServerUrl.value = false
+    serverUrlDraft.value = ''
+    serverInput.value = nextStatus.serverUrl
+    applySyncStatus(nextStatus)
+    await refreshAndEmitConfig()
+    showNotice('已更新同步服务端地址')
   } catch (err) {
     showError(err)
   } finally {
@@ -509,6 +588,9 @@ async function onLogout() {
     ++statusSeq
     clearSensitiveInputs()
     inviteCodeInput.value = ''
+    editingServerUrl.value = false
+    serverUrlDraft.value = ''
+    reauthServerTouched.value = false
     editingDeviceId.value = ''
     editingDeviceName.value = ''
     resetDeviceFetchState(true)
@@ -768,6 +850,9 @@ onMounted(() => {
     props.api.onEvent('settings:hidden', () => {
       if (unmounted) return
       clearSensitiveInputs()
+      editingServerUrl.value = false
+      serverUrlDraft.value = ''
+      reauthServerTouched.value = false
       editingDeviceId.value = ''
       editingDeviceName.value = ''
       errorMsg.value = ''
@@ -852,7 +937,7 @@ onUnmounted(() => {
             v-model="serverInput"
             data-testid="sync-input-server"
             type="text"
-            placeholder="https://sync.example.com"
+            placeholder="https://sync.example.com 或 http://192.168.1.10:8090"
             spellcheck="false"
             autocorrect="off"
             autocapitalize="off"
@@ -989,6 +1074,21 @@ onUnmounted(() => {
 
       <form class="space-y-2.5 p-3 rounded-xl border border-black/10 dark:border-white/10" @submit.prevent="onReauthenticate">
         <div>
+          <label class="block font-medium mb-1">同步服务端地址</label>
+          <input
+            v-model="reauthServerInput"
+            data-testid="sync-reauth-server"
+            type="text"
+            placeholder="https://sync.example.com 或 http://192.168.1.10:8090"
+            spellcheck="false"
+            autocorrect="off"
+            autocapitalize="off"
+            autocomplete="off"
+            class="w-full px-2.5 py-1.5 rounded-lg border border-black/15 dark:border-white/15 bg-white dark:bg-neutral-800 select-text"
+            @input="reauthServerTouched = true"
+          />
+        </div>
+        <div>
           <label class="block font-medium mb-1">重新输入账号登录密码</label>
           <PasswordInput
             v-model="reauthPassword"
@@ -1022,20 +1122,76 @@ onUnmounted(() => {
 
     <!-- 状态 3：零知识保险库待初始化 / 待解锁 (userId && state === 'vault_locked') -->
     <div v-else-if="viewMode === 'vault'" data-testid="sync-state-vault" class="space-y-3">
-      <div class="p-3 rounded-xl border border-black/10 dark:border-white/10 flex items-center justify-between">
-        <div>
-          <div class="font-medium">{{ syncStatus.username }}</div>
-          <div class="text-[11px] text-neutral-500 font-mono">{{ syncStatus.serverUrl }}</div>
+      <div class="p-3 rounded-xl border border-black/10 dark:border-white/10 space-y-2">
+        <div class="flex items-center justify-between gap-2">
+          <div class="min-w-0">
+            <div class="font-medium truncate">{{ syncStatus.username }}</div>
+            <div class="text-[11px] text-neutral-500 font-mono flex items-center gap-1.5 flex-wrap">
+              <span class="truncate">{{ syncStatus.serverUrl }}</span>
+              <button
+                v-if="!editingServerUrl && props.api.syncUpdateServerURL"
+                type="button"
+                data-testid="sync-edit-server-btn"
+                :disabled="busy"
+                class="font-sans text-blue-600 dark:text-blue-400 hover:underline disabled:opacity-50"
+                @click="startEditServerUrl"
+              >
+                修改地址
+              </button>
+            </div>
+          </div>
+          <button
+            type="button"
+            data-testid="sync-logout-btn"
+            :disabled="busy"
+            class="px-3 py-1 rounded-lg bg-neutral-200 dark:bg-neutral-700 text-red-600 dark:text-red-400 shrink-0"
+            @click="onLogout"
+          >
+            退出登录
+          </button>
         </div>
-        <button
-          type="button"
-          data-testid="sync-logout-btn"
-          :disabled="busy"
-          class="px-3 py-1 rounded-lg bg-neutral-200 dark:bg-neutral-700 text-red-600 dark:text-red-400"
-          @click="onLogout"
+
+        <form
+          v-if="editingServerUrl"
+          data-testid="sync-edit-server-form"
+          class="pt-2 border-t border-black/6 dark:border-white/8 space-y-1.5"
+          @submit.prevent="saveServerUrl"
         >
-          退出登录
-        </button>
+          <div class="flex items-center gap-1.5">
+            <input
+              v-model="serverUrlDraft"
+              data-testid="sync-edit-server-input"
+              type="text"
+              placeholder="https://sync.example.com 或 http://192.168.1.10:8090"
+              spellcheck="false"
+              autocorrect="off"
+              autocapitalize="off"
+              autocomplete="off"
+              class="flex-1 px-2.5 py-1 rounded-lg border border-black/15 dark:border-white/15 bg-white dark:bg-neutral-800 font-mono select-text"
+            />
+            <button
+              type="submit"
+              data-testid="sync-edit-server-save"
+              :disabled="busy"
+              class="px-2.5 py-1 rounded-lg bg-blue-600 text-white disabled:opacity-50"
+              @click.prevent="saveServerUrl"
+            >
+              保存
+            </button>
+            <button
+              type="button"
+              data-testid="sync-edit-server-cancel"
+              :disabled="busy"
+              class="px-2.5 py-1 rounded-lg bg-neutral-200 dark:bg-neutral-700 disabled:opacity-50"
+              @click="cancelEditServerUrl"
+            >
+              取消
+            </button>
+          </div>
+          <div class="text-[11px] text-neutral-500">
+            切换至同一服务端的局域网 IP 或公网域名时，本机历史记录与加密会话将完整保留。
+          </div>
+        </form>
       </div>
 
       <!-- 3A：首次初始化保险库 -->
@@ -1188,7 +1344,18 @@ onUnmounted(() => {
               </span>
             </div>
             <div class="text-[11px] text-neutral-500 truncate mt-0.5">
-              {{ syncStatus.serverUrl }} · 最近同步：{{ formatTimestamp(syncStatus.lastSyncAt) }}
+              {{ syncStatus.serverUrl }}
+              <button
+                v-if="!editingServerUrl && props.api.syncUpdateServerURL"
+                type="button"
+                data-testid="sync-edit-server-btn"
+                :disabled="busy"
+                class="ml-1 text-blue-600 dark:text-blue-400 hover:underline disabled:opacity-50"
+                @click="startEditServerUrl"
+              >
+                修改地址
+              </button>
+              · 最近同步：{{ formatTimestamp(syncStatus.lastSyncAt) }}
               <span v-if="syncStatus.pendingOutboxCount > 0">
                 · 待推送 {{ syncStatus.pendingOutboxCount }} 项
               </span>
@@ -1216,6 +1383,48 @@ onUnmounted(() => {
             </button>
           </div>
         </div>
+
+        <form
+          v-if="editingServerUrl"
+          data-testid="sync-edit-server-form"
+          class="pt-2 border-t border-black/6 dark:border-white/8 space-y-1.5"
+          @submit.prevent="saveServerUrl"
+        >
+          <div class="flex items-center gap-1.5">
+            <input
+              v-model="serverUrlDraft"
+              data-testid="sync-edit-server-input"
+              type="text"
+              placeholder="https://sync.example.com 或 http://192.168.1.10:8090"
+              spellcheck="false"
+              autocorrect="off"
+              autocapitalize="off"
+              autocomplete="off"
+              class="flex-1 px-2.5 py-1 rounded-lg border border-black/15 dark:border-white/15 bg-white dark:bg-neutral-800 font-mono select-text"
+            />
+            <button
+              type="submit"
+              data-testid="sync-edit-server-save"
+              :disabled="busy"
+              class="px-2.5 py-1 rounded-lg bg-blue-600 text-white disabled:opacity-50"
+              @click.prevent="saveServerUrl"
+            >
+              保存
+            </button>
+            <button
+              type="button"
+              data-testid="sync-edit-server-cancel"
+              :disabled="busy"
+              class="px-2.5 py-1 rounded-lg bg-neutral-200 dark:bg-neutral-700 disabled:opacity-50"
+              @click="cancelEditServerUrl"
+            >
+              取消
+            </button>
+          </div>
+          <div class="text-[11px] text-neutral-500">
+            切换至同一服务端的局域网 IP 或公网域名时，本机历史记录与加密会话将完整保留。
+          </div>
+        </form>
 
         <div
           v-if="syncStatus.state === 'quota_exceeded'"

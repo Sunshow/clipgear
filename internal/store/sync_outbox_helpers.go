@@ -290,6 +290,32 @@ func (s *SQLiteStore) GetSyncBinding(ctx context.Context) (*SyncBinding, error) 
 	return scanSyncBindingRows(rows)
 }
 
+func (s *SQLiteStore) UpdateSyncServerURL(ctx context.Context, serverURL string) error {
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	prev, err := getSyncBindingTx(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if prev.BoundUserID != "" {
+		if err := putSyncMetaTx(ctx, tx, syncMetaBoundServerURL, serverURL); err != nil {
+			return err
+		}
+		if err := putSyncMetaTx(ctx, tx, syncMetaLastBoundServerURL, serverURL); err != nil {
+			return err
+		}
+	} else if prev.LastBoundUserID != "" {
+		if err := putSyncMetaTx(ctx, tx, syncMetaLastBoundServerURL, serverURL); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 func (s *SQLiteStore) BindSyncAccount(
 	ctx context.Context,
 	serverURL, userID, username, deviceID string,
@@ -308,10 +334,10 @@ func (s *SQLiteStore) BindSyncAccount(
 	}
 
 	switchedAccount := false
-	if prev.BoundUserID != "" && (prev.BoundServerURL != serverURL || prev.BoundUserID != userID) {
+	if prev.BoundUserID != "" && prev.BoundUserID != userID {
 		switchedAccount = true
 	}
-	if prev.LastBoundUserID != "" && (prev.LastBoundServerURL != serverURL || prev.LastBoundUserID != userID) {
+	if prev.LastBoundUserID != "" && prev.LastBoundUserID != userID {
 		switchedAccount = true
 	}
 

@@ -114,3 +114,133 @@ func TestAPIClient_PresignedErrorMessages(t *testing.T) {
 		}
 	})
 }
+
+func TestSyncHTTPProxy_BypassesPrivateLANAndCGNAT(t *testing.T) {
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:18888")
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:18888")
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("http_proxy", "")
+	t.Setenv("https_proxy", "")
+	t.Setenv("no_proxy", "")
+
+	bypassURLs := []string{
+		"http://192.168.9.6:8090/api/v1/auth/login",
+		"http://10.0.0.12:8090/api/v1/sync/changes",
+		"http://172.20.1.5:8090/api/v1/vault",
+		"http://100.88.1.2:8090/api/v1/auth/refresh",
+		"http://127.0.0.1:8090/healthz",
+		"http://[fd00::1]:8090/api/v1/auth/login",
+		"http://[::1]:8090/api/v1/auth/login",
+		"http://localhost:8090/api/v1/auth/login",
+		"http://nas.local:8090/api/v1/auth/login",
+	}
+	for _, rawURL := range bypassURLs {
+		req, err := http.NewRequest(http.MethodGet, rawURL, nil)
+		if err != nil {
+			t.Fatalf("NewRequest(%q): %v", rawURL, err)
+		}
+		proxyURL, err := syncHTTPProxy(req)
+		if err != nil {
+			t.Fatalf("syncHTTPProxy(%q) error = %v", rawURL, err)
+		}
+		if proxyURL != nil {
+			t.Fatalf("expected direct connection (nil proxy) for LAN/private target %q, got %v", rawURL, proxyURL)
+		}
+	}
+
+	pubReq, err := http.NewRequest(http.MethodGet, "https://clip.evyla.net:8443/api/v1/auth/login", nil)
+	if err != nil {
+		t.Fatalf("NewRequest(public): %v", err)
+	}
+	pubProxy, err := syncHTTPProxy(pubReq)
+	if err != nil {
+		t.Fatalf("syncHTTPProxy(public) error = %v", err)
+	}
+	if pubProxy == nil || pubProxy.Host != "127.0.0.1:18888" {
+		t.Fatalf("expected public domain to honor HTTPS_PROXY 127.0.0.1:18888, got %v", pubProxy)
+	}
+}
+
+func TestAPIClient_GatewayHTMLSanitizationAndTransportHints(t *testing.T) {
+	t.Run("openresty 400 plain HTTP sent to HTTPS port returns clear Chinese guidance without HTML", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`<html>
+<head><title>400 The plain HTTP request was sent to HTTPS port</title></head>
+<body>
+<center><h1>400 Bad Request</h1></center>
+<center>The plain HTTP request was sent to HTTPS port</center>
+<hr><center>openresty</center>
+</body>
+</html>`))
+		}))
+		defer srv.Close()
+
+		client := newAPIClient(srv.Client(), nil, nil)
+		_, err := client.Login(context.Background(), srv.URL, syncproto.LoginRequest{
+			Username: "alice",
+			Password: "pw",
+		})
+		if err == nil {
+			t.Fatal("expected 400 error")
+		}
+		got := err.Error()
+		if strings.Contains(strings.ToLower(got), "<html") {
+			t.Fatalf("expected raw HTML tags stripped, got %q", got)
+		}
+		if !strings.Contains(got, "https://") || !strings.Contains(got, "HTTP 端口") {
+			t.Fatalf("expected actionable HTTPS/HTTP port hint, got %q", got)
+		}
+	})
+
+	t.Run("generic reverse proxy 502 HTML page extracts clean title only", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte(`<!DOCTYPE html><html><head><title>502 Bad Gateway</title></head><body><h1>502 Bad Gateway</h1><hr>nginx</body></html>`))
+		}))
+		defer srv.Close()
+
+		client := newAPIClient(srv.Client(), nil, nil)
+		_, err := client.Login(context.Background(), srv.URL, syncproto.LoginRequest{
+			Username: "alice",
+			Password: "pw",
+		})
+		if err == nil {
+			t.Fatal("expected 502 error")
+		}
+		if err.Error() != "sync api 502: 502 Bad Gateway" {
+			t.Fatalf("unexpected 502 summary: got %q", err.Error())
+		}
+	})
+
+	t.Run("transport TLS and HTTP-on-HTTPS mismatch errors wrap friendly hints while preserving cause", func(t *testing.T) {
+		cases := []struct {
+			rawErr   error
+			wantSub  string
+		}{
+			{
+				rawErr:  errors.New("Post \"https://192.168.9.6:8090/api/v1/auth/login\": http: server gave HTTP response to HTTPS client"),
+				wantSub: "改为 http://",
+			},
+			{
+				rawErr:  errors.New("tls: failed to verify certificate: x509: cannot validate certificate for 192.168.9.6 because it doesn't contain any IP SANs"),
+				wantSub: "HTTPS 证书未包含当前 IP",
+			},
+			{
+				rawErr:  errors.New("tls: failed to verify certificate: x509: certificate signed by unknown authority"),
+				wantSub: "自签名 HTTPS 证书",
+			},
+		}
+		for _, tc := range cases {
+			wrapped := humanizeSyncTransportError(tc.rawErr)
+			if !strings.Contains(wrapped.Error(), tc.wantSub) {
+				t.Fatalf("humanizeSyncTransportError(%v) = %q, missing %q", tc.rawErr, wrapped.Error(), tc.wantSub)
+			}
+			if !errors.Is(wrapped, tc.rawErr) {
+				t.Fatalf("expected original error cause preserved via %%w unwrap")
+			}
+		}
+	})
+}

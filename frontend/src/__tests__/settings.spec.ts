@@ -241,6 +241,18 @@ function createSettingsMockAPI() {
       }
       return { ...currentSyncStatus }
     }),
+    syncUpdateServerURL: vi.fn(async (serverUrl: string) => {
+      const normalized = serverUrl.includes('://') ? serverUrl : `http://${serverUrl}`
+      currentCfg = {
+        ...currentCfg,
+        syncServerUrl: normalized,
+      }
+      currentSyncStatus = {
+        ...currentSyncStatus,
+        serverUrl: normalized,
+      }
+      return { ...currentSyncStatus }
+    }),
     syncLogout: vi.fn(async () => {
       currentCfg = {
         ...currentCfg,
@@ -1560,6 +1572,104 @@ describe('SettingsView four tabs & interactions', () => {
     expect(api.resetPhrasesPosition).toHaveBeenCalledTimes(1)
     expect(api.resetScratchpadPosition).toHaveBeenCalledTimes(1)
     expect(wrapper.find('[data-testid="custom-panel-pos-card"]').exists()).toBe(false)
+
+    wrapper.unmount()
+  })
+
+  it('supports in-place LAN/public server URL switching, expired-session URL edit, and post-login UserID mismatch confirm dialog', async () => {
+    const { api, eventHandlers, setPendingTab, setConfig, setSyncStatus } = createSettingsMockAPI()
+    setPendingTab('sync')
+    setConfig({
+      syncEnabled: true,
+      syncServerUrl: 'https://clip.evyla.net:8443',
+      syncUserId: 'user-1',
+      syncUsername: 'dengni',
+    })
+    setSyncStatus({
+      state: 'idle',
+      enabled: true,
+      serverUrl: 'https://clip.evyla.net:8443',
+      userId: 'user-1',
+      username: 'dengni',
+      vaultInitialized: true,
+      vaultEpoch: 1,
+      usedBytes: 1024,
+      quotaBytes: 1024 * 1024 * 1024,
+      lastSyncAt: 1700000000000,
+      pendingOutboxCount: 0,
+    })
+
+    const wrapper = mount(SettingsView, { props: { api } })
+    await flushPromises()
+
+    // 1. 已绑定控制面板内联切换为局域网裸 IP:Port（保留本地历史与会话）
+    expect(wrapper.find('[data-testid="sync-state-panel"]').exists()).toBe(true)
+    await wrapper.find('[data-testid="sync-edit-server-btn"]').trigger('click')
+    expect(wrapper.find('[data-testid="sync-edit-server-form"]').exists()).toBe(true)
+    await wrapper.find('[data-testid="sync-edit-server-input"]').setValue('192.168.9.6:8090')
+    await wrapper.find('[data-testid="sync-edit-server-save"]').trigger('click')
+    await flushPromises()
+
+    expect(api.syncUpdateServerURL).toHaveBeenCalledWith('192.168.9.6:8090')
+    expect(wrapper.find('[data-testid="sync-edit-server-form"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="sync-state-panel"]').text()).toContain(
+      'http://192.168.9.6:8090',
+    )
+
+    // 2. 会话过期（auth_expired）界面支持直接修改服务端地址并输入密码重登
+    eventHandlers.get('sync:status')?.({
+      state: 'auth_expired',
+      enabled: true,
+      serverUrl: 'https://clip.evyla.net:8443',
+      userId: 'user-1',
+      username: 'dengni',
+      vaultInitialized: true,
+      vaultEpoch: 1,
+      usedBytes: 1024,
+      quotaBytes: 1024 * 1024 * 1024,
+      lastSyncAt: 1700000000000,
+      pendingOutboxCount: 0,
+    })
+    await flushPromises()
+    await wrapper.find('[data-testid="sync-reauth-server"]').setValue('http://192.168.9.6:8090')
+    await wrapper.find('[data-testid="sync-reauth-password"]').setValue('pw-123')
+    await wrapper.find('[data-testid="sync-reauth-submit"]').trigger('click')
+    await flushPromises()
+    expect(api.syncLogin).toHaveBeenCalledWith({
+      serverUrl: 'http://192.168.9.6:8090',
+      username: 'dengni',
+      password: 'pw-123',
+    })
+
+    // 3. 退登后连接另一台独立服务端上的同名不同 UserID 账号：checkSyncAccountSwitch 放行后，
+    //    后端 syncLogin 返回 ClearLocalOnSwitch 错误时自动弹出二次确认黄框
+    await wrapper.find('[data-testid="sync-logout-btn"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="sync-state-unauth"]').exists()).toBe(true)
+
+    await wrapper.find('[data-testid="sync-input-server"]').setValue('http://10.0.0.99:8090')
+    await wrapper.find('[data-testid="sync-input-username"]').setValue('dengni')
+    await wrapper.find('[data-testid="sync-input-password"]').setValue('other-pw')
+    vi.mocked(api.syncLogin).mockRejectedValueOnce(
+      new Error(
+        'switching to a different sync account requires ClearLocalOnSwitch confirmation (previous account: dengni)',
+      ),
+    )
+    await wrapper.find('[data-testid="sync-auth-submit"]').trigger('click')
+    await flushPromises()
+
+    const confirmBox = wrapper.find('[data-testid="sync-switch-confirm"]')
+    expect(confirmBox.exists()).toBe(true)
+    expect(confirmBox.text()).toContain('dengni')
+
+    await wrapper.find('[data-testid="sync-switch-confirm-btn"]').trigger('click')
+    await flushPromises()
+    expect(api.syncLogin).toHaveBeenLastCalledWith({
+      serverUrl: 'http://10.0.0.99:8090',
+      username: 'dengni',
+      password: 'other-pw',
+      clearLocalOnSwitch: true,
+    })
 
     wrapper.unmount()
   })
