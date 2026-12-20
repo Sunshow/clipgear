@@ -167,6 +167,7 @@ type Store interface {
 	GetStoredUserSettings(ctx context.Context) (*syncproto.UserSettingsPayload, int64, error)
 
 	BindSyncAccount(ctx context.Context, serverURL, userID, username, deviceID string, epoch int, nowMs int64) error
+	UpdateSyncServerURL(ctx context.Context, serverURL string) error
 	GetSyncBinding(ctx context.Context) (*SyncBinding, error)
 	ClearSyncBinding(ctx context.Context) error
 	ResetLocalDataForAccountSwitch(ctx context.Context) error

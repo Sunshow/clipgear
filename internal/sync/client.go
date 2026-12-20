@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"runtime"
 	"strconv"
@@ -105,13 +106,65 @@ func extractMissingBlobIDs(err error) ([]string, bool) {
 	return append([]string(nil), apiErr.MissingBlobIDs...), true
 }
 
+var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
+// isDirectBypassHost 判断目标主机是否为回环、局域网主机名、RFC1918 私有网段、IPv6 内网或 CGNAT/Tailscale 组网地址。
+// 命中时直接绕过系统环境变量 HTTP_PROXY / HTTPS_PROXY，避免局域网 NAS 直连请求误走代理。
+func isDirectBypassHost(host string) bool {
+	h := strings.TrimSpace(strings.ToLower(host))
+	if h == "" {
+		return false
+	}
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") || strings.HasSuffix(h, ".local") {
+		return true
+	}
+	if idx := strings.IndexByte(h, '%'); idx >= 0 {
+		h = h[:idx]
+	}
+	addr, err := netip.ParseAddr(h)
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	return addr.IsLoopback() ||
+		addr.IsPrivate() ||
+		addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() ||
+		cgnatPrefix.Contains(addr)
+}
+
+func syncHTTPProxy(req *http.Request) (*url.URL, error) {
+	if req != nil && req.URL != nil && isDirectBypassHost(req.URL.Hostname()) {
+		return nil, nil
+	}
+	return http.ProxyFromEnvironment(req)
+}
+
+func humanizeSyncTransportError(err error) error {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return err
+	}
+	lower := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(lower, "server gave http response to https client"):
+		return fmt.Errorf("该端口为纯 HTTP 服务，请将服务端地址开头从 https:// 改为 http:// (%w)", err)
+	case strings.Contains(lower, "doesn't contain any ip sans") ||
+		strings.Contains(lower, "cannot validate certificate for"):
+		return fmt.Errorf("HTTPS 证书未包含当前 IP 地址，局域网建议直连同步服务容器自身的 HTTP 端口，如 http://IP:8090 (%w)", err)
+	case strings.Contains(lower, "certificate signed by unknown authority"):
+		return fmt.Errorf("服务端使用了不受信任的自签名 HTTPS 证书，局域网建议直连同步服务容器自身的 HTTP 端口 (%w)", err)
+	default:
+		return err
+	}
+}
+
 func newDefaultHTTPClient() *http.Client {
 	dialer := &net.Dialer{
 		Timeout:   10 * time.Second,
 		KeepAlive: 30 * time.Second,
 	}
 	tr := &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
+		Proxy:                 syncHTTPProxy,
 		DialContext:           dialer.DialContext,
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          32,
@@ -381,7 +434,7 @@ func (c *APIClient) doRawJSON(
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return err
+		return humanizeSyncTransportError(err)
 	}
 	defer resp.Body.Close()
 
@@ -393,13 +446,7 @@ func (c *APIClient) doRawJSON(
 	if resp.StatusCode >= http.StatusBadRequest {
 		var errDto syncproto.ErrorResponse
 		_ = json.Unmarshal(rawResp, &errDto)
-		msg := strings.TrimSpace(errDto.Message)
-		if msg == "" {
-			msg = strings.TrimSpace(string(rawResp))
-		}
-		if msg == "" {
-			msg = http.StatusText(resp.StatusCode)
-		}
+		msg := summarizeAPIErrorMessage(resp.StatusCode, errDto.Message, rawResp)
 		return &APIError{
 			StatusCode:     resp.StatusCode,
 			Code:           errDto.Code,
@@ -433,6 +480,20 @@ func (c *APIClient) Login(ctx context.Context, serverURL string, req syncproto.L
 	}
 	var resp syncproto.AuthResponse
 	if err := c.doRawJSON(ctx, platform.NormalizeServerURL(serverURL), http.MethodPost, "/api/v1/auth/login", "", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// RefreshOnce 向指定服务端地址发起一次无内存状态副作用的令牌刷新，用于在线切换服务端地址时核验目标地址是否为同一服务端实例。
+func (c *APIClient) RefreshOnce(ctx context.Context, serverURL, userID, deviceID, refreshToken string) (*syncproto.RefreshResponse, error) {
+	var resp syncproto.RefreshResponse
+	err := c.doRawJSON(ctx, platform.NormalizeServerURL(serverURL), http.MethodPost, "/api/v1/auth/refresh", "", syncproto.RefreshRequest{
+		UserID:       strings.TrimSpace(userID),
+		DeviceID:     strings.TrimSpace(deviceID),
+		RefreshToken: strings.TrimSpace(refreshToken),
+	}, &resp)
+	if err != nil {
 		return nil, err
 	}
 	return &resp, nil
@@ -566,7 +627,7 @@ func (c *APIClient) PutPresigned(ctx context.Context, uploadURL string, cipherBy
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return err
+		return humanizeSyncTransportError(err)
 	}
 	defer resp.Body.Close()
 
@@ -590,7 +651,7 @@ func (c *APIClient) GetPresigned(ctx context.Context, downloadURL string) ([]byt
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, humanizeSyncTransportError(err)
 	}
 	defer resp.Body.Close()
 
@@ -698,4 +759,90 @@ func compactPresignedErrorText(s string) string {
 		return string(runes[:maxPresignedErrDetailRunes]) + "..."
 	}
 	return singleLine
+}
+
+func extractHTMLTitleText(raw string) string {
+	lower := strings.ToLower(raw)
+	start := strings.Index(lower, "<title")
+	if start < 0 {
+		return ""
+	}
+	gt := strings.IndexByte(lower[start:], '>')
+	if gt < 0 {
+		return ""
+	}
+	contentStart := start + gt + 1
+	end := strings.Index(lower[contentStart:], "</title>")
+	if end < 0 {
+		return ""
+	}
+	title := raw[contentStart : contentStart+end]
+	// 剥离可能嵌套的 HTML 标签
+	var b strings.Builder
+	inTag := false
+	for _, r := range title {
+		switch {
+		case r == '<':
+			inTag = true
+		case r == '>':
+			inTag = false
+		case !inTag:
+			b.WriteRune(r)
+		}
+	}
+	return compactPresignedErrorText(b.String())
+}
+
+func isLikelyHTMLPayload(lower string) bool {
+	return strings.HasPrefix(lower, "<!doctype html") ||
+		strings.HasPrefix(lower, "<html") ||
+		strings.Contains(lower, "<html") ||
+		strings.Contains(lower, "<head>") ||
+		strings.Contains(lower, "<body>")
+}
+
+// summarizeAPIErrorMessage 提取安全可读的 API 错误摘要，自动清洗反向代理返回的 HTML 错误页并对 HTTP/HTTPS 端口混用给出中文提示。
+func summarizeAPIErrorMessage(statusCode int, parsedMsg string, rawResp []byte) string {
+	if msg := strings.TrimSpace(parsedMsg); msg != "" {
+		return msg
+	}
+	fallback := http.StatusText(statusCode)
+	if fallback == "" {
+		fallback = fmt.Sprintf("HTTP %d", statusCode)
+	}
+	if len(rawResp) == 0 || !utf8.Valid(rawResp) || bytes.IndexByte(rawResp, 0) >= 0 {
+		return fallback
+	}
+	trimmed := strings.TrimSpace(string(rawResp))
+	if trimmed == "" {
+		return fallback
+	}
+
+	if strings.HasPrefix(trimmed, "{") {
+		var altErr struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal([]byte(trimmed), &altErr) == nil {
+			if errText := compactPresignedErrorText(altErr.Error); errText != "" {
+				return errText
+			}
+		}
+	}
+
+	lower := strings.ToLower(trimmed)
+	if strings.Contains(lower, "plain http request was sent to https port") {
+		return "该端口启用了 HTTPS，请将地址开头改为 https://（或改填同步服务容器自身的 HTTP 端口，如 8090）"
+	}
+
+	if isLikelyHTMLPayload(lower) {
+		if title := extractHTMLTitleText(trimmed); title != "" {
+			return title
+		}
+		return fallback
+	}
+
+	if clean := compactPresignedErrorText(trimmed); clean != "" {
+		return clean
+	}
+	return fallback
 }

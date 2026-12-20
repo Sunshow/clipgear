@@ -2668,3 +2668,158 @@ func TestSyncE2E_LegacyPhrasesAndIndependentSlotWrites(t *testing.T) {
 		t.Fatalf("concurrent writes: A=%v B=%v", contents(a), converged)
 	}
 }
+
+func TestSyncE2E_SameAccountServerURLSwitch_BareLANIP_AndDistinctServerGuard(t *testing.T) {
+	ctx := context.Background()
+	srv := newSyncTestServer(t)
+	// 为同一后端实例额外启动第二个 HTTP 监听端口，模拟家庭 NAS 同时拥有公网入口与局域网 IP:Port 直连入口
+	lanSrv := httptest.NewServer(srv.apiSrv.Handler())
+	t.Cleanup(lanSrv.Close)
+	bareLANAddr := strings.TrimPrefix(lanSrv.URL, "http://") // 例如 "127.0.0.1:54321"（无 http:// 协议头）
+
+	// 另启一套完全独立的第二服务端，用于验证同名但不同 UserID 账号绝不误合并
+	independentSrv := newSyncTestServer(t)
+
+	clientDesktop := newDesktopTestClient(t, "HomeDesktop", "dev-home-pc")
+	clientLaptop := newDesktopTestClient(t, "MobileLaptop", "dev-laptop")
+	srcApp := platform.AppInfo{BundleID: "com.apple.TextEdit", Name: "TextEdit"}
+
+	// 1. 台式机初始通过公网入口注册并初始化保险库，写入一条剪贴板记录
+	regSt, err := clientDesktop.engine.Register(ctx, model.SyncAuthInput{
+		ServerURL:  srv.httpSrv.URL,
+		Username:   "dengni",
+		Password:   "login-secret-123",
+		DeviceName: "Home Desktop",
+	})
+	if err != nil {
+		t.Fatalf("Register desktop: %v", err)
+	}
+	userID := regSt.UserID
+	if _, err := clientDesktop.engine.InitVault(ctx, "vault-master-pw"); err != nil {
+		t.Fatalf("InitVault desktop: %v", err)
+	}
+	if err := clientDesktop.hist.Ingest(ctx, capture.IngestPayload{
+		PrimaryType: model.TypeText,
+		PlainText:   "clip-before-lan-switch",
+		SourceApp:   srcApp,
+	}); err != nil {
+		t.Fatalf("Ingest initial clip: %v", err)
+	}
+	if _, err := clientDesktop.engine.TriggerSyncNow(ctx); err != nil {
+		t.Fatalf("TriggerSyncNow initial: %v", err)
+	}
+
+	// 笔记本始终通过原公网地址连接同一账号
+	if _, err := clientLaptop.engine.Login(ctx, model.SyncAuthInput{
+		ServerURL:  srv.httpSrv.URL,
+		Username:   "dengni",
+		Password:   "login-secret-123",
+		DeviceName: "Mobile Laptop",
+	}); err != nil {
+		t.Fatalf("Login laptop: %v", err)
+	}
+	if _, err := clientLaptop.engine.UnlockVault(ctx, "vault-master-pw"); err != nil {
+		t.Fatalf("UnlockVault laptop: %v", err)
+	}
+
+	// 2. 若在线尝试切换到另一台不认识当前设备会话的独立服务端，必须拒绝且不破坏现有连接与凭据
+	if _, err := clientDesktop.engine.UpdateServerURL(ctx, independentSrv.httpSrv.URL); err == nil {
+		t.Fatal("expected UpdateServerURL to independent server to fail")
+	}
+	if curCfg := clientDesktop.cfgMgr.Get(); curCfg.SyncServerURL != srv.httpSrv.URL {
+		t.Fatalf("expected SyncServerURL unchanged after failed switch, got %q", curCfg.SyncServerURL)
+	}
+
+	// 3. 在线无损切换到裸局域网 IP:Port（不带 http://）：免密码、不清空本地历史、保留游标与已解锁保险库并自动重连 WebSocket
+	bindingBefore, _ := clientDesktop.store.GetSyncBinding(ctx)
+	switchedSt, err := clientDesktop.engine.UpdateServerURL(ctx, bareLANAddr)
+	if err != nil {
+		t.Fatalf("UpdateServerURL(bareLANAddr=%q) error = %v", bareLANAddr, err)
+	}
+	if switchedSt.ServerURL != lanSrv.URL || (switchedSt.State != model.SyncStateIdle && switchedSt.State != model.SyncStateSyncing) {
+		t.Fatalf("expected normalized serverUrl=%q & active unlocked state (idle/syncing), got %+v", lanSrv.URL, switchedSt)
+	}
+	bindingAfter, _ := clientDesktop.store.GetSyncBinding(ctx)
+	if bindingAfter.BoundServerURL != lanSrv.URL || bindingAfter.LastPulledSeq < bindingBefore.LastPulledSeq {
+		t.Fatalf("expected BoundServerURL=%q and cursor preserved (>= %d), got %+v", lanSrv.URL, bindingBefore.LastPulledSeq, bindingAfter)
+	}
+	// 旧地址钥匙串条目已清理，新地址钥匙串条目已就位
+	if _, oldErr := clientDesktop.mockPlat.GetSecret(platform.FormatCredentialAccount(srv.httpSrv.URL, userID)); !errors.Is(oldErr, platform.ErrSecretNotFound) {
+		t.Fatalf("expected old server credential cleaned up, got err=%v", oldErr)
+	}
+	if _, newErr := clientDesktop.mockPlat.GetSecret(platform.FormatCredentialAccount(lanSrv.URL, userID)); newErr != nil {
+		t.Fatalf("expected new LAN server credential persisted, got err=%v", newErr)
+	}
+
+	// 验证台式机（走局域网入口）与笔记本（走公网入口）双向实时同步完全正常
+	if err := clientLaptop.hist.Ingest(ctx, capture.IngestPayload{
+		PrimaryType: model.TypeText,
+		PlainText:   "from-laptop-via-public",
+		SourceApp:   srcApp,
+	}); err != nil {
+		t.Fatalf("Ingest on laptop: %v", err)
+	}
+	waitForCondition(t, 5*time.Second, "desktop on LAN URL receives clip pushed by laptop on public URL", func() bool {
+		res, lErr := clientDesktop.hist.ListItems(ctx, model.ListQuery{Filter: model.FilterAll, Keyword: "from-laptop-via-public", Limit: 10})
+		return lErr == nil && len(res.Items) == 1
+	})
+
+	// 4. 退登后换回原公网地址登录同一账号 vs 登录独立服务端上的同名不同 UserID 账号
+	if _, err := clientDesktop.engine.Logout(ctx); err != nil {
+		t.Fatalf("Logout desktop: %v", err)
+	}
+	// 退登期间本地新增一条剪贴板记录，验证换地址登录同一账号时不会被清空且能同步上云
+	if err := clientDesktop.hist.Ingest(ctx, capture.IngestPayload{
+		PrimaryType: model.TypeText,
+		PlainText:   "offline-clip-kept-across-url-change",
+		SourceApp:   srcApp,
+	}); err != nil {
+		t.Fatalf("Ingest offline clip: %v", err)
+	}
+
+	// 同用户名仅地址改变时 CheckAccountSwitch 不提前弹黄框拦截
+	swSameUser, err := clientDesktop.engine.CheckAccountSwitch(ctx, srv.httpSrv.URL, "dengni")
+	if err != nil || swSameUser.NeedsConfirm {
+		t.Fatalf("expected NeedsConfirm=false for same username across URL change, got (%+v, %v)", swSameUser, err)
+	}
+
+	// 在另一台独立服务端注册同名账号 "dengni"（生成不同的 UserID）：未传 ClearLocalOnSwitch 时必须被真实 UserID 核验拦截！
+	otherPeer := newDesktopTestClient(t, "OtherSeed", "dev-other-seed")
+	if _, err := otherPeer.engine.Register(ctx, model.SyncAuthInput{
+		ServerURL:  independentSrv.httpSrv.URL,
+		Username:   "dengni",
+		Password:   "other-pass-999",
+		DeviceName: "Other Seed",
+	}); err != nil {
+		t.Fatalf("seed same-named user on independentSrv: %v", err)
+	}
+	if _, err := clientDesktop.engine.Login(ctx, model.SyncAuthInput{
+		ServerURL:          independentSrv.httpSrv.URL,
+		Username:           "dengni",
+		Password:           "other-pass-999",
+		ClearLocalOnSwitch: false,
+	}); !errors.Is(err, gosync.ErrAccountSwitchConfirmRequired) {
+		t.Fatalf("expected ErrAccountSwitchConfirmRequired for same-username different-UserID server, got %v", err)
+	}
+
+	// 登录回同一服务端（原公网地址，UserID 一致）：无需 ClearLocalOnSwitch，本地全部记录完好保留
+	reloginSt, err := clientDesktop.engine.Login(ctx, model.SyncAuthInput{
+		ServerURL:          srv.httpSrv.URL,
+		Username:           "dengni",
+		Password:           "login-secret-123",
+		ClearLocalOnSwitch: false,
+	})
+	if err != nil {
+		t.Fatalf("Login same account on original URL without ClearLocalOnSwitch: %v", err)
+	}
+	if reloginSt.UserID != userID {
+		t.Fatalf("unexpected userID %q", reloginSt.UserID)
+	}
+	if _, err := clientDesktop.engine.UnlockVault(ctx, "vault-master-pw"); err != nil {
+		t.Fatalf("UnlockVault after relogin: %v", err)
+	}
+	waitForCondition(t, 5*time.Second, "offline clip preserved across URL switch syncs to laptop", func() bool {
+		res, lErr := clientLaptop.hist.ListItems(ctx, model.ListQuery{Filter: model.FilterAll, Keyword: "offline-clip-kept-across-url-change", Limit: 10})
+		return lErr == nil && len(res.Items) == 1
+	})
+}

@@ -30,6 +30,8 @@
 	<true/>
 	<key>NSScreenCaptureUsageDescription</key>
 	<string>ClipGear 仅在您主动启用并使用截图功能时，需要屏幕录制权限以捕捉屏幕或窗口画面。</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>ClipGear 在连接您局域网内的自建云同步服务（如家庭 NAS）时需要访问本地网络。</string>
 	<key>NSSupportsAutomaticGraphicsSwitching</key>
 	<true/>
 	<key>NSHumanReadableCopyright</key>

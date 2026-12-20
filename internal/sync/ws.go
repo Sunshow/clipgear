@@ -94,9 +94,12 @@ func dialWSOnce(ctx context.Context, httpClient *http.Client, wsURL, bearerToken
 			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 			_ = resp.Body.Close()
 			_ = json.Unmarshal(raw, &errDto)
+			if strings.TrimSpace(errDto.Message) == "" && len(raw) > 0 {
+				errDto.Message = summarizeAPIErrorMessage(status, "", raw)
+			}
 		}
 	}
-	return nil, status, errDto, err
+	return nil, status, errDto, humanizeSyncTransportError(err)
 }
 
 func (e *Engine) runWSLoop(wsCtx context.Context, gen uint64, serverURL string) {

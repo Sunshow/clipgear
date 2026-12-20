@@ -69,6 +69,7 @@ export interface BackendAPI {
   checkSyncAccountSwitch(serverUrl: string, username: string): Promise<SyncAccountSwitchCheck>
   syncRegister(input: SyncAuthInput): Promise<SyncStatus>
   syncLogin(input: SyncAuthInput): Promise<SyncStatus>
+  syncUpdateServerURL?(serverUrl: string): Promise<SyncStatus>
   syncLogout(): Promise<SyncStatus>
   syncInitVault(syncPassphrase: string): Promise<SyncStatus>
   syncUnlockVault(syncPassphrase: string): Promise<SyncStatus>
@@ -185,6 +186,8 @@ export const defaultBackendAPI: BackendAPI = {
     Call.ByName(BINDING_PREFIX + 'CheckSyncAccountSwitch', serverUrl, username),
   syncRegister: (input) => Call.ByName(BINDING_PREFIX + 'SyncRegister', input),
   syncLogin: (input) => Call.ByName(BINDING_PREFIX + 'SyncLogin', input),
+  syncUpdateServerURL: (serverUrl) =>
+    Call.ByName(BINDING_PREFIX + 'SyncUpdateServerURL', serverUrl),
   syncLogout: () => Call.ByName(BINDING_PREFIX + 'SyncLogout'),
   syncInitVault: (syncPassphrase) => Call.ByName(BINDING_PREFIX + 'SyncInitVault', syncPassphrase),
   syncUnlockVault: (syncPassphrase) =>

@@ -1,6 +1,7 @@
 package sync
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -40,6 +41,7 @@ type Controller interface {
 	CheckAccountSwitch(ctx context.Context, serverURL, username string) (*model.SyncAccountSwitchCheck, error)
 	Register(ctx context.Context, input model.SyncAuthInput) (*model.SyncStatus, error)
 	Login(ctx context.Context, input model.SyncAuthInput) (*model.SyncStatus, error)
+	UpdateServerURL(ctx context.Context, newServerURL string) (*model.SyncStatus, error)
 	Logout(ctx context.Context) (*model.SyncStatus, error)
 
 	InitVault(ctx context.Context, syncPassphrase string) (*model.SyncStatus, error)
@@ -764,10 +766,16 @@ func (e *Engine) emitStatusAsync() {
 	}
 }
 
-// CheckAccountSwitch 比对活跃绑定与退登历史记忆（LastBoundServerURL / LastBoundUsername），精准识别跨账号切换。
+// CheckAccountSwitch 比对活跃绑定与退登历史记忆（LastBoundServerURL / LastBoundUsername），识别跨账号切换。
+// 当用户名一致仅服务端连接地址改变（如同一 NAS 在公网域名与局域网 IP 之间切换）时不提前拦截，交由登录响应中的真实 UserID 权威校验。
 func (e *Engine) CheckAccountSwitch(ctx context.Context, serverURL, username string) (*model.SyncAccountSwitchCheck, error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if strings.TrimSpace(serverURL) != "" {
+		if _, err := platform.ValidateAndNormalizeServerURL(serverURL); err != nil {
+			return nil, err
+		}
 	}
 	binding, err := e.store.GetSyncBinding(ctx)
 	if err != nil {
@@ -787,13 +795,9 @@ func (e *Engine) CheckAccountSwitch(ctx context.Context, serverURL, username str
 		return &model.SyncAccountSwitchCheck{NeedsConfirm: false}, nil
 	}
 
-	normTargetServer := platform.NormalizeServerURL(serverURL)
-	normPrevServer := platform.NormalizeServerURL(prevServer)
 	targetUser := strings.TrimSpace(username)
-
-	diffServer := normPrevServer != "" && normTargetServer != "" && normPrevServer != normTargetServer
 	diffUsername := prevUsername != "" && targetUser != "" && prevUsername != targetUser
-	if diffServer || diffUsername {
+	if diffUsername {
 		return &model.SyncAccountSwitchCheck{
 			NeedsConfirm:   true,
 			BoundServerURL: prevServer,
@@ -815,10 +819,13 @@ func (e *Engine) authenticateSession(ctx context.Context, input model.SyncAuthIn
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	normServer := platform.NormalizeServerURL(input.ServerURL)
 	username := strings.TrimSpace(input.Username)
-	if normServer == "" || username == "" || input.Password == "" {
+	if strings.TrimSpace(input.ServerURL) == "" || username == "" || input.Password == "" {
 		return nil, errors.New("serverUrl, username, and password are required")
+	}
+	normServer, urlErr := platform.ValidateAndNormalizeServerURL(input.ServerURL)
+	if urlErr != nil {
+		return nil, urlErr
 	}
 
 	e.sessionOpMu.Lock()
@@ -859,17 +866,24 @@ func (e *Engine) authenticateSession(ctx context.Context, input model.SyncAuthIn
 		return nil, err
 	}
 
-	// 双重核验服务端返回的真实 UserID，防止同名跨库场景下未确认合并
+	// 双重核验服务端返回的真实 UserID：
+	// - 若 UserID 不同（包括两台独立服务端上的同名账号），严格拦截并要求确认清空本地旧历史；
+	// - 若 UserID 相同（同一服务端在公网域名与局域网 IP 之间切换），保留本地历史并迁移已缓存的保险库密钥。
 	bindingBefore, _ := e.store.GetSyncBinding(ctx)
 	prevUID := bindingBefore.BoundUserID
 	prevSrv := bindingBefore.BoundServerURL
+	prevName := bindingBefore.BoundUsername
 	if prevUID == "" {
 		prevUID = bindingBefore.LastBoundUserID
 		prevSrv = bindingBefore.LastBoundServerURL
+		prevName = bindingBefore.LastBoundUsername
 	}
-	switchedByUID := prevUID != "" && (platform.NormalizeServerURL(prevSrv) != normServer || prevUID != authResp.UserID)
-	if switchedByUID && !input.ClearLocalOnSwitch {
+	differentUser := prevUID != "" && prevUID != authResp.UserID
+	if differentUser && !input.ClearLocalOnSwitch {
 		_ = e.client.LogoutWithToken(ctx, normServer, authResp.AccessToken)
+		if prevName != "" {
+			return nil, fmt.Errorf("%w (previous account: %s)", ErrAccountSwitchConfirmRequired, prevName)
+		}
 		return nil, ErrAccountSwitchConfirmRequired
 	}
 
@@ -880,12 +894,15 @@ func (e *Engine) authenticateSession(ctx context.Context, input model.SyncAuthIn
 	e.mu.Lock()
 	e.gen++
 	newGen := e.gen
+	prevVaultMeta := e.vaultMeta
 	e.keyRing = nil
 	e.mu.Unlock()
 	e.blobTransfer.ClearSessionState()
 
 	oldCfg := e.cfgMgr.Get()
-	if switchedByUID && oldCfg.SyncUserID != "" && e.creds != nil {
+	oldCfgSrvNorm := platform.NormalizeServerURL(oldCfg.SyncServerURL)
+	prevSrvNorm := platform.NormalizeServerURL(prevSrv)
+	if differentUser && oldCfg.SyncUserID != "" && e.creds != nil {
 		_ = e.creds.DeleteSecret(platform.FormatCredentialAccount(oldCfg.SyncServerURL, oldCfg.SyncUserID))
 	}
 	if input.ClearLocalOnSwitch {
@@ -909,8 +926,34 @@ func (e *Engine) authenticateSession(ctx context.Context, input model.SyncAuthIn
 	var restoredKR *crypto.KeyRing
 	var savedCred storedCredential
 	if !input.ClearLocalOnSwitch && authResp.Vault.Initialized && authResp.Vault.VaultEpoch > 0 {
-		if existingCred, cErr := e.loadStoredCredential(normServer, authResp.UserID); cErr == nil &&
-			existingCred.VaultKeyBase64 != "" && existingCred.VaultEpoch == authResp.Vault.VaultEpoch {
+		tryLoadCred := func(candidateServer string) (storedCredential, bool) {
+			if candidateServer == "" {
+				return storedCredential{}, false
+			}
+			c, cErr := e.loadStoredCredential(candidateServer, authResp.UserID)
+			if cErr != nil || c.VaultKeyBase64 == "" || c.VaultEpoch != authResp.Vault.VaultEpoch {
+				return storedCredential{}, false
+			}
+			return c, true
+		}
+
+		existingCred, foundCred := tryLoadCred(normServer)
+		if !foundCred && !differentUser {
+			// 同账号更换连接地址（如 auth_expired 状态下从公网域名改为局域网 IP 重登）时，自动从旧地址凭据槽迁移 VaultKey
+			vaultSaltCompatible := len(prevVaultMeta.VaultSalt) == 0 ||
+				len(authResp.Vault.VaultSalt) == 0 ||
+				prevVaultMeta.VaultEpoch != authResp.Vault.VaultEpoch ||
+				bytes.Equal(prevVaultMeta.VaultSalt, authResp.Vault.VaultSalt)
+			if vaultSaltCompatible {
+				if prevSrvNorm != normServer {
+					existingCred, foundCred = tryLoadCred(prevSrvNorm)
+				}
+				if !foundCred && oldCfg.SyncUserID == authResp.UserID && oldCfgSrvNorm != normServer {
+					existingCred, foundCred = tryLoadCred(oldCfgSrvNorm)
+				}
+			}
+		}
+		if foundCred {
 			if vkBytes, dErr := base64.StdEncoding.DecodeString(existingCred.VaultKeyBase64); dErr == nil {
 				if kr, kErr := crypto.NewKeyRing(vkBytes); kErr == nil {
 					restoredKR = kr
@@ -924,6 +967,14 @@ func (e *Engine) authenticateSession(ctx context.Context, input model.SyncAuthIn
 	if err := e.saveStoredCredential(normServer, authResp.UserID, savedCred); err != nil {
 		e.cycleMu.Unlock()
 		return nil, err
+	}
+	if !differentUser && e.creds != nil {
+		if prevSrvNorm != "" && prevSrvNorm != normServer {
+			_ = e.creds.DeleteSecret(platform.FormatCredentialAccount(prevSrvNorm, authResp.UserID))
+		}
+		if oldCfg.SyncUserID == authResp.UserID && oldCfgSrvNorm != "" && oldCfgSrvNorm != normServer && oldCfgSrvNorm != prevSrvNorm {
+			_ = e.creds.DeleteSecret(platform.FormatCredentialAccount(oldCfgSrvNorm, authResp.UserID))
+		}
 	}
 
 	if _, err := e.cfgMgr.Update(func(c *config.AppConfig) error {
@@ -970,6 +1021,123 @@ func (e *Engine) authenticateSession(ctx context.Context, input model.SyncAuthIn
 
 	e.reconcileWS()
 	if restoredKR != nil {
+		e.wakeImmediate()
+	}
+	e.emitStatusAsync()
+	return e.GetStatus(ctx)
+}
+
+// UpdateServerURL 在已绑定会话下无损切换服务端连接地址（例如在同一 NAS 的公网域名与局域网 IP 之间切换）。
+// 切换前先用当前设备的 RefreshToken 向新地址实弹验证是否为同一服务端实例，验证通过后原子迁移钥匙串凭据并保留本地历史、同步游标与保险库密钥。
+func (e *Engine) UpdateServerURL(ctx context.Context, newServerURL string) (*model.SyncStatus, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	normServer, err := platform.ValidateAndNormalizeServerURL(newServerURL)
+	if err != nil {
+		return nil, err
+	}
+
+	e.sessionOpMu.Lock()
+	defer e.sessionOpMu.Unlock()
+
+	cfg := e.cfgMgr.Get()
+	userID := strings.TrimSpace(cfg.SyncUserID)
+	oldServer := platform.NormalizeServerURL(cfg.SyncServerURL)
+	if userID == "" {
+		return nil, ErrNotAuthenticated
+	}
+
+	e.mu.RLock()
+	curCircuit := e.circuit
+	e.mu.RUnlock()
+	if curCircuit == circuitAuthExpired {
+		return nil, errors.New("当前登录会话已失效，请在重新登录表单中修改服务端地址并输入密码恢复连接")
+	}
+
+	if normServer == oldServer {
+		if cfg.SyncServerURL != normServer {
+			_, _ = e.cfgMgr.Update(func(c *config.AppConfig) error {
+				c.SyncServerURL = normServer
+				return nil
+			})
+			_ = e.store.UpdateSyncServerURL(ctx, normServer)
+		}
+		e.reconcileWS()
+		e.wakeImmediate()
+		return e.GetStatus(ctx)
+	}
+
+	oldCred, _ := e.loadStoredCredential(oldServer, userID)
+	authSnap := e.client.snapshotAuth()
+	refreshTok := strings.TrimSpace(authSnap.refreshToken)
+	if refreshTok == "" {
+		refreshTok = strings.TrimSpace(oldCred.RefreshToken)
+	}
+	if refreshTok == "" {
+		return nil, errors.New("未找到有效会话凭据，请重新登录后再试")
+	}
+
+	refCtx, cancel := context.WithTimeout(ctx, defaultRefreshTimeout)
+	refResp, refErr := e.client.RefreshOnce(refCtx, normServer, userID, cfg.DeviceID, refreshTok)
+	cancel()
+	if refErr != nil {
+		if isAuthFatalError(refErr) {
+			return nil, errors.New("目标地址拒绝了当前设备会话，请确认该地址指向同一同步服务端（若为全新服务端请先退出登录）")
+		}
+		return nil, refErr
+	}
+
+	e.stopWS()
+
+	e.cycleMu.Lock()
+	newCred := storedCredential{
+		RefreshToken:   refResp.RefreshToken,
+		VaultKeyBase64: oldCred.VaultKeyBase64,
+		VaultEpoch:     oldCred.VaultEpoch,
+	}
+	if err := e.saveStoredCredential(normServer, userID, newCred); err != nil {
+		e.cycleMu.Unlock()
+		return nil, err
+	}
+	if err := e.store.UpdateSyncServerURL(ctx, normServer); err != nil {
+		e.cycleMu.Unlock()
+		return nil, err
+	}
+	if _, err := e.cfgMgr.Update(func(c *config.AppConfig) error {
+		c.SyncServerURL = normServer
+		return nil
+	}); err != nil {
+		e.cycleMu.Unlock()
+		return nil, err
+	}
+	if oldServer != "" && oldServer != normServer && e.creds != nil {
+		_ = e.creds.DeleteSecret(platform.FormatCredentialAccount(oldServer, userID))
+	}
+
+	e.mu.Lock()
+	e.gen++
+	newGen := e.gen
+	hasKR := e.keyRing != nil
+	e.lastError = ""
+	if e.circuit == circuitNone {
+		switch {
+		case !e.cfgMgr.Get().SyncEnabled:
+			e.state = model.SyncStateDisabled
+		case !hasKR:
+			e.state = model.SyncStateVaultLocked
+		default:
+			e.state = model.SyncStateIdle
+		}
+	}
+	e.mu.Unlock()
+
+	e.blobTransfer.ClearSessionState()
+	e.client.setSession(newGen, normServer, userID, cfg.DeviceID, refResp.AccessToken, refResp.RefreshToken, refResp.ExpiresAt)
+	e.cycleMu.Unlock()
+
+	e.reconcileWS()
+	if hasKR {
 		e.wakeImmediate()
 	}
 	e.emitStatusAsync()
