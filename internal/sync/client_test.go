@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -116,12 +117,15 @@ func TestAPIClient_PresignedErrorMessages(t *testing.T) {
 }
 
 func TestSyncHTTPProxy_BypassesPrivateLANAndCGNAT(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		// Windows 环境变量名不区分大小写，设置小写空值会直接覆盖掉大写 HTTP_PROXY / HTTPS_PROXY。
+		t.Setenv("http_proxy", "")
+		t.Setenv("https_proxy", "")
+		t.Setenv("no_proxy", "")
+	}
+	t.Setenv("NO_PROXY", "")
 	t.Setenv("HTTP_PROXY", "http://127.0.0.1:18888")
 	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:18888")
-	t.Setenv("NO_PROXY", "")
-	t.Setenv("http_proxy", "")
-	t.Setenv("https_proxy", "")
-	t.Setenv("no_proxy", "")
 
 	bypassURLs := []string{
 		"http://192.168.9.6:8090/api/v1/auth/login",
