@@ -21,7 +21,9 @@ import {
   formatShortcutDisplay,
   getDefaultShortcuts,
   isDesktopCtrlPlatform,
+  isPopupScopedShortcutField,
   isPrimaryModifierOnly,
+  PORTAL_SHORTCUT_IDS,
   recordShortcutFromEvent,
   SIZEUP_PRESET_SHORTCUTS,
   validateShortcutCandidate,
@@ -33,6 +35,7 @@ import {
 import type {
   AppConfig,
   BenchmarkReport,
+  GlobalShortcutsPortalStatus,
   InputSourceInfo,
   SourceAppSummary,
   StorageStats,
@@ -87,7 +90,9 @@ const CUSTOMIZABLE_SHORTCUTS: Array<{
   {
     field: 'quickPhraseShortcut',
     label: '快捷短语面板',
-    desc: '快速呼出 1~0 预设短语列表（单按数字粘贴并回车提交，按住 Option/Alt 仅粘贴）',
+    desc: isWin
+      ? '快速呼出 1~0 预设短语列表（单按数字粘贴并回车提交，按住 Alt 仅粘贴）'
+      : '快速呼出 1~0 预设短语列表（单按数字粘贴并回车提交，按住 Option 仅粘贴）',
   },
   {
     field: 'scratchpadShortcut',
@@ -154,6 +159,13 @@ const BUILTIN_SHORTCUT_HINTS: Array<{ keys: string; label: string }> = isWin
       { keys: 'Esc', label: '退出编辑 / 预览 / 清空搜索 / 收起' },
     ]
 
+const GLOBAL_CUSTOMIZABLE_SHORTCUTS = CUSTOMIZABLE_SHORTCUTS.filter(
+  (item) => !isPopupScopedShortcutField(item.field),
+)
+const POPUP_CUSTOMIZABLE_SHORTCUTS = CUSTOMIZABLE_SHORTCUTS.filter((item) =>
+  isPopupScopedShortcutField(item.field),
+)
+
 const appVersion = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.8.1'
 
 const activeTab = ref<SettingsTab>('general')
@@ -161,6 +173,7 @@ const cfg = ref<AppConfig | null>(null)
 const stats = ref<StorageStats | null>(null)
 const recentApps = ref<SourceAppSummary[]>([])
 const inputSources = ref<InputSourceInfo[]>([])
+const portalStatus = ref<GlobalShortcutsPortalStatus | null>(null)
 const axTrusted = ref(true)
 const scTrusted = ref(true)
 const shortcutError = ref('')
@@ -188,8 +201,85 @@ let unmounted = false
 const themeMode = computed(() => cfg.value?.theme ?? 'system')
 useTheme(themeMode)
 
+const isPortalShortcutsManaged = computed(() => Boolean(portalStatus.value?.managedByPortal))
+const portalAppId = computed(() => portalStatus.value?.appId || 'com.sunshow.clipgear')
+
+function portalIdForField(field: ShortcutField): string {
+  return PORTAL_SHORTCUT_IDS[field] ?? field
+}
+
+function fullPortalIdForField(field: ShortcutField): string {
+  return `${portalAppId.value}:${portalIdForField(field)}`
+}
+
+function portalTriggerForField(field: ShortcutField): string {
+  const pid = portalIdForField(field)
+  const found = portalStatus.value?.shortcuts?.find((s) => s.id === pid)
+  return (found?.triggerDescription ?? '').trim()
+}
+
+function isOptionalShortcutDisabled(field: CoreShortcutField): boolean {
+  if (!cfg.value) return false
+  if (field === 'screenshotShortcut') return !cfg.value.screenshotEnabled
+  if (field === 'colorPickerShortcut') return !cfg.value.colorPickerEnabled
+  if (field === 'keepAwakeShortcut') return !cfg.value.keepAwakeEnabled
+  return false
+}
+
+const hyprlandLuaBindingSnippet = computed(
+  () =>
+    `-- ---- ClipGear ----\n` +
+    `bind("ALT + SHIFT + V", hl.dsp.global("${portalAppId.value}:toggle_popup"), "ClipGear clipboard")\n` +
+    `bind("ALT + SHIFT + K", hl.dsp.global("${portalAppId.value}:quick_phrases"), "ClipGear quick phrases")\n` +
+    `bind("ALT + SHIFT + S", hl.dsp.global("${portalAppId.value}:screenshot"), "ClipGear screenshot")`,
+)
+
+const hyprlandConfBindingSnippet = computed(
+  () =>
+    `# ---- ClipGear ----\n` +
+    `bind = ALT SHIFT, V, global, ${portalAppId.value}:toggle_popup\n` +
+    `bind = ALT SHIFT, K, global, ${portalAppId.value}:quick_phrases\n` +
+    `bind = ALT SHIFT, S, global, ${portalAppId.value}:screenshot`,
+)
+
+async function copyTextSnippet(text: string, noticeMsg: string) {
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+    } else if (props.api.copyScratchText) {
+      await props.api.copyScratchText(text)
+    }
+    showNotice(noticeMsg)
+  } catch {
+    if (props.api.copyScratchText) {
+      try {
+        await props.api.copyScratchText(text)
+        showNotice(noticeMsg)
+        return
+      } catch (err) {
+        reportError(err)
+        return
+      }
+    }
+  }
+}
+
+async function onConfigurePortalShortcuts() {
+  if (!props.api.configureGlobalShortcuts) return
+  try {
+    await props.api.configureGlobalShortcuts()
+  } catch (err) {
+    reportError(err)
+  }
+}
+
 const hasCustomShortcutChanges = computed(() => {
   if (!cfg.value) return false
+  if (isPortalShortcutsManaged.value) {
+    return POPUP_CUSTOMIZABLE_SHORTCUTS.some(
+      (item) => cfg.value![item.field] !== defaultShortcuts[item.field],
+    )
+  }
   return CORE_SHORTCUT_FIELDS.some((k) => cfg.value![k] !== defaultShortcuts[k])
 })
 
@@ -409,14 +499,22 @@ async function loadAll() {
   const myLoadSeq = ++loadSeq
   const myClipSeq = ++clipDataSeq
   const myUpdSeq = ++updateSeq
-  const [loadedCfg, trusted, loadedStats, apps, loadedUpdate, loadedInputs] = await Promise.all([
-    props.api.getConfig(),
-    props.api.getAccessibilityStatus(),
-    props.api.getStorageStats(),
-    props.api.listRecentSourceApps(),
-    props.api.getUpdateStatus ? props.api.getUpdateStatus().catch(() => null) : Promise.resolve(null),
-    props.api.listInputSources ? props.api.listInputSources().catch(() => []) : Promise.resolve([]),
-  ])
+  const [loadedCfg, trusted, loadedStats, apps, loadedUpdate, loadedInputs, loadedPortal] =
+    await Promise.all([
+      props.api.getConfig(),
+      props.api.getAccessibilityStatus(),
+      props.api.getStorageStats(),
+      props.api.listRecentSourceApps(),
+      props.api.getUpdateStatus
+        ? props.api.getUpdateStatus().catch(() => null)
+        : Promise.resolve(null),
+      props.api.listInputSources
+        ? props.api.listInputSources().catch(() => [])
+        : Promise.resolve([]),
+      props.api.getGlobalShortcutsPortalStatus
+        ? props.api.getGlobalShortcutsPortalStatus().catch(() => null)
+        : Promise.resolve(null),
+    ])
   if (unmounted) return
   if (myCfgSeq === cfgSeq) {
     cfg.value = normalizeConfig(loadedCfg)
@@ -424,6 +522,7 @@ async function loadAll() {
   if (myLoadSeq === loadSeq) {
     axTrusted.value = trusted
     inputSources.value = Array.isArray(loadedInputs) ? loadedInputs : []
+    portalStatus.value = loadedPortal
   }
   if (
     (loadedCfg.screenshotEnabled || loadedCfg.colorPickerEnabled) &&
@@ -513,8 +612,14 @@ function clearShortcut(field: ShortcutField) {
 function resetDefaultShortcuts() {
   if (!cfg.value) return
   recordingField.value = null
-  for (const field of CORE_SHORTCUT_FIELDS) {
-    cfg.value[field] = defaultShortcuts[field]
+  if (isPortalShortcutsManaged.value) {
+    for (const item of POPUP_CUSTOMIZABLE_SHORTCUTS) {
+      cfg.value[item.field] = defaultShortcuts[item.field]
+    }
+  } else {
+    for (const field of CORE_SHORTCUT_FIELDS) {
+      cfg.value[field] = defaultShortcuts[field]
+    }
   }
   void saveConfig()
 }
@@ -523,7 +628,14 @@ async function onToggleWindowMgmtEnabled() {
   if (!cfg.value) return
   cfg.value.windowMgmtEnabled = !cfg.value.windowMgmtEnabled
   const ok = await saveConfig()
-  if (!ok || unmounted || !cfg.value.windowMgmtEnabled || isWin) return
+  if (!ok || unmounted) return
+  if (props.api.getGlobalShortcutsPortalStatus) {
+    const nextPortal = await props.api.getGlobalShortcutsPortalStatus().catch(() => null)
+    if (!unmounted && nextPortal) {
+      portalStatus.value = nextPortal
+    }
+  }
+  if (!cfg.value.windowMgmtEnabled || isWin) return
   try {
     const trusted = await props.api.getAccessibilityStatus()
     if (!unmounted) {
@@ -990,6 +1102,10 @@ onMounted(async () => {
     props.api.onEvent('shortcut:conflict', (payload: any) => {
       if (unmounted) return
       shortcutError.value = payload?.message || '全局快捷键冲突'
+    }),
+    props.api.onEvent('shortcuts:portal-changed', (next: GlobalShortcutsPortalStatus) => {
+      if (unmounted || !next) return
+      portalStatus.value = next
     }),
     props.api.onEvent('app:toast', (payload: any) => {
       if (unmounted) return
@@ -1602,6 +1718,7 @@ onUnmounted(() => {
         :ax-trusted="axTrusted"
         :recording-field="recordingField"
         :shortcut-error="shortcutError"
+        :portal-status="portalStatus"
         @toggle-enabled="onToggleWindowMgmtEnabled"
         @update-center-size="onUpdateWindowCenterSize"
         @toggle-record="toggleRecordShortcut"
@@ -1610,77 +1727,267 @@ onUnmounted(() => {
         @clear-all-shortcuts="onClearAllWindowShortcuts"
         @request-ax="onRequestAccessibility"
         @reset-ax="onResetPermissionAndRestart('Accessibility')"
+        @configure-portal="onConfigurePortalShortcuts"
+        @copy-snippet="copyTextSnippet"
       />
 
       <!-- 2. 快捷键 -->
       <section v-if="activeTab === 'shortcuts'" data-testid="shortcuts-settings-panel" class="space-y-3">
-        <div class="flex items-center justify-between">
-          <div>
-            <div class="font-medium">自定义快捷键</div>
-            <div class="text-[11px] text-neutral-500">点击右侧按钮后按下组合键即可录制，按 Esc 取消</div>
+        <!-- Linux Wayland XDG GlobalShortcuts Portal 模式（参考微信 Linux 4.x） -->
+        <template v-if="isPortalShortcutsManaged">
+          <div class="flex items-center justify-between gap-3">
+            <div>
+              <div class="font-medium">全局快捷键（XDG GlobalShortcuts Portal）</div>
+              <div class="text-[11px] text-neutral-500">
+                <template v-if="portalStatus?.canConfigureShortcuts">
+                  通过 xdg-desktop-portal GlobalShortcuts 注册，点击右侧按钮可在系统设置中修改绑定
+                </template>
+                <template v-else>
+                  通过 xdg-desktop-portal GlobalShortcuts 接口注册（当前桌面未提供 ConfigureShortcuts 对话框，请在系统设置中设置；点击 ID 可直接复制）
+                </template>
+              </div>
+            </div>
+            <button
+              v-if="portalStatus?.canConfigureShortcuts"
+              type="button"
+              data-testid="btn-configure-portal-shortcuts"
+              class="px-2.5 py-1 rounded-lg bg-blue-600 text-white hover:bg-blue-500 shrink-0 transition-colors"
+              @click="onConfigurePortalShortcuts"
+            >
+              前往系统设置配置
+            </button>
           </div>
-          <button
-            type="button"
-            data-testid="shortcuts-reset-defaults"
-            :disabled="!hasCustomShortcutChanges"
-            class="px-2.5 py-1 rounded-lg border border-black/12 dark:border-white/15 bg-white dark:bg-neutral-800 hover:bg-black/5 dark:hover:bg-white/10 disabled:opacity-45 disabled:pointer-events-none transition-opacity"
-            @click="resetDefaultShortcuts"
-          >
-            恢复默认
-          </button>
-        </div>
 
-        <p
-          v-if="shortcutError"
-          data-testid="shortcut-error"
-          class="px-3 py-1.5 rounded-lg bg-red-500/15 text-red-700 dark:text-red-300"
-        >
-          {{ shortcutError }}
-        </p>
-
-        <div class="rounded-xl border border-black/10 dark:border-white/10 divide-y divide-black/8 dark:divide-white/10 bg-white/70 dark:bg-neutral-800/50">
           <div
-            v-for="item in CUSTOMIZABLE_SHORTCUTS"
-            :key="item.field"
-            class="px-3.5 py-2.5 flex items-center justify-between gap-3"
+            data-testid="portal-global-shortcuts-list"
+            class="rounded-xl border border-black/10 dark:border-white/10 divide-y divide-black/8 dark:divide-white/10 bg-white/70 dark:bg-neutral-800/50"
           >
-            <div class="min-w-0">
-              <div class="font-medium">{{ item.label }}</div>
-              <div class="text-[11px] text-neutral-500 truncate">{{ item.desc }}</div>
-            </div>
+            <div
+              v-for="item in GLOBAL_CUSTOMIZABLE_SHORTCUTS"
+              :key="item.field"
+              class="px-3.5 py-2.5 flex items-center justify-between gap-3"
+            >
+              <div class="min-w-0">
+                <div class="font-medium flex items-center gap-1.5">
+                  <span>{{ item.label }}</span>
+                  <span
+                    v-if="isOptionalShortcutDisabled(item.field)"
+                    class="px-1.5 py-0.2 rounded bg-amber-500/12 text-amber-700 dark:text-amber-400 text-[10px] font-normal"
+                  >
+                    未在「通用」启用
+                  </span>
+                </div>
+                <div class="text-[11px] text-neutral-500 truncate">{{ item.desc }}</div>
+                <button
+                  type="button"
+                  :data-testid="`portal-id-${portalIdForField(item.field)}`"
+                  title="点击复制 Portal 全局快捷键 ID"
+                  class="mt-1 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-black/[0.04] dark:bg-white/[0.06] hover:bg-blue-500/15 hover:text-blue-600 dark:hover:text-blue-400 font-mono text-[10px] text-neutral-600 dark:text-neutral-300 transition-colors"
+                  @click="copyTextSnippet(fullPortalIdForField(item.field), '已复制快捷键 ID')"
+                >
+                  <span>{{ fullPortalIdForField(item.field) }}</span>
+                </button>
+              </div>
 
-            <div class="flex items-center gap-1.5 shrink-0">
-              <button
-                type="button"
-                :data-testid="`shortcut-record-${item.field}`"
-                :title="cfg[item.field] || '未设置'"
-                class="min-w-[84px] px-2.5 py-1 rounded-lg border font-mono text-center transition-colors"
-                :class="
-                  recordingField === item.field
-                    ? 'border-blue-500 bg-blue-500/10 text-blue-600 dark:text-blue-400'
-                    : 'border-black/15 dark:border-white/15 bg-white dark:bg-neutral-800 hover:border-black/30 dark:hover:border-white/30'
-                "
-                @click="toggleRecordShortcut(item.field)"
-              >
-                {{
-                  recordingField === item.field
-                    ? '请按下组合键...'
-                    : formatShortcutDisplay(cfg[item.field], hostPlatform) || '未设置'
-                }}
-              </button>
-              <button
-                v-if="cfg[item.field] && recordingField !== item.field"
-                type="button"
-                :data-testid="`shortcut-clear-${item.field}`"
-                title="清除快捷键"
-                class="px-1.5 py-1 rounded-md text-neutral-400 hover:text-red-500 hover:bg-black/5 dark:hover:bg-white/10 transition-colors"
-                @click="clearShortcut(item.field)"
-              >
-                ✕
-              </button>
+              <div class="flex items-center gap-1.5 shrink-0">
+                <span
+                  v-if="portalTriggerForField(item.field)"
+                  :data-testid="`portal-trigger-${item.field}`"
+                  class="px-2.5 py-1 rounded-lg border border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 font-mono"
+                >
+                  {{ portalTriggerForField(item.field) }}
+                </span>
+                <button
+                  v-else-if="portalStatus?.canConfigureShortcuts"
+                  type="button"
+                  :data-testid="`portal-trigger-${item.field}`"
+                  class="px-2.5 py-1 rounded-lg border border-black/15 dark:border-white/15 bg-white dark:bg-neutral-800 hover:border-blue-500 text-neutral-500 dark:text-neutral-300 transition-colors"
+                  @click="onConfigurePortalShortcuts"
+                >
+                  请在系统设置中设置
+                </button>
+                <span
+                  v-else
+                  :data-testid="`portal-trigger-${item.field}`"
+                  class="px-2.5 py-1 rounded-lg border border-black/10 dark:border-white/12 bg-black/[0.03] dark:bg-white/[0.04] text-neutral-500 dark:text-neutral-400"
+                >
+                  请在系统设置中设置
+                </span>
+              </div>
             </div>
           </div>
-        </div>
+
+          <!-- Hyprland global 绑定示例 -->
+          <div
+            v-if="portalStatus?.isHyprland || !portalStatus?.canConfigureShortcuts"
+            data-testid="hyprland-portal-guide"
+            class="p-3 rounded-xl border border-blue-500/20 bg-blue-500/[0.05] dark:bg-blue-500/[0.08] space-y-2"
+          >
+            <div class="flex items-center justify-between gap-2 flex-wrap">
+              <div class="text-[11px] font-medium text-blue-800 dark:text-blue-300">
+                Hyprland 全局快捷键绑定示例（修改后执行 <code class="font-mono">hyprctl reload</code> 即刻生效）
+              </div>
+              <div class="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  data-testid="btn-copy-hypr-lua"
+                  class="px-2 py-0.5 rounded-md border border-blue-500/25 bg-white/80 dark:bg-neutral-800 hover:bg-blue-500/15 text-[11px] text-blue-700 dark:text-blue-300 transition-colors"
+                  @click="copyTextSnippet(hyprlandLuaBindingSnippet, '已复制 Hyprland Lua 绑定示例')"
+                >
+                  复制 Lua 示例
+                </button>
+                <button
+                  type="button"
+                  data-testid="btn-copy-hypr-conf"
+                  class="px-2 py-0.5 rounded-md border border-blue-500/25 bg-white/80 dark:bg-neutral-800 hover:bg-blue-500/15 text-[11px] text-blue-700 dark:text-blue-300 transition-colors"
+                  @click="copyTextSnippet(hyprlandConfBindingSnippet, '已复制 hyprland.conf 绑定示例')"
+                >
+                  复制 conf 示例
+                </button>
+              </div>
+            </div>
+            <pre class="p-2 rounded-lg bg-black/[0.04] dark:bg-black/30 font-mono text-[10px] leading-relaxed text-neutral-700 dark:text-neutral-300 overflow-x-auto select-text">{{ hyprlandLuaBindingSnippet }}</pre>
+          </div>
+
+          <div class="flex items-center justify-between pt-1">
+            <div>
+              <div class="font-medium">弹窗内快捷键（应用内生效）</div>
+              <div class="text-[11px] text-neutral-500">在已唤起的剪贴板或短语悬浮窗内直接生效，点击右侧按钮按下组合键录制</div>
+            </div>
+            <button
+              type="button"
+              data-testid="shortcuts-reset-defaults"
+              :disabled="!hasCustomShortcutChanges"
+              class="px-2.5 py-1 rounded-lg border border-black/12 dark:border-white/15 bg-white dark:bg-neutral-800 hover:bg-black/5 dark:hover:bg-white/10 disabled:opacity-45 disabled:pointer-events-none transition-opacity"
+              @click="resetDefaultShortcuts"
+            >
+              恢复默认
+            </button>
+          </div>
+
+          <p
+            v-if="shortcutError"
+            data-testid="shortcut-error"
+            class="px-3 py-1.5 rounded-lg bg-red-500/15 text-red-700 dark:text-red-300"
+          >
+            {{ shortcutError }}
+          </p>
+
+          <div class="rounded-xl border border-black/10 dark:border-white/10 divide-y divide-black/8 dark:divide-white/10 bg-white/70 dark:bg-neutral-800/50">
+            <div
+              v-for="item in POPUP_CUSTOMIZABLE_SHORTCUTS"
+              :key="item.field"
+              class="px-3.5 py-2.5 flex items-center justify-between gap-3"
+            >
+              <div class="min-w-0">
+                <div class="font-medium">{{ item.label }}</div>
+                <div class="text-[11px] text-neutral-500 truncate">{{ item.desc }}</div>
+              </div>
+
+              <div class="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  :data-testid="`shortcut-record-${item.field}`"
+                  :title="cfg[item.field] || '未设置'"
+                  class="min-w-[84px] px-2.5 py-1 rounded-lg border font-mono text-center transition-colors"
+                  :class="
+                    recordingField === item.field
+                      ? 'border-blue-500 bg-blue-500/10 text-blue-600 dark:text-blue-400'
+                      : 'border-black/15 dark:border-white/15 bg-white dark:bg-neutral-800 hover:border-black/30 dark:hover:border-white/30'
+                  "
+                  @click="toggleRecordShortcut(item.field)"
+                >
+                  {{
+                    recordingField === item.field
+                      ? '请按下组合键...'
+                      : formatShortcutDisplay(cfg[item.field], hostPlatform) || '未设置'
+                  }}
+                </button>
+                <button
+                  v-if="cfg[item.field] && recordingField !== item.field"
+                  type="button"
+                  :data-testid="`shortcut-clear-${item.field}`"
+                  title="清除快捷键"
+                  class="px-1.5 py-1 rounded-md text-neutral-400 hover:text-red-500 hover:bg-black/5 dark:hover:bg-white/10 transition-colors"
+                  @click="clearShortcut(item.field)"
+                >
+                  ✕
+                </button>
+              </div>
+            </div>
+          </div>
+        </template>
+
+        <!-- macOS / Windows / X11 应用内直绑模式 -->
+        <template v-else>
+          <div class="flex items-center justify-between">
+            <div>
+              <div class="font-medium">自定义快捷键</div>
+              <div class="text-[11px] text-neutral-500">点击右侧按钮后按下组合键即可录制，按 Esc 取消</div>
+            </div>
+            <button
+              type="button"
+              data-testid="shortcuts-reset-defaults"
+              :disabled="!hasCustomShortcutChanges"
+              class="px-2.5 py-1 rounded-lg border border-black/12 dark:border-white/15 bg-white dark:bg-neutral-800 hover:bg-black/5 dark:hover:bg-white/10 disabled:opacity-45 disabled:pointer-events-none transition-opacity"
+              @click="resetDefaultShortcuts"
+            >
+              恢复默认
+            </button>
+          </div>
+
+          <p
+            v-if="shortcutError"
+            data-testid="shortcut-error"
+            class="px-3 py-1.5 rounded-lg bg-red-500/15 text-red-700 dark:text-red-300"
+          >
+            {{ shortcutError }}
+          </p>
+
+          <div class="rounded-xl border border-black/10 dark:border-white/10 divide-y divide-black/8 dark:divide-white/10 bg-white/70 dark:bg-neutral-800/50">
+            <div
+              v-for="item in CUSTOMIZABLE_SHORTCUTS"
+              :key="item.field"
+              class="px-3.5 py-2.5 flex items-center justify-between gap-3"
+            >
+              <div class="min-w-0">
+                <div class="font-medium">{{ item.label }}</div>
+                <div class="text-[11px] text-neutral-500 truncate">{{ item.desc }}</div>
+              </div>
+
+              <div class="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  :data-testid="`shortcut-record-${item.field}`"
+                  :title="cfg[item.field] || '未设置'"
+                  class="min-w-[84px] px-2.5 py-1 rounded-lg border font-mono text-center transition-colors"
+                  :class="
+                    recordingField === item.field
+                      ? 'border-blue-500 bg-blue-500/10 text-blue-600 dark:text-blue-400'
+                      : 'border-black/15 dark:border-white/15 bg-white dark:bg-neutral-800 hover:border-black/30 dark:hover:border-white/30'
+                  "
+                  @click="toggleRecordShortcut(item.field)"
+                >
+                  {{
+                    recordingField === item.field
+                      ? '请按下组合键...'
+                      : formatShortcutDisplay(cfg[item.field], hostPlatform) || '未设置'
+                  }}
+                </button>
+                <button
+                  v-if="cfg[item.field] && recordingField !== item.field"
+                  type="button"
+                  :data-testid="`shortcut-clear-${item.field}`"
+                  title="清除快捷键"
+                  class="px-1.5 py-1 rounded-md text-neutral-400 hover:text-red-500 hover:bg-black/5 dark:hover:bg-white/10 transition-colors"
+                  @click="clearShortcut(item.field)"
+                >
+                  ✕
+                </button>
+              </div>
+            </div>
+          </div>
+        </template>
 
         <div class="p-3 rounded-xl border border-black/8 dark:border-white/10 bg-black/[0.02] dark:bg-white/[0.03] space-y-1.5">
           <div class="text-[11px] font-medium text-neutral-500">弹窗内置快捷键速查</div>

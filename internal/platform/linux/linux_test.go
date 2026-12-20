@@ -15,12 +15,15 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/godbus/dbus/v5"
 
 	"clipgear/internal/platform"
 	linuxplat "clipgear/internal/platform/linux"
@@ -724,38 +727,141 @@ Exec=ghostty
 		t.Fatalf("ComputePopupOrigin(tray) = (%d, %d), want (1488, 44)", px, py)
 	}
 
-	// 4. Hyprland GlobalShortcut conflict detection & live keyword bind/unbind
+	// 4. XDG GlobalShortcuts Portal action dispatch & live Hyprland `global` bind reflection (zero `keyword bind` injection!)
 	hypr.mu.Lock()
 	hypr.binds = []map[string]any{
 		{
-			"modmask":     64, // SUPER
+			"modmask":     8 | 1, // ALT + SHIFT
 			"submap":      "",
 			"key":         "v",
-			"description": "Universal paste",
-			"dispatcher":  "sendshortcut",
-			"arg":         "SHIFT, Insert,",
+			"description": "ClipGear clipboard",
+			"dispatcher":  "global",
+			"arg":         "com.sunshow.clipgear:toggle_popup",
+		},
+		{
+			"modmask":     8 | 1, // ALT + SHIFT
+			"submap":      "",
+			"key":         "k",
+			"description": "ClipGear quick phrases",
+			"dispatcher":  "global",
+			"arg":         "com.sunshow.clipgear:quick_phrases",
+		},
+		{
+			"modmask":     8, // ALT
+			"submap":      "",
+			"key":         "a",
+			"description": "ClipGear screenshot",
+			"dispatcher":  "global",
+			"arg":         "com.sunshow.clipgear:screenshot",
 		},
 	}
 	hypr.mu.Unlock()
 
-	if err := adapter.RegisterGlobalShortcut("Super+V", "toggle", func() {}); err == nil {
-		t.Fatal("expected conflict error when binding Super+V already owned by Omarchy Universal paste")
+	var phrasesTriggered sync.WaitGroup
+	phrasesTriggered.Add(1)
+	_ = adapter.SyncPortalGlobalShortcuts([]platform.PortalShortcutSpec{
+		{PortalID: "toggle_popup", Description: "Show/Hide Clipboard", PreferredTrigger: "Alt+Shift+V", Callback: func() {}},
+		{PortalID: "quick_phrases", Description: "Show/Hide Quick Phrases", PreferredTrigger: "Alt+Shift+K", Callback: func() {
+			phrasesTriggered.Done()
+		}},
+		{PortalID: "screenshot", Description: "Screenshot", Callback: func() {}},
+	})
+
+	if !adapter.DispatchShortcutAction("phrases") {
+		t.Fatal("expected legacy CLI IPC alias 'phrases' to dispatch quick_phrases callback")
+	}
+	phrasesTriggered.Wait()
+
+	portalSt := adapter.GetGlobalShortcutsPortalStatus()
+	if !portalSt.ManagedByPortal || !portalSt.IsHyprland || portalSt.AppID != "com.sunshow.clipgear" {
+		t.Fatalf("unexpected GetGlobalShortcutsPortalStatus: %+v", portalSt)
+	}
+	trigMap := make(map[string]string)
+	for _, sc := range portalSt.Shortcuts {
+		trigMap[sc.FullID] = sc.TriggerDescription
+	}
+	if trigMap["com.sunshow.clipgear:toggle_popup"] != "Alt+Shift+V" ||
+		trigMap["com.sunshow.clipgear:quick_phrases"] != "Alt+Shift+K" ||
+		trigMap["com.sunshow.clipgear:screenshot"] != "Alt+A" {
+		t.Fatalf("expected Hyprland global dispatcher binds reflected in status, got %+v", trigMap)
 	}
 
-	var triggered sync.WaitGroup
-	triggered.Add(1)
-	if err := adapter.RegisterGlobalShortcut("Alt+Shift+V", "toggle", func() {
-		triggered.Done()
-	}); err != nil {
-		t.Fatalf("RegisterGlobalShortcut(Alt+Shift+V): %v", err)
+	hypr.mu.Lock()
+	kwCount := len(hypr.keywords)
+	hypr.mu.Unlock()
+	if kwCount != 0 {
+		t.Fatalf("expected zero runtime hyprctl keyword bind injections, got %d", kwCount)
 	}
-	if !adapter.DispatchShortcutAction("toggle") {
-		t.Fatal("expected DispatchShortcutAction(toggle) to return true")
+
+	// 4b. Non-blocking FocusFloatingPanel strictly waits for matching window title ("ClipGear Quick Phrases")
+	// even when another ClipGear panel ("ClipGear") is still mapped during unmap transition!
+	selfPID := os.Getpid()
+	hypr.mu.Lock()
+	hypr.dispatches = nil
+	hypr.clients = append(hypr.clients, map[string]any{
+		"address":   "0x111111",
+		"mapped":    true,
+		"hidden":    false,
+		"at":        []int{1400, 44},
+		"size":      []int{420, 760},
+		"workspace": map[string]any{"id": 1, "name": "1"},
+		"floating":  true,
+		"pinned":    true,
+		"monitor":   0,
+		"class":     "com.sunshow.clipgear",
+		"title":     "ClipGear",
+		"pid":       selfPID,
+	})
+	hypr.mu.Unlock()
+
+	const fakePhrasesPtr = uintptr(0x9988)
+	_ = adapter.ConfigureFloatingPanelNamed(fakePhrasesPtr, "ClipGear Quick Phrases", 1488, 44, 420, 500)
+	adapter.FocusFloatingPanel(fakePhrasesPtr)
+
+	time.Sleep(35 * time.Millisecond)
+	hypr.mu.Lock()
+	hypr.clients = append(hypr.clients, map[string]any{
+		"address":   "0x222222",
+		"mapped":    true,
+		"hidden":    false,
+		"at":        []int{0, 0},
+		"size":      []int{420, 500},
+		"workspace": map[string]any{"id": 1, "name": "1"},
+		"floating":  false,
+		"pinned":    false,
+		"monitor":   0,
+		"class":     "com.sunshow.clipgear",
+		"title":     "ClipGear Quick Phrases",
+		"pid":       selfPID,
+	})
+	hypr.mu.Unlock()
+
+	var phrasesFocused bool
+	for range 30 {
+		hypr.mu.Lock()
+		dStr := strings.Join(hypr.dispatches, " | ")
+		hypr.mu.Unlock()
+		if strings.Contains(dStr, "setfloating address:0x222222") &&
+			strings.Contains(dStr, "movewindowpixel exact 1488 44,address:0x222222") &&
+			strings.Contains(dStr, "focuswindow address:0x222222") &&
+			!strings.Contains(dStr, "address:0x111111") {
+			phrasesFocused = true
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
 	}
-	triggered.Wait()
-	if err := adapter.UnregisterGlobalShortcut("Alt+Shift+V", "toggle"); err != nil {
-		t.Fatalf("UnregisterGlobalShortcut: %v", err)
+	if !phrasesFocused {
+		hypr.mu.Lock()
+		dStr := strings.Join(hypr.dispatches, " | ")
+		hypr.mu.Unlock()
+		t.Fatalf("expected FocusFloatingPanel to strictly target 0x222222 (ClipGear Quick Phrases), got dispatches: %s", dStr)
 	}
+
+	// Remove selfPID mock panels before WindowLayoutController minimize-all test below.
+	hypr.mu.Lock()
+	hypr.clients = hypr.clients[:2]
+	hypr.dispatches = nil
+	hypr.mu.Unlock()
 
 	// 5. Screenshot CaptureActiveDisplay converts 2x HiDPI logical client rects to physical image pixels!
 	disp, err := adapter.CaptureActiveDisplay()
@@ -848,5 +954,273 @@ func TestLinuxCredentialStoreFallbackAndAutostart(t *testing.T) {
 	}
 	if _, err := os.Stat(desktopFile); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected autostart desktop file removed, err=%v", err)
+	}
+}
+
+type mockPortalHostRegistry struct {
+	mu           sync.Mutex
+	registeredID string
+	registerSeq  int
+	propGetSeq   int
+	callCounter  int
+}
+
+func (r *mockPortalHostRegistry) Register(appID string, _ map[string]dbus.Variant) *dbus.Error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.callCounter++
+	r.registerSeq = r.callCounter
+	r.registeredID = appID
+	return nil
+}
+
+type mockPortalShortcutStruct struct {
+	ID      string
+	Options map[string]dbus.Variant
+}
+
+type mockPortalGlobalShortcuts struct {
+	conn     *dbus.Conn
+	registry *mockPortalHostRegistry
+
+	mu            sync.Mutex
+	lastSession   dbus.ObjectPath
+	boundEntries  []mockPortalShortcutStruct
+	configureCall int
+}
+
+func (p *mockPortalGlobalShortcuts) senderSlug(sender dbus.Sender) string {
+	return strings.ReplaceAll(strings.TrimPrefix(string(sender), ":"), ".", "_")
+}
+
+func (p *mockPortalGlobalShortcuts) CreateSession(sender dbus.Sender, options map[string]dbus.Variant) (dbus.ObjectPath, *dbus.Error) {
+	slug := p.senderSlug(sender)
+	reqTok, _ := options["handle_token"].Value().(string)
+	sessTok, _ := options["session_handle_token"].Value().(string)
+	reqPath := dbus.ObjectPath(fmt.Sprintf("/org/freedesktop/portal/desktop/request/%s/%s", slug, reqTok))
+	sessPath := dbus.ObjectPath(fmt.Sprintf("/org/freedesktop/portal/desktop/session/%s/%s", slug, sessTok))
+
+	p.mu.Lock()
+	p.lastSession = sessPath
+	p.mu.Unlock()
+
+	go func() {
+		time.Sleep(10 * time.Millisecond)
+		_ = p.conn.Emit(reqPath, "org.freedesktop.portal.Request.Response", uint32(0), map[string]dbus.Variant{
+			// xdg-desktop-portal sends session_handle as string ("s") inside a{sv}
+			"session_handle": dbus.MakeVariant(string(sessPath)),
+		})
+	}()
+	return reqPath, nil
+}
+
+func (p *mockPortalGlobalShortcuts) BindShortcuts(
+	sender dbus.Sender,
+	sessionHandle dbus.ObjectPath,
+	shortcuts []mockPortalShortcutStruct,
+	_ string,
+	options map[string]dbus.Variant,
+) (dbus.ObjectPath, *dbus.Error) {
+	slug := p.senderSlug(sender)
+	reqTok, _ := options["handle_token"].Value().(string)
+	reqPath := dbus.ObjectPath(fmt.Sprintf("/org/freedesktop/portal/desktop/request/%s/%s", slug, reqTok))
+
+	p.mu.Lock()
+	p.lastSession = sessionHandle
+	p.boundEntries = append([]mockPortalShortcutStruct(nil), shortcuts...)
+	p.mu.Unlock()
+
+	returned := make([]mockPortalShortcutStruct, 0, len(shortcuts))
+	for _, sc := range shortcuts {
+		opts := map[string]dbus.Variant{}
+		if d, ok := sc.Options["description"]; ok {
+			opts["description"] = d
+		}
+		// Simulate xdg-desktop-portal-hyprland leaving trigger_description empty until bound in compositor
+		if sc.ID == "toggle_popup" {
+			opts["trigger_description"] = dbus.MakeVariant("Alt+Shift+V")
+		}
+		returned = append(returned, mockPortalShortcutStruct{
+			ID:      sc.ID,
+			Options: opts,
+		})
+	}
+
+	go func() {
+		time.Sleep(10 * time.Millisecond)
+		_ = p.conn.Emit(reqPath, "org.freedesktop.portal.Request.Response", uint32(0), map[string]dbus.Variant{
+			"shortcuts": dbus.MakeVariant(returned),
+		})
+	}()
+	return reqPath, nil
+}
+
+type mockPortalProperties struct {
+	registry *mockPortalHostRegistry
+	version  uint32
+}
+
+func (pr *mockPortalProperties) Get(iface, prop string) (dbus.Variant, *dbus.Error) {
+	pr.registry.mu.Lock()
+	pr.registry.callCounter++
+	pr.registry.propGetSeq = pr.registry.callCounter
+	pr.registry.mu.Unlock()
+
+	if iface == "org.freedesktop.portal.GlobalShortcuts" && prop == "version" {
+		return dbus.MakeVariant(pr.version), nil
+	}
+	return dbus.Variant{}, dbus.MakeFailedError(errors.New("unknown property"))
+}
+
+func TestXDGGlobalShortcutsPortal_DBusEndToEnd(t *testing.T) {
+	dbusDaemonPath, err := exec.LookPath("dbus-daemon")
+	if err != nil {
+		t.Skip("dbus-daemon not installed, skipping live D-Bus portal test")
+	}
+
+	shortDir, err := os.MkdirTemp("/tmp", "cg-dbus-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(shortDir) })
+	sockPath := filepath.Join(shortDir, "bus.sock")
+
+	addrR, addrW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	cmd := exec.Command(
+		dbusDaemonPath,
+		"--session",
+		"--nofork",
+		"--nopidfile",
+		"--address=unix:path="+sockPath,
+		"--print-address=3",
+	)
+	cmd.ExtraFiles = []*os.File{addrW}
+	if err := cmd.Start(); err != nil {
+		_ = addrR.Close()
+		_ = addrW.Close()
+		t.Fatalf("start dbus-daemon: %v", err)
+	}
+	_ = addrW.Close()
+	t.Cleanup(func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+			_, _ = cmd.Process.Wait()
+		}
+	})
+
+	addrBytes, err := io.ReadAll(io.LimitReader(addrR, 256))
+	_ = addrR.Close()
+	if err != nil {
+		t.Fatalf("read dbus address: %v", err)
+	}
+	busAddr := strings.TrimSpace(strings.Split(string(addrBytes), "\n")[0])
+	if busAddr == "" {
+		t.Fatal("empty dbus-daemon address")
+	}
+
+	srvConn, err := dbus.Connect(busAddr)
+	if err != nil {
+		t.Fatalf("dbus.Connect mock portal server: %v", err)
+	}
+	t.Cleanup(func() { _ = srvConn.Close() })
+
+	reply, err := srvConn.RequestName("org.freedesktop.portal.Desktop", dbus.NameFlagDoNotQueue)
+	if err != nil || reply != dbus.RequestNameReplyPrimaryOwner {
+		t.Fatalf("RequestName org.freedesktop.portal.Desktop = (%v, %v)", reply, err)
+	}
+
+	reg := &mockPortalHostRegistry{}
+	gs := &mockPortalGlobalShortcuts{conn: srvConn, registry: reg}
+	props := &mockPortalProperties{registry: reg, version: 1} // v1 like xdg-desktop-portal-hyprland (no ConfigureShortcuts)
+
+	const portalPath = dbus.ObjectPath("/org/freedesktop/portal/desktop")
+	if err := srvConn.Export(reg, portalPath, "org.freedesktop.host.portal.Registry"); err != nil {
+		t.Fatalf("Export Registry: %v", err)
+	}
+	if err := srvConn.Export(gs, portalPath, "org.freedesktop.portal.GlobalShortcuts"); err != nil {
+		t.Fatalf("Export GlobalShortcuts: %v", err)
+	}
+	if err := srvConn.Export(props, portalPath, "org.freedesktop.DBus.Properties"); err != nil {
+		t.Fatalf("Export Properties: %v", err)
+	}
+
+	adapter := linuxplat.NewAdapter(
+		linuxplat.WithDBusSessionAddress(busAddr),
+		linuxplat.WithDisableWaylandDataControl(true),
+		linuxplat.WithDataRoot(t.TempDir()),
+	)
+	defer adapter.Close()
+
+	activatedCh := make(chan string, 8)
+	err = adapter.SyncPortalGlobalShortcuts([]platform.PortalShortcutSpec{
+		{
+			PortalID:         "toggle_popup",
+			Description:      "Show/Hide Clipboard",
+			PreferredTrigger: "Alt+Shift+V",
+			Callback:         func() { activatedCh <- "toggle_popup" },
+		},
+		{
+			PortalID:         "quick_phrases",
+			Description:      "Show/Hide Quick Phrases",
+			PreferredTrigger: "Alt+Shift+K",
+			Callback:         func() { activatedCh <- "quick_phrases" },
+		},
+		{
+			PortalID:    "screenshot",
+			Description: "Screenshot",
+			Callback:    func() { activatedCh <- "screenshot" },
+		},
+	})
+	if err != nil {
+		t.Fatalf("SyncPortalGlobalShortcuts: %v", err)
+	}
+
+	// Verify host.portal.Registry.Register("com.sunshow.clipgear") ran BEFORE Properties.Get
+	reg.mu.Lock()
+	gotAppID := reg.registeredID
+	regOrderOK := reg.registerSeq > 0 && reg.registerSeq < reg.propGetSeq
+	reg.mu.Unlock()
+	if gotAppID != "com.sunshow.clipgear" || !regOrderOK {
+		t.Fatalf("expected Registry.Register(com.sunshow.clipgear) called before Properties.Get, got appID=%q regSeq=%d propSeq=%d",
+			gotAppID, reg.registerSeq, reg.propGetSeq)
+	}
+
+	// Verify BindShortcuts payload & status
+	st := adapter.GetGlobalShortcutsPortalStatus()
+	if !st.ManagedByPortal || st.CanConfigureShortcuts || st.PortalVersion != 1 || len(st.Shortcuts) != 3 {
+		t.Fatalf("unexpected portal status: %+v", st)
+	}
+	if st.Shortcuts[0].FullID != "com.sunshow.clipgear:toggle_popup" || st.Shortcuts[0].TriggerDescription != "Alt+Shift+V" {
+		t.Fatalf("unexpected toggle_popup binding info: %+v", st.Shortcuts[0])
+	}
+	if st.Shortcuts[1].FullID != "com.sunshow.clipgear:quick_phrases" {
+		t.Fatalf("unexpected quick_phrases binding info: %+v", st.Shortcuts[1])
+	}
+
+	// Simulate compositor firing hl.dsp.global("com.sunshow.clipgear:quick_phrases") -> Portal emits Activated!
+	gs.mu.Lock()
+	activeSess := gs.lastSession
+	gs.mu.Unlock()
+	if err := srvConn.Emit(
+		portalPath,
+		"org.freedesktop.portal.GlobalShortcuts.Activated",
+		activeSess,
+		"quick_phrases",
+		uint64(123456),
+		map[string]dbus.Variant{},
+	); err != nil {
+		t.Fatalf("Emit Activated: %v", err)
+	}
+
+	select {
+	case gotID := <-activatedCh:
+		if gotID != "quick_phrases" {
+			t.Fatalf("expected quick_phrases activated, got %q", gotID)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for GlobalShortcuts.Activated callback")
 	}
 }

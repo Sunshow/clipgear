@@ -2,13 +2,14 @@
 import { computed } from 'vue'
 import {
   formatShortcutDisplay,
+  PORTAL_SHORTCUT_IDS,
   SIZEUP_PRESET_SHORTCUTS,
   WINDOW_SHORTCUT_FIELDS,
   type HostPlatform,
   type ShortcutField,
   type WindowShortcutField,
 } from '../utils/shortcuts'
-import type { AppConfig } from '../types/models'
+import type { AppConfig, GlobalShortcutsPortalStatus } from '../types/models'
 
 const props = defineProps<{
   cfg: AppConfig
@@ -17,12 +18,30 @@ const props = defineProps<{
   axTrusted: boolean
   recordingField: ShortcutField | null
   shortcutError: string
+  portalStatus?: GlobalShortcutsPortalStatus | null
 }>()
 
 const effectivePlatform = computed<HostPlatform>(() => {
   if (props.platform) return props.platform
   return props.isWin ? 'windows' : 'darwin'
 })
+
+const isPortalManaged = computed(() => Boolean(props.portalStatus?.managedByPortal))
+const portalAppId = computed(() => props.portalStatus?.appId || 'com.sunshow.clipgear')
+
+function portalIdForWinField(field: WindowShortcutField): string {
+  return PORTAL_SHORTCUT_IDS[field] ?? field
+}
+
+function fullPortalIdForWinField(field: WindowShortcutField): string {
+  return `${portalAppId.value}:${portalIdForWinField(field)}`
+}
+
+function portalTriggerForWinField(field: WindowShortcutField): string {
+  const pid = portalIdForWinField(field)
+  const found = props.portalStatus?.shortcuts?.find((s) => s.id === pid)
+  return (found?.triggerDescription ?? '').trim()
+}
 
 const emit = defineEmits<{
   (e: 'toggle-enabled'): void
@@ -33,6 +52,8 @@ const emit = defineEmits<{
   (e: 'clear-all-shortcuts'): void
   (e: 'request-ax'): void
   (e: 'reset-ax'): void
+  (e: 'configure-portal'): void
+  (e: 'copy-snippet', text: string, noticeMsg: string): void
 }>()
 
 interface WindowShortcutGroup {
@@ -348,12 +369,33 @@ function applyCenterPreset(w: number, h: number) {
     <!-- 快捷键预设与录制面板 -->
     <div class="flex items-center justify-between gap-2">
       <div>
-        <div class="font-medium">窗口动作快捷键</div>
+        <div class="font-medium">
+          {{ isPortalManaged ? '窗口动作快捷键（XDG GlobalShortcuts Portal）' : '窗口动作快捷键' }}
+        </div>
         <div class="text-[11px] text-neutral-500">
-          点击右侧按钮按下组合键录制（Esc 取消），也可一键载入 SizeUp 经典键位
+          <template v-if="isPortalManaged">
+            {{
+              portalStatus?.canConfigureShortcuts
+                ? '启用窗口管理后自动向系统 Portal 注册动作，可点击右侧按钮在系统设置中绑定'
+                : '启用窗口管理后自动注册以下全局动作 ID，请在系统设置或 Hyprland 配置中绑定（点击 ID 可复制）'
+            }}
+          </template>
+          <template v-else>
+            点击右侧按钮按下组合键录制（Esc 取消），也可一键载入 SizeUp 经典键位
+          </template>
         </div>
       </div>
-      <div class="flex items-center gap-1.5 shrink-0">
+      <div v-if="isPortalManaged && portalStatus?.canConfigureShortcuts" class="shrink-0">
+        <button
+          type="button"
+          data-testid="winmgmt-configure-portal"
+          class="px-2.5 py-1 rounded-lg bg-blue-600 text-white hover:bg-blue-500 transition-colors"
+          @click="emit('configure-portal')"
+        >
+          前往系统设置配置
+        </button>
+      </div>
+      <div v-else-if="!isPortalManaged" class="flex items-center gap-1.5 shrink-0">
         <button
           type="button"
           data-testid="winmgmt-apply-sizeup-preset"
@@ -400,9 +442,52 @@ function applyCenterPreset(w: number, h: number) {
           <div class="min-w-0">
             <div class="font-medium">{{ item.label }}</div>
             <div class="text-[11px] text-neutral-500 truncate">{{ item.desc }}</div>
+            <button
+              v-if="isPortalManaged"
+              type="button"
+              :data-testid="`portal-id-${portalIdForWinField(item.field)}`"
+              title="点击复制 Portal 快捷键 ID"
+              class="mt-1 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-black/[0.04] dark:bg-white/[0.06] hover:bg-blue-500/15 hover:text-blue-600 dark:hover:text-blue-400 font-mono text-[10px] text-neutral-600 dark:text-neutral-300 transition-colors"
+              @click="emit('copy-snippet', fullPortalIdForWinField(item.field), '已复制快捷键 ID')"
+            >
+              <span>{{ fullPortalIdForWinField(item.field) }}</span>
+            </button>
           </div>
 
-          <div class="flex items-center gap-1.5 shrink-0">
+          <div v-if="isPortalManaged" class="flex items-center gap-1.5 shrink-0">
+            <span
+              v-if="!cfg.windowMgmtEnabled"
+              :data-testid="`portal-trigger-${item.field}`"
+              class="px-2.5 py-1 rounded-lg border border-black/8 dark:border-white/10 text-neutral-400 text-[11px]"
+            >
+              需先启用窗口管理
+            </span>
+            <span
+              v-else-if="portalTriggerForWinField(item.field)"
+              :data-testid="`portal-trigger-${item.field}`"
+              class="px-2.5 py-1 rounded-lg border border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 font-mono"
+            >
+              {{ portalTriggerForWinField(item.field) }}
+            </span>
+            <button
+              v-else-if="portalStatus?.canConfigureShortcuts"
+              type="button"
+              :data-testid="`portal-trigger-${item.field}`"
+              class="px-2.5 py-1 rounded-lg border border-black/15 dark:border-white/15 bg-white dark:bg-neutral-800 hover:border-blue-500 text-neutral-500 dark:text-neutral-300 transition-colors"
+              @click="emit('configure-portal')"
+            >
+              请在系统设置中设置
+            </button>
+            <span
+              v-else
+              :data-testid="`portal-trigger-${item.field}`"
+              class="px-2.5 py-1 rounded-lg border border-black/10 dark:border-white/12 bg-black/[0.03] dark:bg-white/[0.04] text-neutral-500 dark:text-neutral-400"
+            >
+              请在系统设置中设置
+            </span>
+          </div>
+
+          <div v-else class="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
               :data-testid="`shortcut-record-${item.field}`"

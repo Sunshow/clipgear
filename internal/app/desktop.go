@@ -1203,6 +1203,9 @@ func (d *DesktopApp) setupTray(iconBytes []byte) {
 		if d.winInt != nil {
 			_ = d.winInt.CapturePreviousApp(model.AppBundleID)
 		}
+		if d.cfgMgr != nil {
+			d.refreshTrayMenuLabelsForConfig(d.cfgMgr.Get())
+		}
 		d.HidePopup()
 		d.HidePhrasesPopup()
 		tray.OpenMenu()
@@ -1257,35 +1260,7 @@ func (d *DesktopApp) setupConfigSync() {
 		if oldCfg.EqualExceptFloatingPanelPos(newCfg) {
 			return
 		}
-		if d.showItem != nil {
-			d.showItem.SetLabel(formatShowMenuLabel(newCfg.GlobalShortcut))
-		}
-		if d.phrasesItem != nil {
-			d.phrasesItem.SetLabel(formatPhrasesMenuLabel(newCfg.QuickPhraseShortcut))
-		}
-		if d.scratchpadItem != nil {
-			d.scratchpadItem.SetLabel(formatScratchpadMenuLabel(newCfg.ScratchpadShortcut))
-		}
-		if d.screenshotItem != nil {
-			d.screenshotItem.SetLabel(formatScreenshotMenuLabel(newCfg.ScreenshotShortcut))
-			d.screenshotItem.SetHidden(!newCfg.ScreenshotEnabled)
-		}
-		if d.colorPickerItem != nil {
-			d.colorPickerItem.SetLabel(formatColorPickerMenuLabel(newCfg.ColorPickerShortcut))
-			d.colorPickerItem.SetHidden(!newCfg.ColorPickerEnabled)
-		}
-		if d.keepAwakeItem != nil {
-			d.keepAwakeItem.SetLabel(formatKeepAwakeMenuLabel(newCfg.KeepAwakeShortcut))
-			d.keepAwakeItem.SetHidden(!newCfg.KeepAwakeEnabled)
-		}
-		if d.winMgmtMenuItem != nil {
-			d.winMgmtMenuItem.SetHidden(!newCfg.WindowMgmtEnabled)
-		}
-		for _, spec := range windowShortcutSpecs {
-			if item, ok := d.winMgmtActionItems[spec.Action]; ok && item != nil {
-				item.SetLabel(formatWindowActionMenuLabelForOS(runtime.GOOS, spec, spec.GetRaw(newCfg)))
-			}
-		}
+		d.refreshTrayMenuLabelsForConfig(newCfg)
 		if d.keepAwakeMgr != nil {
 			d.keepAwakeMgr.SyncWithConfig(newCfg)
 		}
@@ -1307,21 +1282,208 @@ func (d *DesktopApp) setupConfigSync() {
 	})
 }
 
+type floatingPanelPreconfigurer interface {
+	PreconfigureFloatingPanel(nativeWindowPtr uintptr, title string, w, h int)
+}
+
+func formatMenuLabelWithRawTrigger(base, trigger string) string {
+	t := strings.TrimSpace(trigger)
+	if t == "" {
+		return base
+	}
+	return fmt.Sprintf("%s (%s)", base, t)
+}
+
+func portalWindowActionID(action model.WindowAction) string {
+	if action == model.WindowActionMinimizeAllToggle {
+		return "win_minimize_all"
+	}
+	return "win_" + string(action)
+}
+
+func (d *DesktopApp) RunOnMainThread(fn func()) {
+	if fn == nil || d.shuttingDown.Load() {
+		return
+	}
+	if d.wailsApp != nil {
+		application.InvokeAsync(func() {
+			if !d.shuttingDown.Load() {
+				fn()
+			}
+		})
+		return
+	}
+	fn()
+}
+
+func (d *DesktopApp) portalShortcutManager() (platform.PortalGlobalShortcutManager, bool) {
+	pMgr, ok := d.winInt.(platform.PortalGlobalShortcutManager)
+	if !ok || !pMgr.UsesPortalGlobalShortcuts() {
+		return nil, false
+	}
+	return pMgr, true
+}
+
+func (d *DesktopApp) buildPortalShortcutSpecs(cfg config.AppConfig) []platform.PortalShortcutSpec {
+	specs := []platform.PortalShortcutSpec{
+		{
+			PortalID:         "toggle_popup",
+			Description:      "Show/Hide Clipboard",
+			PreferredTrigger: cfg.GlobalShortcut,
+			Callback:         func() { d.RunOnMainThread(d.TogglePopup) },
+		},
+		{
+			PortalID:         "quick_phrases",
+			Description:      "Show/Hide Quick Phrases",
+			PreferredTrigger: cfg.QuickPhraseShortcut,
+			Callback:         func() { d.RunOnMainThread(d.TogglePhrasesPopup) },
+		},
+		{
+			PortalID:         "scratchpad",
+			Description:      "Show/Hide Scratchpad",
+			PreferredTrigger: cfg.ScratchpadShortcut,
+			Callback:         func() { d.RunOnMainThread(d.ToggleScratchpadPopup) },
+		},
+		{
+			PortalID:         "screenshot",
+			Description:      "Screenshot",
+			PreferredTrigger: cfg.ScreenshotShortcut,
+			Callback:         func() { d.RunOnMainThread(func() { d.StartScreenshot(false) }) },
+		},
+		{
+			PortalID:         "color_picker",
+			Description:      "Color Picker",
+			PreferredTrigger: cfg.ColorPickerShortcut,
+			Callback:         func() { d.RunOnMainThread(func() { d.StartColorPicker(false) }) },
+		},
+		{
+			PortalID:         "keep_awake",
+			Description:      "Toggle Keep Awake",
+			PreferredTrigger: cfg.KeepAwakeShortcut,
+			Callback:         func() { d.RunOnMainThread(d.ToggleKeepAwakeFromShortcut) },
+		},
+	}
+	if cfg.WindowMgmtEnabled {
+		for _, ws := range windowShortcutSpecs {
+			act := ws.Action
+			specs = append(specs, platform.PortalShortcutSpec{
+				PortalID:         portalWindowActionID(act),
+				Description:      ws.Label,
+				PreferredTrigger: ws.GetRaw(cfg),
+				Callback:         func() { d.RunOnMainThread(func() { d.TriggerWindowAction(act, false) }) },
+			})
+		}
+	}
+	return specs
+}
+
+func (d *DesktopApp) refreshTrayMenuLabelsForConfig(cfg config.AppConfig) {
+	if pMgr, ok := d.portalShortcutManager(); ok {
+		st := pMgr.GetGlobalShortcutsPortalStatus()
+		trigs := make(map[string]string, len(st.Shortcuts))
+		for _, s := range st.Shortcuts {
+			trigs[s.ID] = strings.TrimSpace(s.TriggerDescription)
+		}
+		if d.showItem != nil {
+			d.showItem.SetLabel(formatMenuLabelWithRawTrigger("显示 ClipGear", trigs["toggle_popup"]))
+		}
+		if d.phrasesItem != nil {
+			d.phrasesItem.SetLabel(formatMenuLabelWithRawTrigger("快捷短语", trigs["quick_phrases"]))
+		}
+		if d.scratchpadItem != nil {
+			d.scratchpadItem.SetLabel(formatMenuLabelWithRawTrigger("随手记", trigs["scratchpad"]))
+		}
+		if d.screenshotItem != nil {
+			d.screenshotItem.SetLabel(formatMenuLabelWithRawTrigger("截图", trigs["screenshot"]))
+			d.screenshotItem.SetHidden(!cfg.ScreenshotEnabled)
+		}
+		if d.colorPickerItem != nil {
+			d.colorPickerItem.SetLabel(formatMenuLabelWithRawTrigger("屏幕取色", trigs["color_picker"]))
+			d.colorPickerItem.SetHidden(!cfg.ColorPickerEnabled)
+		}
+		if d.keepAwakeItem != nil {
+			d.keepAwakeItem.SetLabel(formatMenuLabelWithRawTrigger("阻止休眠", trigs["keep_awake"]))
+			d.keepAwakeItem.SetHidden(!cfg.KeepAwakeEnabled)
+		}
+		if d.winMgmtMenuItem != nil {
+			d.winMgmtMenuItem.SetHidden(!cfg.WindowMgmtEnabled)
+		}
+		for _, spec := range windowShortcutSpecs {
+			if item, exists := d.winMgmtActionItems[spec.Action]; exists && item != nil {
+				item.SetLabel(formatMenuLabelWithRawTrigger(spec.MenuTitle, trigs[portalWindowActionID(spec.Action)]))
+			}
+		}
+		return
+	}
+
+	if d.showItem != nil {
+		d.showItem.SetLabel(formatShowMenuLabel(cfg.GlobalShortcut))
+	}
+	if d.phrasesItem != nil {
+		d.phrasesItem.SetLabel(formatPhrasesMenuLabel(cfg.QuickPhraseShortcut))
+	}
+	if d.scratchpadItem != nil {
+		d.scratchpadItem.SetLabel(formatScratchpadMenuLabel(cfg.ScratchpadShortcut))
+	}
+	if d.screenshotItem != nil {
+		d.screenshotItem.SetLabel(formatScreenshotMenuLabel(cfg.ScreenshotShortcut))
+		d.screenshotItem.SetHidden(!cfg.ScreenshotEnabled)
+	}
+	if d.colorPickerItem != nil {
+		d.colorPickerItem.SetLabel(formatColorPickerMenuLabel(cfg.ColorPickerShortcut))
+		d.colorPickerItem.SetHidden(!cfg.ColorPickerEnabled)
+	}
+	if d.keepAwakeItem != nil {
+		d.keepAwakeItem.SetLabel(formatKeepAwakeMenuLabel(cfg.KeepAwakeShortcut))
+		d.keepAwakeItem.SetHidden(!cfg.KeepAwakeEnabled)
+	}
+	if d.winMgmtMenuItem != nil {
+		d.winMgmtMenuItem.SetHidden(!cfg.WindowMgmtEnabled)
+	}
+	for _, spec := range windowShortcutSpecs {
+		if item, exists := d.winMgmtActionItems[spec.Action]; exists && item != nil {
+			item.SetLabel(formatWindowActionMenuLabelForOS(runtime.GOOS, spec, spec.GetRaw(cfg)))
+		}
+	}
+}
+
+func (d *DesktopApp) syncPortalShortcuts(cfg config.AppConfig) {
+	pMgr, ok := d.portalShortcutManager()
+	if !ok {
+		return
+	}
+	_ = pMgr.SyncPortalGlobalShortcuts(d.buildPortalShortcutSpecs(cfg))
+	d.refreshTrayMenuLabelsForConfig(cfg)
+}
+
 func (d *DesktopApp) setupInitialShortcut() {
 	d.wailsApp.Event.OnApplicationEvent(events.Common.ApplicationStarted, func(_ *application.ApplicationEvent) {
+		preCfg, hasPreCfg := d.winInt.(floatingPanelPreconfigurer)
 		if d.popupWin != nil && d.winInt != nil {
 			if nw := d.popupWin.NativeWindow(); nw != nil {
-				_ = d.winInt.ConfigureFloatingPanel(uintptr(nw))
+				if hasPreCfg {
+					preCfg.PreconfigureFloatingPanel(uintptr(nw), "ClipGear", PopupWidth, PopupHeight)
+				} else {
+					_ = d.winInt.ConfigureFloatingPanel(uintptr(nw))
+				}
 			}
 		}
 		if d.phrasesWin != nil && d.winInt != nil {
 			if nw := d.phrasesWin.NativeWindow(); nw != nil {
-				_ = d.winInt.ConfigureFloatingPanel(uintptr(nw))
+				if hasPreCfg {
+					preCfg.PreconfigureFloatingPanel(uintptr(nw), "ClipGear Quick Phrases", PhrasesPopupWidth, PhrasesPopupHeight)
+				} else {
+					_ = d.winInt.ConfigureFloatingPanel(uintptr(nw))
+				}
 			}
 		}
 		if d.scratchpadWin != nil && d.winInt != nil {
 			if nw := d.scratchpadWin.NativeWindow(); nw != nil {
-				_ = d.winInt.ConfigureFloatingPanel(uintptr(nw))
+				if hasPreCfg {
+					preCfg.PreconfigureFloatingPanel(uintptr(nw), "ClipGear Scratchpad", ScratchpadPopupWidth, ScratchpadPopupHeight)
+				} else {
+					_ = d.winInt.ConfigureFloatingPanel(uintptr(nw))
+				}
 			}
 		}
 		cfg := d.cfgMgr.Get()
@@ -1331,98 +1493,110 @@ func (d *DesktopApp) setupInitialShortcut() {
 		if cfg.ColorPickerEnabled {
 			d.ensureColorPickerWindow()
 		}
-		if cfg.GlobalShortcut != "" {
-			if err := d.RebindGlobalShortcut("", cfg.GlobalShortcut); err != nil {
-				d.mu.Lock()
-				d.shortcutConflict = err.Error()
-				d.mu.Unlock()
-				d.Emit("shortcut:conflict", map[string]any{
-					"shortcut": cfg.GlobalShortcut,
-					"message":  err.Error(),
+		if pMgr, ok := d.portalShortcutManager(); ok {
+			pMgr.SetOnPortalShortcutsChanged(func() {
+				d.RunOnMainThread(func() {
+					if d.cfgMgr != nil {
+						d.refreshTrayMenuLabelsForConfig(d.cfgMgr.Get())
+					}
+					d.Emit("shortcuts:portal-changed", pMgr.GetGlobalShortcutsPortalStatus())
 				})
-			}
-		}
-		if cfg.QuickPhraseShortcut != "" {
-			if err := d.RebindQuickPhraseShortcut("", cfg.QuickPhraseShortcut); err != nil {
-				d.mu.Lock()
-				if d.shortcutConflict == "" {
+			})
+			d.syncPortalShortcuts(cfg)
+		} else {
+			if cfg.GlobalShortcut != "" {
+				if err := d.RebindGlobalShortcut("", cfg.GlobalShortcut); err != nil {
+					d.mu.Lock()
 					d.shortcutConflict = err.Error()
+					d.mu.Unlock()
+					d.Emit("shortcut:conflict", map[string]any{
+						"shortcut": cfg.GlobalShortcut,
+						"message":  err.Error(),
+					})
 				}
-				d.mu.Unlock()
-				d.Emit("shortcut:conflict", map[string]any{
-					"shortcut": cfg.QuickPhraseShortcut,
-					"message":  err.Error(),
-				})
 			}
-		}
-		if cfg.ScratchpadShortcut != "" {
-			if err := d.RebindScratchpadShortcut("", cfg.ScratchpadShortcut); err != nil {
-				d.mu.Lock()
-				if d.shortcutConflict == "" {
-					d.shortcutConflict = err.Error()
-				}
-				d.mu.Unlock()
-				d.Emit("shortcut:conflict", map[string]any{
-					"shortcut": cfg.ScratchpadShortcut,
-					"message":  err.Error(),
-				})
-			}
-		}
-		if cfg.ScreenshotEnabled && cfg.ScreenshotShortcut != "" {
-			if err := d.RebindScreenshotShortcut("", cfg.ScreenshotShortcut); err != nil {
-				d.mu.Lock()
-				if d.shortcutConflict == "" {
-					d.shortcutConflict = err.Error()
-				}
-				d.mu.Unlock()
-				d.Emit("shortcut:conflict", map[string]any{
-					"shortcut": cfg.ScreenshotShortcut,
-					"message":  err.Error(),
-				})
-			}
-		}
-		if cfg.ColorPickerEnabled && cfg.ColorPickerShortcut != "" {
-			if err := d.RebindColorPickerShortcut("", cfg.ColorPickerShortcut); err != nil {
-				d.mu.Lock()
-				if d.shortcutConflict == "" {
-					d.shortcutConflict = err.Error()
-				}
-				d.mu.Unlock()
-				d.Emit("shortcut:conflict", map[string]any{
-					"shortcut": cfg.ColorPickerShortcut,
-					"message":  err.Error(),
-				})
-			}
-		}
-		if cfg.KeepAwakeEnabled && cfg.KeepAwakeShortcut != "" {
-			if err := d.RebindKeepAwakeShortcut("", cfg.KeepAwakeShortcut); err != nil {
-				d.mu.Lock()
-				if d.shortcutConflict == "" {
-					d.shortcutConflict = err.Error()
-				}
-				d.mu.Unlock()
-				d.Emit("shortcut:conflict", map[string]any{
-					"shortcut": cfg.KeepAwakeShortcut,
-					"message":  err.Error(),
-				})
-			}
-		}
-		if cfg.WindowMgmtEnabled {
-			for _, spec := range windowShortcutSpecs {
-				sc := spec.GetRaw(cfg)
-				if sc == "" {
-					continue
-				}
-				if err := d.RebindWindowActionShortcut(spec.Action, "", sc); err != nil {
+			if cfg.QuickPhraseShortcut != "" {
+				if err := d.RebindQuickPhraseShortcut("", cfg.QuickPhraseShortcut); err != nil {
 					d.mu.Lock()
 					if d.shortcutConflict == "" {
 						d.shortcutConflict = err.Error()
 					}
 					d.mu.Unlock()
 					d.Emit("shortcut:conflict", map[string]any{
-						"shortcut": sc,
+						"shortcut": cfg.QuickPhraseShortcut,
 						"message":  err.Error(),
 					})
+				}
+			}
+			if cfg.ScratchpadShortcut != "" {
+				if err := d.RebindScratchpadShortcut("", cfg.ScratchpadShortcut); err != nil {
+					d.mu.Lock()
+					if d.shortcutConflict == "" {
+						d.shortcutConflict = err.Error()
+					}
+					d.mu.Unlock()
+					d.Emit("shortcut:conflict", map[string]any{
+						"shortcut": cfg.ScratchpadShortcut,
+						"message":  err.Error(),
+					})
+				}
+			}
+			if cfg.ScreenshotEnabled && cfg.ScreenshotShortcut != "" {
+				if err := d.RebindScreenshotShortcut("", cfg.ScreenshotShortcut); err != nil {
+					d.mu.Lock()
+					if d.shortcutConflict == "" {
+						d.shortcutConflict = err.Error()
+					}
+					d.mu.Unlock()
+					d.Emit("shortcut:conflict", map[string]any{
+						"shortcut": cfg.ScreenshotShortcut,
+						"message":  err.Error(),
+					})
+				}
+			}
+			if cfg.ColorPickerEnabled && cfg.ColorPickerShortcut != "" {
+				if err := d.RebindColorPickerShortcut("", cfg.ColorPickerShortcut); err != nil {
+					d.mu.Lock()
+					if d.shortcutConflict == "" {
+						d.shortcutConflict = err.Error()
+					}
+					d.mu.Unlock()
+					d.Emit("shortcut:conflict", map[string]any{
+						"shortcut": cfg.ColorPickerShortcut,
+						"message":  err.Error(),
+					})
+				}
+			}
+			if cfg.KeepAwakeEnabled && cfg.KeepAwakeShortcut != "" {
+				if err := d.RebindKeepAwakeShortcut("", cfg.KeepAwakeShortcut); err != nil {
+					d.mu.Lock()
+					if d.shortcutConflict == "" {
+						d.shortcutConflict = err.Error()
+					}
+					d.mu.Unlock()
+					d.Emit("shortcut:conflict", map[string]any{
+						"shortcut": cfg.KeepAwakeShortcut,
+						"message":  err.Error(),
+					})
+				}
+			}
+			if cfg.WindowMgmtEnabled {
+				for _, spec := range windowShortcutSpecs {
+					sc := spec.GetRaw(cfg)
+					if sc == "" {
+						continue
+					}
+					if err := d.RebindWindowActionShortcut(spec.Action, "", sc); err != nil {
+						d.mu.Lock()
+						if d.shortcutConflict == "" {
+							d.shortcutConflict = err.Error()
+						}
+						d.mu.Unlock()
+						d.Emit("shortcut:conflict", map[string]any{
+							"shortcut": sc,
+							"message":  err.Error(),
+						})
+					}
 				}
 			}
 		}
@@ -1491,6 +1665,9 @@ func (d *DesktopApp) ToggleKeepAwakeFromShortcut() {
 }
 
 func (d *DesktopApp) registerGlobalShortcut(rawSc string, actionID string, fn func()) error {
+	if _, ok := d.portalShortcutManager(); ok {
+		return nil
+	}
 	if gsp, ok := d.winInt.(platform.GlobalShortcutProvider); ok && gsp.HandlesGlobalShortcuts() {
 		return gsp.RegisterGlobalShortcut(rawSc, actionID, fn)
 	}
@@ -1498,6 +1675,9 @@ func (d *DesktopApp) registerGlobalShortcut(rawSc string, actionID string, fn fu
 }
 
 func (d *DesktopApp) unregisterGlobalShortcut(rawSc string, actionID string) {
+	if _, ok := d.portalShortcutManager(); ok {
+		return
+	}
 	if gsp, ok := d.winInt.(platform.GlobalShortcutProvider); ok && gsp.HandlesGlobalShortcuts() {
 		_ = gsp.UnregisterGlobalShortcut(rawSc, actionID)
 		return
@@ -1704,6 +1884,10 @@ func (d *DesktopApp) syncBoundShortcutsWithConfig(cfg config.AppConfig) {
 	if d.shuttingDown.Load() || d.wailsApp == nil {
 		return
 	}
+	if _, ok := d.portalShortcutManager(); ok {
+		d.syncPortalShortcuts(cfg)
+		return
+	}
 	d.mu.Lock()
 	curGlobal := d.boundGlobalShortcut
 	curPhrase := d.boundQuickPhraseShortcut
@@ -1843,6 +2027,20 @@ func (d *DesktopApp) TriggerScreenshotFromUI() error {
 	return nil
 }
 
+func screenCaptureUntrustedMessage() string {
+	if runtime.GOOS == "linux" {
+		return "未检测到屏幕截图工具，请先安装 grim（Wayland / Hyprland）或 maim / scrot（X11）"
+	}
+	return "请点击「前往授权」开启屏幕录制权限（勾选后需重启 ClipGear 生效）"
+}
+
+func initialPopupBlurGrace() time.Duration {
+	if runtime.GOOS == "linux" {
+		return 550 * time.Millisecond
+	}
+	return 180 * time.Millisecond
+}
+
 func (d *DesktopApp) StartScreenshot(fromUI bool) {
 	if d.shuttingDown.Load() || d.screenshotMgr == nil {
 		return
@@ -1865,7 +2063,7 @@ func (d *DesktopApp) StartScreenshot(fromUI bool) {
 		defer d.screenshotStarting.Store(false)
 
 		if !d.screenshotMgr.IsTrusted() {
-			msg := "请点击「前往授权」开启屏幕录制权限（勾选后需重启 ClipGear 生效）"
+			msg := screenCaptureUntrustedMessage()
 			if d.wailsApp != nil {
 				application.InvokeAsync(func() {
 					d.OpenSettingsTab("general")
@@ -2031,7 +2229,7 @@ func (d *DesktopApp) StartColorPicker(fromUI bool) {
 		defer d.colorPickerStarting.Store(false)
 
 		if !d.screenshotMgr.IsTrusted() {
-			msg := "请点击「前往授权」开启屏幕录制权限（勾选后需重启 ClipGear 生效）"
+			msg := screenCaptureUntrustedMessage()
 			if d.wailsApp != nil {
 				application.InvokeAsync(func() {
 					d.OpenSettingsTab("general")
@@ -2271,7 +2469,7 @@ func (d *DesktopApp) showPopupInternal(fromTrayClick bool) {
 	if d.cfgMgr != nil {
 		cfg = d.cfgMgr.Get()
 	}
-	d.suppressBlurUntil.Store(time.Now().Add(180 * time.Millisecond).UnixMilli())
+	d.suppressBlurUntil.Store(time.Now().Add(initialPopupBlurGrace()).UnixMilli())
 
 	targetInputSource := strings.TrimSpace(cfg.PopupInputSourceID)
 	var (
@@ -2462,7 +2660,7 @@ func (d *DesktopApp) ShowPhrasesPopup() {
 	if d.cfgMgr != nil {
 		cfg = d.cfgMgr.Get()
 	}
-	d.suppressPhrasesBlurUntil.Store(time.Now().Add(180 * time.Millisecond).UnixMilli())
+	d.suppressPhrasesBlurUntil.Store(time.Now().Add(initialPopupBlurGrace()).UnixMilli())
 
 	// 快捷短语面板无唤醒搜索框（1~0 / 方向键 / 回车直接触发，编辑槽位时用户恰需保留原中文输入法），
 	// 不在此处切换输入法，避免关闭面板触发 ⌘V 的瞬间因 TISSelectInputSource 唤醒第三方输入法阻塞目标窗口事件流。
@@ -3222,7 +3420,7 @@ func (d *DesktopApp) ShowScratchpadPopup() {
 	if d.cfgMgr != nil {
 		cfg = d.cfgMgr.Get()
 	}
-	d.suppressScratchpadBlurUntil.Store(time.Now().Add(180 * time.Millisecond).UnixMilli())
+	d.suppressScratchpadBlurUntil.Store(time.Now().Add(initialPopupBlurGrace()).UnixMilli())
 
 	var scratchX, scratchY int
 	var haveScratchPos bool

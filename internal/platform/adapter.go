@@ -143,13 +143,28 @@ type WindowLayoutController interface {
 	PerformWindowAction(action model.WindowAction, opts model.WindowActionOptions) (model.WindowActionResult, error)
 }
 
-// GlobalShortcutProvider allows a platform adapter (such as Linux under Hyprland Wayland)
-// to register global shortcuts natively with the compositor rather than relying solely on
-// XDG GlobalShortcuts Portal (which ignores preferred triggers without manual hyprland.conf rules).
+// GlobalShortcutProvider allows a platform adapter to take over individual global shortcut registration.
 type GlobalShortcutProvider interface {
 	HandlesGlobalShortcuts() bool
 	RegisterGlobalShortcut(shortcut string, actionID string, callback func()) error
 	UnregisterGlobalShortcut(shortcut string, actionID string) error
+}
+
+type PortalShortcutSpec struct {
+	PortalID         string
+	Description      string
+	PreferredTrigger string
+	Callback         func()
+}
+
+// PortalGlobalShortcutManager allows a Linux Wayland platform adapter to register named
+// global shortcuts through org.freedesktop.portal.GlobalShortcuts (matching WeChat Linux 4.x).
+type PortalGlobalShortcutManager interface {
+	UsesPortalGlobalShortcuts() bool
+	SyncPortalGlobalShortcuts(specs []PortalShortcutSpec) error
+	GetGlobalShortcutsPortalStatus() model.GlobalShortcutsPortalStatus
+	ConfigurePortalGlobalShortcuts() error
+	SetOnPortalShortcutsChanged(fn func())
 }
 
 // InputSourcesMatch checks whether the active input source state already satisfies targetID.

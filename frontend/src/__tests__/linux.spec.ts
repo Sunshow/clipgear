@@ -175,26 +175,67 @@ describe('Linux / Omarchy platform UI and shortcut adaptation', () => {
     setPlatformOverrideForTest(null)
   })
 
-  it('auto-detects WebKitGTK Linux userAgent and formats Super key as Super (not Win)', () => {
+  it('auto-detects Linux even when WebKitGTK 2.46+ spoofs macOS userAgent, and formats Super key as Super (not Win)', () => {
     setPlatformOverrideForTest(null)
     const origUA = navigator.userAgent
-    Object.defineProperty(window.navigator, 'userAgent', {
-      value: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15',
-      configurable: true,
-    })
+    const origPlatform = navigator.platform
+    const origInjected = window.__CLIPGEAR_PLATFORM__
     try {
+      delete window.__CLIPGEAR_PLATFORM__
+
+      // 1. Classic WebKitGTK X11/Wayland Linux UA
+      Object.defineProperty(window.navigator, 'userAgent', {
+        value: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15',
+        configurable: true,
+      })
       expect(detectHostPlatform()).toBe('linux')
       expect(isLinuxPlatform()).toBe(true)
       expect(isDesktopCtrlPlatform()).toBe(true)
 
+      // 2. WebKitGTK 2.46+ (webkitgtk-6.0) spoofs Macintosh in userAgent ("Ubuntu; Macintosh; Intel Mac OS X 10_15")
+      Object.defineProperty(window.navigator, 'userAgent', {
+        value: 'Mozilla/5.0 (Ubuntu; Macintosh; Intel Mac OS X 10_15) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/60.5 Safari/605.1.15',
+        configurable: true,
+      })
+      expect(detectHostPlatform()).toBe('linux')
+
+      // 3. Even pure Macintosh UA without distro tag is caught by navigator.platform ("Linux aarch64") or injected runtime.GOOS
+      Object.defineProperty(window.navigator, 'userAgent', {
+        value: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/60.5 Safari/605.1.15',
+        configurable: true,
+      })
+      Object.defineProperty(window.navigator, 'platform', {
+        value: 'Linux aarch64',
+        configurable: true,
+      })
+      expect(detectHostPlatform()).toBe('linux')
+
+      Object.defineProperty(window.navigator, 'platform', {
+        value: 'MacIntel',
+        configurable: true,
+      })
+      window.__CLIPGEAR_PLATFORM__ = 'linux'
+      expect(detectHostPlatform()).toBe('linux')
+      delete window.__CLIPGEAR_PLATFORM__
+
+      // 4. jsdom default falls back to darwin for cross-platform unit tests
       Object.defineProperty(window.navigator, 'userAgent', {
         value: 'Mozilla/5.0 (linux) AppleWebKit/537.36 (KHTML, like Gecko) jsdom/25.0.1',
         configurable: true,
       })
       expect(detectHostPlatform()).toBe('darwin')
     } finally {
+      if (origInjected === undefined) {
+        delete window.__CLIPGEAR_PLATFORM__
+      } else {
+        window.__CLIPGEAR_PLATFORM__ = origInjected
+      }
       Object.defineProperty(window.navigator, 'userAgent', {
         value: origUA,
+        configurable: true,
+      })
+      Object.defineProperty(window.navigator, 'platform', {
+        value: origPlatform,
         configurable: true,
       })
       setPlatformOverrideForTest('linux')
@@ -266,6 +307,91 @@ describe('Linux / Omarchy platform UI and shortcut adaptation', () => {
       .trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('系统密钥环')
+
+    wrapper.unmount()
+  })
+
+  it('renders WeChat-style XDG GlobalShortcuts Portal IDs, Hyprland hl.dsp.global snippet, and in-app popup shortcut recorders', async () => {
+    const api = createLinuxMockAPI([])
+    api.getGlobalShortcutsPortalStatus = vi.fn(async () => ({
+      managedByPortal: true,
+      appId: 'com.sunshow.clipgear',
+      portalVersion: 1,
+      canConfigureShortcuts: false,
+      isHyprland: true,
+      shortcuts: [
+        {
+          id: 'toggle_popup',
+          fullId: 'com.sunshow.clipgear:toggle_popup',
+          description: 'Show/Hide Clipboard',
+          triggerDescription: 'Alt+Shift+V',
+        },
+        {
+          id: 'quick_phrases',
+          fullId: 'com.sunshow.clipgear:quick_phrases',
+          description: 'Show/Hide Quick Phrases',
+          triggerDescription: 'Alt+Shift+K',
+        },
+        {
+          id: 'scratchpad',
+          fullId: 'com.sunshow.clipgear:scratchpad',
+          description: 'Show/Hide Scratchpad',
+          triggerDescription: '',
+        },
+        {
+          id: 'screenshot',
+          fullId: 'com.sunshow.clipgear:screenshot',
+          description: 'Screenshot',
+          triggerDescription: '',
+        },
+        {
+          id: 'color_picker',
+          fullId: 'com.sunshow.clipgear:color_picker',
+          description: 'Color Picker',
+          triggerDescription: '',
+        },
+        {
+          id: 'keep_awake',
+          fullId: 'com.sunshow.clipgear:keep_awake',
+          description: 'Toggle Keep Awake',
+          triggerDescription: '',
+        },
+      ],
+    }))
+
+    const wrapper = mount(SettingsView, { props: { api } })
+    await flushPromises()
+
+    await wrapper.find('[data-testid="settings-tab-shortcuts"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="portal-global-shortcuts-list"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="portal-id-toggle_popup"]').text()).toBe(
+      'com.sunshow.clipgear:toggle_popup',
+    )
+    expect(wrapper.find('[data-testid="portal-id-quick_phrases"]').text()).toBe(
+      'com.sunshow.clipgear:quick_phrases',
+    )
+    expect(wrapper.find('[data-testid="portal-id-screenshot"]').text()).toBe(
+      'com.sunshow.clipgear:screenshot',
+    )
+    // Active Hyprland global bindings show live key combos; unbound ones show "请在系统设置中设置"
+    expect(wrapper.find('[data-testid="portal-trigger-globalShortcut"]').text()).toBe(
+      'Alt+Shift+V',
+    )
+    expect(wrapper.find('[data-testid="portal-trigger-quickPhraseShortcut"]').text()).toBe(
+      'Alt+Shift+K',
+    )
+    expect(wrapper.find('[data-testid="portal-trigger-screenshotShortcut"]').text()).toBe(
+      '请在系统设置中设置',
+    )
+    // Hyprland Lua hl.dsp.global(...) guide is shown
+    expect(wrapper.find('[data-testid="hyprland-portal-guide"]').text()).toContain(
+      'hl.dsp.global("com.sunshow.clipgear:quick_phrases")',
+    )
+    // Popup-scoped shortcuts remain directly recordable inside the app
+    expect(wrapper.find('[data-testid="shortcut-record-plainPasteShortcut"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="shortcut-record-globalShortcut"]').exists()).toBe(false)
 
     wrapper.unmount()
   })

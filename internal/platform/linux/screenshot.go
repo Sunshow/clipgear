@@ -361,24 +361,20 @@ func (a *Adapter) ConfigureScreenshotWindow(nativeWindowPtr uintptr, display *pl
 	if display == nil {
 		return errors.New("nil display")
 	}
+	overlayTitle := "ClipGear Overlay"
 	if nativeWindowPtr != 0 {
-		configureNativeGTKFloatingWindow(nativeWindowPtr, "ClipGear Overlay")
+		overlayTitle = fmt.Sprintf("ClipGear Overlay %x", nativeWindowPtr)
 	}
+	_ = a.ConfigureFloatingPanelNamed(
+		nativeWindowPtr,
+		overlayTitle,
+		display.LogicalX,
+		display.LogicalY,
+		display.LogicalW,
+		display.LogicalH,
+	)
 	if a.hypr != nil && a.hypr.Available() {
-		a.focusMu.Lock()
-		a.pendingPanelPos = true
-		a.pendingPanelX = display.LogicalX
-		a.pendingPanelY = display.LogicalY
-		a.pendingPanelW = display.LogicalW
-		a.pendingPanelH = display.LogicalH
-		a.focusMu.Unlock()
-
-		// Async dispatch right after Wails Show() maps the overlay surface on Wayland.
-		go func() {
-			a.FocusFloatingPanel(nativeWindowPtr)
-		}()
-		// Return error=false? Returning an error tells DesktopApp to ALSO call win.SetPosition/win.SetSize on Wails GTK window
-		// so the GTK surface requests the exact LogicalW x LogicalH buffer size!
+		a.FocusFloatingPanel(nativeWindowPtr)
 	}
 	return errors.New("delegate GTK buffer size to Wails SetSize")
 }

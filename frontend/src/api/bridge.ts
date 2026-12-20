@@ -8,6 +8,7 @@ import type {
   ColorSample,
   Collection,
   DeviceInfo,
+  GlobalShortcutsPortalStatus,
   InputSourceInfo,
   KeepAwakeStatus,
   ListQuery,
@@ -112,6 +113,8 @@ export interface BackendAPI {
   setKeepAwake?(active: boolean): Promise<KeepAwakeStatus>
   toggleKeepAwake?(): Promise<KeepAwakeStatus>
   triggerWindowAction?(action: WindowAction): Promise<WindowActionResult>
+  getGlobalShortcutsPortalStatus?(): Promise<GlobalShortcutsPortalStatus>
+  configureGlobalShortcuts?(): Promise<void>
   showPhrasesPopup?(): Promise<void>
   hidePhrasesPopup?(): Promise<void>
   startPhrasesDrag?(): Promise<void>
@@ -230,6 +233,9 @@ export const defaultBackendAPI: BackendAPI = {
   setKeepAwake: (active) => Call.ByName(BINDING_PREFIX + 'SetKeepAwake', active),
   toggleKeepAwake: () => Call.ByName(BINDING_PREFIX + 'ToggleKeepAwake'),
   triggerWindowAction: (action) => Call.ByName(BINDING_PREFIX + 'TriggerWindowAction', action),
+  getGlobalShortcutsPortalStatus: () =>
+    Call.ByName(BINDING_PREFIX + 'GetGlobalShortcutsPortalStatus'),
+  configureGlobalShortcuts: () => Call.ByName(BINDING_PREFIX + 'ConfigureGlobalShortcuts'),
   showPhrasesPopup: () => Call.ByName(BINDING_PREFIX + 'ShowPhrasesPopup'),
   hidePhrasesPopup: () => Call.ByName(BINDING_PREFIX + 'HidePhrasesPopup'),
   startPhrasesDrag: () => Call.ByName(BINDING_PREFIX + 'StartPhrasesDrag'),

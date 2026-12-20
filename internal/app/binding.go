@@ -1393,3 +1393,17 @@ func (b *ClipGearBinding) TriggerWindowAction(action model.WindowAction) (model.
 	}
 	return b.winLayoutMgr.Execute(action)
 }
+
+func (b *ClipGearBinding) GetGlobalShortcutsPortalStatus() model.GlobalShortcutsPortalStatus {
+	if pMgr, ok := b.winInt.(platform.PortalGlobalShortcutManager); ok && pMgr.UsesPortalGlobalShortcuts() {
+		return pMgr.GetGlobalShortcutsPortalStatus()
+	}
+	return model.GlobalShortcutsPortalStatus{ManagedByPortal: false}
+}
+
+func (b *ClipGearBinding) ConfigureGlobalShortcuts() error {
+	if pMgr, ok := b.winInt.(platform.PortalGlobalShortcutManager); ok && pMgr.UsesPortalGlobalShortcuts() {
+		return pMgr.ConfigurePortalGlobalShortcuts()
+	}
+	return errors.New("当前平台未使用 XDG GlobalShortcuts Portal")
+}

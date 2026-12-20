@@ -376,3 +376,19 @@ export interface InputSourceInfo {
   name: string
   isAscii?: boolean
 }
+
+export interface GlobalShortcutBindingInfo {
+  id: string
+  fullId: string
+  description: string
+  triggerDescription: string
+}
+
+export interface GlobalShortcutsPortalStatus {
+  managedByPortal: boolean
+  appId?: string
+  portalVersion?: number
+  canConfigureShortcuts: boolean
+  isHyprland: boolean
+  shortcuts?: GlobalShortcutBindingInfo[]
+}

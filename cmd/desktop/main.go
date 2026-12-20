@@ -91,33 +91,40 @@ func dispatchDesktopIPCCommand(d *app.DesktopApp, rawCmd string) {
 		return
 	}
 	cmd := strings.TrimSpace(rawCmd)
-	switch cmd {
-	case "", "show":
-		d.ShowPopup()
-	case "hide":
-		d.HidePopup()
-	case "toggle", "global":
-		d.TogglePopup()
-	case "phrases", "toggle-phrases":
-		d.TogglePhrasesPopup()
-	case "scratchpad", "toggle-scratchpad":
-		d.ToggleScratchpadPopup()
-	case "screenshot":
-		d.StartScreenshot(false)
-	case "colorpicker", "color-picker":
-		d.StartColorPicker(false)
-	case "keepawake", "keep-awake", "toggle-keep-awake":
-		d.ToggleKeepAwakeFromShortcut()
-	case "settings":
-		d.OpenSettings()
-	case "quit":
-		d.Quit()
-	default:
-		if strings.HasPrefix(cmd, "win:") {
-			action := model.WindowAction(strings.TrimSpace(strings.TrimPrefix(cmd, "win:")))
-			d.TriggerWindowAction(action, false)
+	d.RunOnMainThread(func() {
+		switch cmd {
+		case "", "show":
+			d.ShowPopup()
+		case "hide":
+			d.HidePopup()
+		case "toggle", "global", "toggle_popup":
+			d.TogglePopup()
+		case "phrases", "toggle-phrases", "quick_phrases":
+			d.TogglePhrasesPopup()
+		case "scratchpad", "toggle-scratchpad":
+			d.ToggleScratchpadPopup()
+		case "screenshot":
+			d.StartScreenshot(false)
+		case "colorpicker", "color-picker", "color_picker":
+			d.StartColorPicker(false)
+		case "keepawake", "keep-awake", "toggle-keep-awake", "keep_awake":
+			d.ToggleKeepAwakeFromShortcut()
+		case "settings":
+			d.OpenSettings()
+		case "quit":
+			d.Quit()
+		case "win_minimize_all":
+			d.TriggerWindowAction(model.WindowActionMinimizeAllToggle, false)
+		default:
+			if strings.HasPrefix(cmd, "win:") {
+				action := model.WindowAction(strings.TrimSpace(strings.TrimPrefix(cmd, "win:")))
+				d.TriggerWindowAction(action, false)
+			} else if strings.HasPrefix(cmd, "win_") {
+				action := model.WindowAction(strings.TrimSpace(strings.TrimPrefix(cmd, "win_")))
+				d.TriggerWindowAction(action, false)
+			}
 		}
-	}
+	})
 }
 
 type desktopPlatform interface {

@@ -18,47 +18,136 @@ import (
 
 const autostartDesktopFileName = "com.sunshow.clipgear.desktop"
 
+func (a *Adapter) IsWindowVisible(nativeWindowPtr uintptr) bool {
+	vis, _ := checkNativeGTKWindowVisible(nativeWindowPtr)
+	return vis
+}
+
+func (a *Adapter) PreconfigureFloatingPanel(nativeWindowPtr uintptr, title string, w, h int) {
+	if nativeWindowPtr == 0 {
+		return
+	}
+	configureNativeGTKFloatingWindow(nativeWindowPtr, title, w, h)
+	a.focusMu.Lock()
+	prev := a.panelSpecs[nativeWindowPtr]
+	if title != "" {
+		prev.Title = title
+	}
+	if w > 0 && h > 0 {
+		prev.W = w
+		prev.H = h
+	}
+	a.panelSpecs[nativeWindowPtr] = prev
+	a.focusMu.Unlock()
+}
+
 func (a *Adapter) ConfigureFloatingPanel(nativeWindowPtr uintptr) error {
+	var title string
+	var w, h int
+	a.focusMu.Lock()
+	prev := a.panelSpecs[nativeWindowPtr]
+	if a.nextPanelPos {
+		prev.HasPos = true
+		prev.X = a.nextPanelX
+		prev.Y = a.nextPanelY
+		prev.W = a.nextPanelW
+		prev.H = a.nextPanelH
+		a.nextPanelPos = false
+	}
+	prev.Seq++
+	title = prev.Title
+	w, h = prev.W, prev.H
 	if nativeWindowPtr != 0 {
-		configureNativeGTKFloatingWindow(nativeWindowPtr, "")
+		a.panelSpecs[nativeWindowPtr] = prev
+	}
+	a.focusMu.Unlock()
+
+	if nativeWindowPtr != 0 {
+		configureNativeGTKFloatingWindow(nativeWindowPtr, title, w, h)
 	}
 	return nil
 }
 
-// ConfigureFloatingPanelNamed sets an explicit title on frameless GTK4 windows and records
+// ConfigureFloatingPanelNamed sets an explicit title and fixed size on frameless GTK4 windows and records
 // target geometry so Hyprland can float, position, and focus the Wayland surface immediately upon Show().
 func (a *Adapter) ConfigureFloatingPanelNamed(nativeWindowPtr uintptr, title string, x, y, w, h int) error {
-	if nativeWindowPtr != 0 {
-		configureNativeGTKFloatingWindow(nativeWindowPtr, title)
-	}
 	a.focusMu.Lock()
-	a.pendingPanelPos = true
-	a.pendingPanelX = x
-	a.pendingPanelY = y
-	a.pendingPanelW = w
-	a.pendingPanelH = h
+	a.nextPanelPos = false
+	prev := a.panelSpecs[nativeWindowPtr]
+	if title == "" {
+		title = prev.Title
+	}
+	spec := floatingPanelSpec{
+		Title:  title,
+		HasPos: true,
+		X:      x,
+		Y:      y,
+		W:      w,
+		H:      h,
+		Seq:    prev.Seq + 1,
+	}
+	if nativeWindowPtr != 0 {
+		a.panelSpecs[nativeWindowPtr] = spec
+	}
 	a.focusMu.Unlock()
+
+	if nativeWindowPtr != 0 {
+		configureNativeGTKFloatingWindow(nativeWindowPtr, title, w, h)
+	}
 	return nil
 }
 
+// FocusFloatingPanel dispatches Hyprland float/pin/position/focus asynchronously off the GTK main thread
+// so GTK's GLib main loop can immediately commit the Wayland xdg_toplevel surface without deadlocking.
 func (a *Adapter) FocusFloatingPanel(nativeWindowPtr uintptr) {
 	a.focusMu.Lock()
-	hasPos := a.pendingPanelPos
-	px, py, pw, ph := a.pendingPanelX, a.pendingPanelY, a.pendingPanelW, a.pendingPanelH
-	a.pendingPanelPos = false
+	spec := a.panelSpecs[nativeWindowPtr]
+	if !spec.HasPos && a.nextPanelPos {
+		spec.HasPos = true
+		spec.X = a.nextPanelX
+		spec.Y = a.nextPanelY
+		spec.W = a.nextPanelW
+		spec.H = a.nextPanelH
+		a.nextPanelPos = false
+	}
+	spec.Seq++
+	if nativeWindowPtr != 0 {
+		a.panelSpecs[nativeWindowPtr] = spec
+	}
 	a.focusMu.Unlock()
 
 	if a.hypr == nil || !a.hypr.Available() {
 		return
 	}
 
-	wantTitle := queryNativeGTKWindowTitle(nativeWindowPtr)
-	selfPID := os.Getpid()
+	go a.focusFloatingPanelAsync(nativeWindowPtr, spec)
+}
 
-	// Locate the newly mapped ClipGear window in Hyprland clients (polling briefly if GTK surface map commit is in flight).
+func (a *Adapter) focusFloatingPanelAsync(nativeWindowPtr uintptr, spec floatingPanelSpec) {
+	wantTitle := strings.TrimSpace(spec.Title)
+	if wantTitle == "" {
+		wantTitle = strings.TrimSpace(queryNativeGTKWindowTitle(nativeWindowPtr))
+	}
+	selfPID := os.Getpid()
+	startedAt := time.Now()
+	deadline := startedAt.Add(650 * time.Millisecond)
+
 	var target *hyprWindow
-	deadline := time.Now().Add(90 * time.Millisecond)
 	for {
+		if nativeWindowPtr != 0 {
+			a.focusMu.Lock()
+			curSeq := a.panelSpecs[nativeWindowPtr].Seq
+			a.focusMu.Unlock()
+			if curSeq != spec.Seq {
+				return
+			}
+			if time.Since(startedAt) > 120*time.Millisecond {
+				if vis, supported := checkNativeGTKWindowVisible(nativeWindowPtr); supported && !vis {
+					return
+				}
+			}
+		}
+
 		if clients, err := a.hypr.Clients(); err == nil {
 			for i := range clients {
 				c := &clients[i]
@@ -68,11 +157,15 @@ func (a *Adapter) FocusFloatingPanel(nativeWindowPtr uintptr) {
 				if c.Title == "ClipGear 偏好设置" {
 					continue
 				}
-				if wantTitle != "" && (c.Title == wantTitle || c.InitialTitle == wantTitle) {
-					target = c
-					break
+				if wantTitle != "" {
+					// Strictly match the requested panel title so we never accidentally grab a sibling panel.
+					if c.Title == wantTitle || c.InitialTitle == wantTitle {
+						target = c
+						break
+					}
+					continue
 				}
-				if wantTitle == "" && pw > 0 && ph > 0 && absInt(c.Size[0]-pw) <= 8 && absInt(c.Size[1]-ph) <= 8 {
+				if spec.W > 0 && spec.H > 0 && absInt(c.Size[0]-spec.W) <= 8 && absInt(c.Size[1]-spec.H) <= 8 {
 					target = c
 					break
 				}
@@ -84,7 +177,7 @@ func (a *Adapter) FocusFloatingPanel(nativeWindowPtr uintptr) {
 		if target != nil || time.Now().After(deadline) {
 			break
 		}
-		time.Sleep(6 * time.Millisecond)
+		time.Sleep(8 * time.Millisecond)
 	}
 
 	if target == nil || target.Address == "" {
@@ -98,11 +191,11 @@ func (a *Adapter) FocusFloatingPanel(nativeWindowPtr uintptr) {
 	if !target.Pinned {
 		_ = a.hypr.Dispatch("pin " + addrSpec)
 	}
-	if hasPos {
-		if pw > 0 && ph > 0 && (target.Size[0] != pw || target.Size[1] != ph) {
-			_ = a.hypr.Dispatch(fmt.Sprintf("resizewindowpixel exact %d %d,%s", pw, ph, addrSpec))
+	if spec.HasPos {
+		if spec.W > 0 && spec.H > 0 && (target.Size[0] != spec.W || target.Size[1] != spec.H) {
+			_ = a.hypr.Dispatch(fmt.Sprintf("resizewindowpixel exact %d %d,%s", spec.W, spec.H, addrSpec))
 		}
-		_ = a.hypr.Dispatch(fmt.Sprintf("movewindowpixel exact %d %d,%s", px, py, addrSpec))
+		_ = a.hypr.Dispatch(fmt.Sprintf("movewindowpixel exact %d %d,%s", spec.X, spec.Y, addrSpec))
 	}
 	_ = a.hypr.Dispatch("focuswindow " + addrSpec)
 }
@@ -334,11 +427,11 @@ func (a *Adapter) ComputePopupOrigin(pos platform.PopupPosition, winWidth, winHe
 	x, y = clampPopupToWorkArea(x, y, winWidth, winHeight, workX, workY, workW, workH)
 
 	a.focusMu.Lock()
-	a.pendingPanelPos = true
-	a.pendingPanelX = x
-	a.pendingPanelY = y
-	a.pendingPanelW = winWidth
-	a.pendingPanelH = winHeight
+	a.nextPanelPos = true
+	a.nextPanelX = x
+	a.nextPanelY = y
+	a.nextPanelW = winWidth
+	a.nextPanelH = winHeight
 	a.focusMu.Unlock()
 
 	return x, y, nil
@@ -369,11 +462,11 @@ func (a *Adapter) ComputeTrayPopupOrigin(fromTrayClick bool, winWidth, winHeight
 	x, y = clampPopupToWorkArea(x, y, winWidth, winHeight, workX, workY, workW, workH)
 
 	a.focusMu.Lock()
-	a.pendingPanelPos = true
-	a.pendingPanelX = x
-	a.pendingPanelY = y
-	a.pendingPanelW = winWidth
-	a.pendingPanelH = winHeight
+	a.nextPanelPos = true
+	a.nextPanelX = x
+	a.nextPanelY = y
+	a.nextPanelW = winWidth
+	a.nextPanelH = winHeight
 	a.focusMu.Unlock()
 
 	return x, y, nil

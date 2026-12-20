@@ -88,6 +88,17 @@ func TestAssetMiddleware_ImmutableCache_DefaultIcon_AndPathTraversalGuard(t *tes
 	if recSPA.Body.String() != "spa-index" {
 		t.Fatalf("expected fallback handler invoked")
 	}
+
+	// 5. /local-assets/env/platform.js 同步注入真实 runtime.GOOS，防止 Linux WebKitGTK 伪装 macOS UA
+	recEnv := httptest.NewRecorder()
+	handler.ServeHTTP(recEnv, httptest.NewRequest(http.MethodGet, "/local-assets/env/platform.js", nil))
+	if recEnv.Code != http.StatusOK || !strings.Contains(recEnv.Header().Get("Content-Type"), "javascript") {
+		t.Fatalf("expected 200 javascript for platform.js, got code=%d ct=%q", recEnv.Code, recEnv.Header().Get("Content-Type"))
+	}
+	wantSnippet := `window.__CLIPGEAR_PLATFORM__ = "` + runtime.GOOS + `";`
+	if !strings.Contains(recEnv.Body.String(), wantSnippet) {
+		t.Fatalf("platform.js body = %q, want %q", recEnv.Body.String(), wantSnippet)
+	}
 }
 
 func TestAssetMiddleware_Thumbs_CachedIcon_Methods_AndMissingAssets(t *testing.T) {

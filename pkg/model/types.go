@@ -401,3 +401,19 @@ type WindowActionResult struct {
 	MinimizedCount int          `json:"minimizedCount,omitempty"`
 	RestoredCount  int          `json:"restoredCount,omitempty"`
 }
+
+type GlobalShortcutBindingInfo struct {
+	ID                 string `json:"id"`
+	FullID             string `json:"fullId"`
+	Description        string `json:"description"`
+	TriggerDescription string `json:"triggerDescription"`
+}
+
+type GlobalShortcutsPortalStatus struct {
+	ManagedByPortal       bool                        `json:"managedByPortal"`
+	AppID                 string                      `json:"appId,omitempty"`
+	PortalVersion         uint32                      `json:"portalVersion,omitempty"`
+	CanConfigureShortcuts bool                        `json:"canConfigureShortcuts"`
+	IsHyprland            bool                        `json:"isHyprland"`
+	Shortcuts             []GlobalShortcutBindingInfo `json:"shortcuts,omitempty"`
+}

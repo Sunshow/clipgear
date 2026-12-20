@@ -53,6 +53,18 @@ func WithDisableWaylandDataControl(disable bool) Option {
 	}
 }
 
+func WithDBusSessionAddress(addr string) Option {
+	return func(a *Adapter) {
+		a.dbusSessionAddr = strings.TrimSpace(addr)
+	}
+}
+
+func WithDisablePortalShortcuts(disable bool) Option {
+	return func(a *Adapter) {
+		a.disablePortalShortcuts = disable
+	}
+}
+
 func WithCommandRunner(runner CommandRunner, lookPath LookPathFunc) Option {
 	return func(a *Adapter) {
 		if runner != nil {
@@ -95,14 +107,26 @@ type minimizedWinRecord struct {
 	WasFloating bool
 }
 
+type floatingPanelSpec struct {
+	Title  string
+	HasPos bool
+	X      int
+	Y      int
+	W      int
+	H      int
+	Seq    uint64
+}
+
 type Adapter struct {
-	dataRoot              string
-	autostartDir          string
-	exePathOverride       string
-	waylandSocketOverride string
-	disableWaylandDC      bool
-	desktopDirsOverride   []string
-	iconDirsOverride      []string
+	dataRoot               string
+	autostartDir           string
+	exePathOverride        string
+	waylandSocketOverride  string
+	dbusSessionAddr        string
+	disableWaylandDC       bool
+	disablePortalShortcuts bool
+	desktopDirsOverride    []string
+	iconDirsOverride       []string
 
 	runCmd   CommandRunner
 	lookPath LookPathFunc
@@ -128,21 +152,25 @@ type Adapter struct {
 	settingsWindowPtr     uintptr
 	settingsOpen          bool
 	pasteTargetIsSettings bool
-	pendingPanelPos       bool
-	pendingPanelX         int
-	pendingPanelY         int
-	pendingPanelW         int
-	pendingPanelH         int
+	panelSpecs            map[uintptr]floatingPanelSpec
+	nextPanelPos          bool
+	nextPanelX            int
+	nextPanelY            int
+	nextPanelW            int
+	nextPanelH            int
 
 	// Desktop metadata & icon cache
 	appCacheMu   sync.Mutex
 	desktopIndex map[string]desktopAppMeta
 	desktopReady bool
 
-	// Dynamic Hyprland shortcut registry
-	shortcutMu       sync.Mutex
-	hyprBoundActions map[string]hyprBoundShortcut // actionID -> bound spec
-	ipcCallbacks     map[string]func()
+	// XDG GlobalShortcuts Portal & IPC action registry
+	shortcutMu      sync.Mutex
+	portalClient    *portalShortcutsClient
+	portalSpecs     []platform.PortalShortcutSpec
+	ipcCallbacks    map[string]func()
+	onPortalChanged func()
+	closed          bool
 
 	// Credential store fallback lock
 	credMu sync.Mutex
@@ -172,20 +200,20 @@ var (
 	_ platform.CredentialStore        = (*Adapter)(nil)
 	_ platform.ScreenCapturer         = (*Adapter)(nil)
 	_ platform.InputSourceManager     = (*Adapter)(nil)
-	_ platform.SleepInhibitor         = (*Adapter)(nil)
-	_ platform.WindowLayoutController = (*Adapter)(nil)
-	_ platform.GlobalShortcutProvider = (*Adapter)(nil)
+	_ platform.SleepInhibitor              = (*Adapter)(nil)
+	_ platform.WindowLayoutController      = (*Adapter)(nil)
+	_ platform.PortalGlobalShortcutManager = (*Adapter)(nil)
 )
 
 func NewAdapter(opts ...Option) *Adapter {
 	a := &Adapter{
-		runCmd:           defaultCommandRunner,
-		lookPath:         exec.LookPath,
-		hypr:             newHyprlandClientFromEnv(),
-		desktopIndex:     make(map[string]desktopAppMeta),
-		hyprBoundActions: make(map[string]hyprBoundShortcut),
-		ipcCallbacks:     make(map[string]func()),
-		loginInhibitFD:   -1,
+		runCmd:         defaultCommandRunner,
+		lookPath:       exec.LookPath,
+		hypr:           newHyprlandClientFromEnv(),
+		desktopIndex:   make(map[string]desktopAppMeta),
+		panelSpecs:     make(map[uintptr]floatingPanelSpec),
+		ipcCallbacks:   make(map[string]func()),
+		loginInhibitFD: -1,
 	}
 	a.clipSeq.Store(1)
 	for _, opt := range opts {
@@ -215,7 +243,7 @@ func (a *Adapter) PrepareRuntime() {
 }
 
 func (a *Adapter) Close() {
-	a.unbindAllHyprlandShortcuts()
+	a.closePortalShortcuts()
 	_ = a.SetPreventSleep(false, false)
 	if a.dcClient != nil {
 		a.dcClient.Close()
@@ -223,7 +251,10 @@ func (a *Adapter) Close() {
 }
 
 func (a *Adapter) isWaylandSession() bool {
-	if a.waylandSocketOverride != "" {
+	if a.waylandSocketOverride != "" || a.dbusSessionAddr != "" {
+		return true
+	}
+	if a.hypr != nil && a.hypr.Available() {
 		return true
 	}
 	if strings.EqualFold(strings.TrimSpace(os.Getenv("XDG_SESSION_TYPE")), "wayland") {

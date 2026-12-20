@@ -126,24 +126,38 @@ ClipGear 坚持**本地优先**。当你拥有多台电脑（例如公司 Mac + 
 
 - **macOS**：启动后图标驻留在屏幕右上角菜单栏（不占用程序坞 Dock），按 **`⇧⌘V`** 随时呼出。若希望选定记录后**自动切回刚才的窗口完成粘贴**，首次使用时按界面提示在 `系统设置 -> 隐私与安全性 -> 辅助功能` 中勾选 **ClipGear** 即可（不开启也能正常写回剪贴板手动 `⌘V`）。
 - **Windows**：启动后驻留在右下角系统托盘，默认按 **`Alt+Shift+V`** 呼出（不会与系统自带的 `Win+V` 冲突），选中记录后无需额外授权即可自动切回原窗口粘贴。
-- **Linux（Wayland / Hyprland / X11）**：启动后驻留系统托盘，在 Hyprland 桌面下默认自动绑定 **`Alt+Shift+V`**（剪贴板）与 **`Alt+Shift+K`**（快捷短语），并能智能区分终端窗口（自动发送 `Ctrl+Shift+V`）与普通软件（发送 `Ctrl+V`）。
+- **Linux（Wayland / Hyprland / KDE / GNOME / X11）**：启动后驻留系统托盘，Wayland 会话下通过标准 `xdg-desktop-portal` `GlobalShortcuts` 接口注册全局快捷键动作（如 `com.sunshow.clipgear:toggle_popup`、`com.sunshow.clipgear:quick_phrases`、`com.sunshow.clipgear:screenshot` 等），并能智能区分终端窗口（自动发送 `Ctrl+Shift+V`）与普通软件（发送 `Ctrl+V`）。
 
 <details>
-<summary>🐧 <strong>Linux / Omarchy / Hyprland 进阶命令行与自定义绑定说明（点击展开）</strong></summary>
+<summary>🐧 <strong>Linux / Omarchy / Hyprland 全局快捷键与自启绑定说明（点击展开）</strong></summary>
 
-如果你习惯在 Hyprland 配置文件中统一管理自启与快捷键，ClipGear 内置了完整的命令行控制子命令，可直接写入 `~/.config/hypr/autostart.conf` 与 `~/.config/hypr/bindings.conf`：
+Wayland 下 ClipGear 通过 `xdg-desktop-portal` `GlobalShortcuts` 注册了以下稳定动作 ID（KDE Plasma / GNOME 48+ 可直接在系统设置中配置；Hyprland 因 `xdg-desktop-portal-hyprland` 未实现 `ConfigureShortcuts` 对话框，可在配置中绑定到 `global` 分发器，`hyprctl reload` 后持久生效）：
+
+- `com.sunshow.clipgear:toggle_popup` — 显示/隐藏剪贴板历史
+- `com.sunshow.clipgear:quick_phrases` — 显示/隐藏快捷短语面板
+- `com.sunshow.clipgear:scratchpad` — 显示/隐藏随手记草稿板
+- `com.sunshow.clipgear:screenshot` — 全局截图
+- `com.sunshow.clipgear:color_picker` — 屏幕取色
+- `com.sunshow.clipgear:keep_awake` — 切换阻止休眠
 
 ```ini
 # ~/.config/hypr/autostart.conf（也可直接在 ClipGear 偏好设置中勾选「开机自动启动」）
 exec-once = uwsm app -- clipgear
 
-# ~/.config/hypr/bindings.conf（可选，也可直接在 ClipGear 设置界面录制快捷键）
-bindd = ALT SHIFT, V, Clipboard History, exec, clipgear toggle
-bindd = ALT SHIFT, K, Quick Phrases, exec, clipgear phrases
-
-# 其他可用命令行动作：
-# clipgear scratchpad | screenshot | color-picker | keep-awake | settings | win-action <动作名> | quit
+# ~/.config/hypr/hyprland.conf（或 bindings.conf）
+bind = ALT SHIFT, V, global, com.sunshow.clipgear:toggle_popup
+bind = ALT SHIFT, K, global, com.sunshow.clipgear:quick_phrases
+bind = ALT SHIFT, S, global, com.sunshow.clipgear:screenshot
 ```
+
+```lua
+-- Hyprland Lua 配置（hyprland/bindings.lua）
+bind("ALT + SHIFT + V", hl.dsp.global("com.sunshow.clipgear:toggle_popup"), "ClipGear clipboard")
+bind("ALT + SHIFT + K", hl.dsp.global("com.sunshow.clipgear:quick_phrases"), "ClipGear quick phrases")
+bind("ALT + SHIFT + S", hl.dsp.global("com.sunshow.clipgear:screenshot"), "ClipGear screenshot")
+```
+
+> 此外仍完整保留命令行 IPC 控制方式：`clipgear toggle | phrases | scratchpad | screenshot | color-picker | keep-awake | settings | win-action <动作名> | quit`。
 
 </details>
 

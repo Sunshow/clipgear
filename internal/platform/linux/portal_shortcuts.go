@@ -1,0 +1,982 @@
+//go:build linux
+
+package linux
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/godbus/dbus/v5"
+
+	"clipgear/internal/platform"
+	"clipgear/pkg/model"
+)
+
+const (
+	portalDesktopDest       = "org.freedesktop.portal.Desktop"
+	portalDesktopPath       = dbus.ObjectPath("/org/freedesktop/portal/desktop")
+	portalHostRegistryIf    = "org.freedesktop.host.portal.Registry"
+	portalGlobalShortcutsIf = "org.freedesktop.portal.GlobalShortcuts"
+	portalRequestIf         = "org.freedesktop.portal.Request"
+	portalSessionIf         = "org.freedesktop.portal.Session"
+)
+
+// portalShortcutBindEntry marshals to D-Bus signature (sa{sv}) inside a(sa{sv}).
+type portalShortcutBindEntry struct {
+	ID      string
+	Options map[string]dbus.Variant
+}
+
+type portalResponse struct {
+	Code    uint32
+	Results map[string]dbus.Variant
+}
+
+type portalShortcutsClient struct {
+	conn       *dbus.Conn
+	appID      string
+	version    uint32
+	senderSlug string
+	onActivate func(portalID string)
+	onChanged  func()
+	onClosed   func()
+
+	mu          sync.Mutex
+	seq         atomic.Uint64
+	sessionPath dbus.ObjectPath
+	boundIDs    []string
+	triggers    map[string]string
+	pendingReqs map[dbus.ObjectPath]chan portalResponse
+	earlyResps  map[dbus.ObjectPath]portalResponse
+	closing     bool
+	closed      bool
+}
+
+func newPortalShortcutsClient(
+	dbusAddr string,
+	appID string,
+	onActivate func(portalID string),
+	onChanged func(),
+	onClosed func(),
+) (*portalShortcutsClient, error) {
+	var (
+		conn *dbus.Conn
+		err  error
+	)
+	if strings.TrimSpace(dbusAddr) != "" {
+		conn, err = dbus.Connect(strings.TrimSpace(dbusAddr))
+	} else {
+		conn, err = dbus.ConnectSessionBus()
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	if strings.TrimSpace(appID) == "" {
+		appID = model.AppBundleID
+	}
+
+	obj := conn.Object(portalDesktopDest, portalDesktopPath)
+
+	// Must be the VERY FIRST portal call on this private D-Bus connection so xdg-desktop-portal
+	// associates our host process connection with com.sunshow.clipgear (avoiding "Registered too late").
+	regCtx, regCancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	_ = obj.CallWithContext(
+		regCtx,
+		portalHostRegistryIf+".Register",
+		0,
+		appID,
+		map[string]dbus.Variant{},
+	).Err
+	regCancel()
+
+	verCtx, verCancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	var verVar dbus.Variant
+	verErr := obj.CallWithContext(
+		verCtx,
+		"org.freedesktop.DBus.Properties.Get",
+		0,
+		portalGlobalShortcutsIf,
+		"version",
+	).Store(&verVar)
+	verCancel()
+	if verErr != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("query GlobalShortcuts portal version: %w", verErr)
+	}
+
+	version := extractPortalUint32(verVar.Value())
+	if version == 0 {
+		_ = conn.Close()
+		return nil, errors.New("GlobalShortcuts portal version is 0")
+	}
+
+	names := conn.Names()
+	if len(names) == 0 || strings.TrimSpace(names[0]) == "" {
+		_ = conn.Close()
+		return nil, errors.New("empty D-Bus connection unique name")
+	}
+	senderSlug := strings.ReplaceAll(strings.TrimPrefix(strings.TrimSpace(names[0]), ":"), ".", "_")
+
+	c := &portalShortcutsClient{
+		conn:        conn,
+		appID:       appID,
+		version:     version,
+		senderSlug:  senderSlug,
+		onActivate:  onActivate,
+		onChanged:   onChanged,
+		onClosed:    onClosed,
+		triggers:    make(map[string]string),
+		pendingReqs: make(map[dbus.ObjectPath]chan portalResponse),
+		earlyResps:  make(map[dbus.ObjectPath]portalResponse),
+	}
+
+	sigCh := make(chan *dbus.Signal, 64)
+	conn.Signal(sigCh)
+	_ = conn.AddMatchSignal(
+		dbus.WithMatchObjectPath(portalDesktopPath),
+		dbus.WithMatchInterface(portalGlobalShortcutsIf),
+	)
+	_ = conn.AddMatchSignal(
+		dbus.WithMatchInterface(portalRequestIf),
+		dbus.WithMatchMember("Response"),
+	)
+	_ = conn.AddMatchSignal(
+		dbus.WithMatchInterface(portalSessionIf),
+		dbus.WithMatchMember("Closed"),
+	)
+
+	go c.signalLoop(sigCh)
+	return c, nil
+}
+
+func extractPortalUint32(v any) uint32 {
+	switch n := v.(type) {
+	case uint32:
+		return n
+	case uint16:
+		return uint32(n)
+	case uint64:
+		return uint32(n)
+	case int32:
+		if n > 0 {
+			return uint32(n)
+		}
+	case int64:
+		if n > 0 {
+			return uint32(n)
+		}
+	case int:
+		if n > 0 {
+			return uint32(n)
+		}
+	}
+	return 0
+}
+
+func extractPortalObjectPath(v any) dbus.ObjectPath {
+	switch p := v.(type) {
+	case dbus.ObjectPath:
+		return p
+	case string:
+		trimmed := strings.TrimSpace(p)
+		if strings.HasPrefix(trimmed, "/") {
+			return dbus.ObjectPath(trimmed)
+		}
+	}
+	return ""
+}
+
+func (c *portalShortcutsClient) expectedRequestPath(token string) dbus.ObjectPath {
+	return dbus.ObjectPath(fmt.Sprintf("/org/freedesktop/portal/desktop/request/%s/%s", c.senderSlug, token))
+}
+
+func (c *portalShortcutsClient) expectedSessionPath(token string) dbus.ObjectPath {
+	return dbus.ObjectPath(fmt.Sprintf("/org/freedesktop/portal/desktop/session/%s/%s", c.senderSlug, token))
+}
+
+func (c *portalShortcutsClient) signalLoop(sigCh <-chan *dbus.Signal) {
+	for sig := range sigCh {
+		if sig == nil {
+			continue
+		}
+		switch sig.Name {
+		case portalRequestIf + ".Response":
+			if len(sig.Body) < 2 {
+				continue
+			}
+			code := extractPortalUint32(sig.Body[0])
+			results, _ := sig.Body[1].(map[string]dbus.Variant)
+			resp := portalResponse{Code: code, Results: results}
+
+			c.mu.Lock()
+			ch, ok := c.pendingReqs[sig.Path]
+			if ok {
+				delete(c.pendingReqs, sig.Path)
+			} else {
+				if len(c.earlyResps) > 32 {
+					clear(c.earlyResps)
+				}
+				c.earlyResps[sig.Path] = resp
+			}
+			c.mu.Unlock()
+
+			if ok && ch != nil {
+				select {
+				case ch <- resp:
+				default:
+				}
+			}
+
+		case portalGlobalShortcutsIf + ".Activated":
+			if len(sig.Body) < 2 {
+				continue
+			}
+			sessPath := extractPortalObjectPath(sig.Body[0])
+			shortcutID, _ := sig.Body[1].(string)
+			shortcutID = strings.TrimSpace(shortcutID)
+			if shortcutID == "" {
+				continue
+			}
+			c.mu.Lock()
+			activeSess := c.sessionPath
+			closed := c.closed
+			c.mu.Unlock()
+			if closed || (activeSess != "" && sessPath != "" && sessPath != activeSess) {
+				continue
+			}
+			if c.onActivate != nil {
+				c.onActivate(shortcutID)
+			}
+
+		case portalGlobalShortcutsIf + ".ShortcutsChanged":
+			if len(sig.Body) < 2 {
+				continue
+			}
+			sessPath := extractPortalObjectPath(sig.Body[0])
+			trigs := parsePortalShortcutTriggers(sig.Body[1])
+
+			c.mu.Lock()
+			activeSess := c.sessionPath
+			closed := c.closed
+			matched := !closed && (activeSess == "" || sessPath == "" || sessPath == activeSess)
+			if matched {
+				c.triggers = trigs
+			}
+			c.mu.Unlock()
+
+			if matched && c.onChanged != nil {
+				c.onChanged()
+			}
+
+		case portalSessionIf + ".Closed":
+			c.mu.Lock()
+			wasActive := !c.closed && !c.closing && c.sessionPath != "" && sig.Path == c.sessionPath
+			if wasActive {
+				c.sessionPath = ""
+				c.boundIDs = nil
+			}
+			c.mu.Unlock()
+
+			if wasActive && c.onClosed != nil {
+				c.onClosed()
+			}
+		}
+	}
+}
+
+func (c *portalShortcutsClient) callRequest(
+	token string,
+	timeout time.Duration,
+	invoke func(ctx context.Context) (dbus.ObjectPath, error),
+) (portalResponse, error) {
+	expectedPath := c.expectedRequestPath(token)
+	waitCh := make(chan portalResponse, 1)
+
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return portalResponse{}, errors.New("portal client closed")
+	}
+	delete(c.earlyResps, expectedPath)
+	c.pendingReqs[expectedPath] = waitCh
+	c.mu.Unlock()
+
+	var actualPath dbus.ObjectPath
+	cleanupPending := func() {
+		c.mu.Lock()
+		delete(c.pendingReqs, expectedPath)
+		if actualPath != "" {
+			delete(c.pendingReqs, actualPath)
+		}
+		c.mu.Unlock()
+	}
+
+	callCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	var err error
+	actualPath, err = invoke(callCtx)
+	cancel()
+	if err != nil {
+		cleanupPending()
+		return portalResponse{}, err
+	}
+
+	if actualPath != "" && actualPath != expectedPath {
+		c.mu.Lock()
+		if early, hadEarly := c.earlyResps[actualPath]; hadEarly {
+			delete(c.earlyResps, actualPath)
+			delete(c.pendingReqs, expectedPath)
+			c.mu.Unlock()
+			return early, nil
+		}
+		c.pendingReqs[actualPath] = waitCh
+		c.mu.Unlock()
+	}
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	select {
+	case resp := <-waitCh:
+		cleanupPending()
+		return resp, nil
+	case <-timer.C:
+		cleanupPending()
+		return portalResponse{}, errors.New("timed out waiting for portal Request.Response")
+	}
+}
+
+func (c *portalShortcutsClient) closeActiveSession() {
+	c.mu.Lock()
+	sess := c.sessionPath
+	c.sessionPath = ""
+	c.boundIDs = nil
+	if sess == "" || c.closed {
+		c.mu.Unlock()
+		return
+	}
+	c.closing = true
+	c.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 1000*time.Millisecond)
+	_ = c.conn.Object(portalDesktopDest, sess).CallWithContext(ctx, portalSessionIf+".Close", 0).Err
+	cancel()
+
+	c.mu.Lock()
+	c.closing = false
+	c.mu.Unlock()
+}
+
+func (c *portalShortcutsClient) syncShortcuts(specs []platform.PortalShortcutSpec) error {
+	wantIDs := make([]string, 0, len(specs))
+	for _, s := range specs {
+		id := strings.TrimSpace(s.PortalID)
+		if id != "" {
+			wantIDs = append(wantIDs, id)
+		}
+	}
+
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return errors.New("portal client closed")
+	}
+	if c.sessionPath != "" && slices.Equal(c.boundIDs, wantIDs) {
+		c.mu.Unlock()
+		return nil
+	}
+	c.mu.Unlock()
+
+	c.closeActiveSession()
+	if len(wantIDs) == 0 {
+		return nil
+	}
+
+	seq := c.seq.Add(1)
+	createReqToken := fmt.Sprintf("cg_create_%d", seq)
+	sessToken := fmt.Sprintf("cg_sess_%d", seq)
+	obj := c.conn.Object(portalDesktopDest, portalDesktopPath)
+
+	createResp, err := c.callRequest(createReqToken, 4*time.Second, func(ctx context.Context) (dbus.ObjectPath, error) {
+		var reqHandle dbus.ObjectPath
+		opts := map[string]dbus.Variant{
+			"handle_token":         dbus.MakeVariant(createReqToken),
+			"session_handle_token": dbus.MakeVariant(sessToken),
+		}
+		callErr := obj.CallWithContext(ctx, portalGlobalShortcutsIf+".CreateSession", 0, opts).Store(&reqHandle)
+		return reqHandle, callErr
+	})
+	if err != nil {
+		return fmt.Errorf("GlobalShortcuts.CreateSession: %w", err)
+	}
+	if createResp.Code != 0 {
+		return fmt.Errorf("GlobalShortcuts.CreateSession rejected with code %d", createResp.Code)
+	}
+
+	var sessPath dbus.ObjectPath
+	if createResp.Results != nil {
+		if v, ok := createResp.Results["session_handle"]; ok {
+			sessPath = extractPortalObjectPath(v.Value())
+		}
+	}
+	if sessPath == "" {
+		sessPath = c.expectedSessionPath(sessToken)
+	}
+
+	entries := make([]portalShortcutBindEntry, 0, len(specs))
+	for _, s := range specs {
+		id := strings.TrimSpace(s.PortalID)
+		if id == "" {
+			continue
+		}
+		desc := strings.TrimSpace(s.Description)
+		if desc == "" {
+			desc = id
+		}
+		opts := map[string]dbus.Variant{
+			"description": dbus.MakeVariant(desc),
+		}
+		if trig := canonicalToXDGPreferredTrigger(s.PreferredTrigger); trig != "" {
+			opts["preferred_trigger"] = dbus.MakeVariant(trig)
+		}
+		entries = append(entries, portalShortcutBindEntry{
+			ID:      id,
+			Options: opts,
+		})
+	}
+
+	bindReqToken := fmt.Sprintf("cg_bind_%d", seq)
+	bindResp, err := c.callRequest(bindReqToken, 4*time.Second, func(ctx context.Context) (dbus.ObjectPath, error) {
+		var reqHandle dbus.ObjectPath
+		opts := map[string]dbus.Variant{
+			"handle_token": dbus.MakeVariant(bindReqToken),
+		}
+		callErr := obj.CallWithContext(
+			ctx,
+			portalGlobalShortcutsIf+".BindShortcuts",
+			0,
+			sessPath,
+			entries,
+			"",
+			opts,
+		).Store(&reqHandle)
+		return reqHandle, callErr
+	})
+	if err != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
+		_ = c.conn.Object(portalDesktopDest, sessPath).CallWithContext(ctx, portalSessionIf+".Close", 0).Err
+		cancel()
+		return fmt.Errorf("GlobalShortcuts.BindShortcuts: %w", err)
+	}
+	if bindResp.Code != 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
+		_ = c.conn.Object(portalDesktopDest, sessPath).CallWithContext(ctx, portalSessionIf+".Close", 0).Err
+		cancel()
+		return fmt.Errorf("GlobalShortcuts.BindShortcuts rejected with code %d", bindResp.Code)
+	}
+
+	var returnedTrigs map[string]string
+	if bindResp.Results != nil {
+		if scVar, ok := bindResp.Results["shortcuts"]; ok {
+			returnedTrigs = parsePortalShortcutTriggers(scVar.Value())
+		}
+	}
+	if returnedTrigs == nil {
+		returnedTrigs = make(map[string]string)
+	}
+
+	c.mu.Lock()
+	c.sessionPath = sessPath
+	c.boundIDs = wantIDs
+	c.triggers = returnedTrigs
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *portalShortcutsClient) configureShortcuts() error {
+	c.mu.Lock()
+	closed := c.closed
+	ver := c.version
+	sess := c.sessionPath
+	c.mu.Unlock()
+
+	if closed {
+		return errors.New("GlobalShortcuts portal 连接已关闭")
+	}
+	if ver < 2 {
+		return errors.New("当前桌面环境（如 xdg-desktop-portal-hyprland）未实现 ConfigureShortcuts 配置对话框，请在系统设置或合成器配置中绑定")
+	}
+	if sess == "" {
+		return errors.New("GlobalShortcuts 会话尚未就绪")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	return c.conn.Object(portalDesktopDest, portalDesktopPath).CallWithContext(
+		ctx,
+		portalGlobalShortcutsIf+".ConfigureShortcuts",
+		0,
+		sess,
+		"",
+		map[string]dbus.Variant{},
+	).Err
+}
+
+func (c *portalShortcutsClient) snapshotTriggers() (version uint32, hasSession bool, triggers map[string]string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make(map[string]string, len(c.triggers))
+	for k, v := range c.triggers {
+		out[k] = v
+	}
+	return c.version, c.sessionPath != "", out
+}
+
+func (c *portalShortcutsClient) Close() {
+	c.closeActiveSession()
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	c.closed = true
+	conn := c.conn
+	c.mu.Unlock()
+	if conn != nil {
+		_ = conn.Close()
+	}
+}
+
+func parsePortalShortcutTriggers(raw any) map[string]string {
+	out := make(map[string]string)
+	if v, ok := raw.(dbus.Variant); ok {
+		raw = v.Value()
+	}
+
+	extractPair := func(id string, props map[string]dbus.Variant) {
+		cleanID := strings.TrimSpace(id)
+		if cleanID == "" || props == nil {
+			return
+		}
+		if tv, ok := props["trigger_description"]; ok {
+			if s, ok := tv.Value().(string); ok && strings.TrimSpace(s) != "" {
+				out[cleanID] = strings.TrimSpace(s)
+			}
+		}
+	}
+
+	switch arr := raw.(type) {
+	case []portalShortcutBindEntry:
+		for _, item := range arr {
+			extractPair(item.ID, item.Options)
+		}
+	case [][]any:
+		for _, row := range arr {
+			if len(row) >= 2 {
+				id, _ := row[0].(string)
+				props, _ := row[1].(map[string]dbus.Variant)
+				extractPair(id, props)
+			}
+		}
+	case []any:
+		for _, elem := range arr {
+			switch item := elem.(type) {
+			case []any:
+				if len(item) >= 2 {
+					id, _ := item[0].(string)
+					props, _ := item[1].(map[string]dbus.Variant)
+					extractPair(id, props)
+				}
+			case portalShortcutBindEntry:
+				extractPair(item.ID, item.Options)
+			}
+		}
+	}
+	return out
+}
+
+// canonicalToXDGPreferredTrigger converts a canonical ClipGear shortcut (e.g. "Alt+Shift+V")
+// to the Freedesktop XDG shortcuts-spec trigger string (e.g. "ALT+SHIFT+v").
+func canonicalToXDGPreferredTrigger(shortcut string) string {
+	trimmed := strings.TrimSpace(shortcut)
+	if trimmed == "" {
+		return ""
+	}
+	parts := strings.Split(trimmed, "+")
+	var hasCtrl, hasAlt, hasShift, hasLogo bool
+	for i := 0; i < len(parts)-1; i++ {
+		switch strings.ToLower(strings.TrimSpace(parts[i])) {
+		case "ctrl", "control", "cmdorctrl":
+			hasCtrl = true
+		case "alt", "option", "optionoralt":
+			hasAlt = true
+		case "shift":
+			hasShift = true
+		case "super", "cmd", "command", "win", "logo":
+			hasLogo = true
+		default:
+			return ""
+		}
+	}
+	xkbKey := mapKeyToHyprlandXKB(parts[len(parts)-1])
+	if xkbKey == "" {
+		return ""
+	}
+	var tokens []string
+	if hasCtrl {
+		tokens = append(tokens, "CTRL")
+	}
+	if hasAlt {
+		tokens = append(tokens, "ALT")
+	}
+	if hasShift {
+		tokens = append(tokens, "SHIFT")
+	}
+	if hasLogo {
+		tokens = append(tokens, "LOGO")
+	}
+	tokens = append(tokens, xkbKey)
+	return strings.Join(tokens, "+")
+}
+
+func formatHyprBindTrigger(modmask uint32, rawKey string) string {
+	key := strings.TrimSpace(rawKey)
+	if key == "" {
+		return ""
+	}
+	var tokens []string
+	if (modmask & hyprModCtrl) != 0 {
+		tokens = append(tokens, "Ctrl")
+	}
+	if (modmask & hyprModAlt) != 0 {
+		tokens = append(tokens, "Alt")
+	}
+	if (modmask & hyprModShift) != 0 {
+		tokens = append(tokens, "Shift")
+	}
+	if (modmask & hyprModSuper) != 0 {
+		tokens = append(tokens, "Super")
+	}
+
+	var dispKey string
+	switch strings.ToLower(key) {
+	case "return", "enter", "kp_enter":
+		dispKey = "Enter"
+	case "space":
+		dispKey = "Space"
+	case "tab":
+		dispKey = "Tab"
+	case "backspace":
+		dispKey = "Backspace"
+	case "delete":
+		dispKey = "Del"
+	case "escape":
+		dispKey = "Esc"
+	case "up":
+		dispKey = "↑"
+	case "down":
+		dispKey = "↓"
+	case "left":
+		dispKey = "←"
+	case "right":
+		dispKey = "→"
+	case "prior", "page_up":
+		dispKey = "PageUp"
+	case "next", "page_down":
+		dispKey = "PageDown"
+	case "bracketleft":
+		dispKey = "["
+	case "bracketright":
+		dispKey = "]"
+	case "backslash":
+		dispKey = `\`
+	case "semicolon":
+		dispKey = ";"
+	case "apostrophe":
+		dispKey = "'"
+	case "comma":
+		dispKey = ","
+	case "period":
+		dispKey = "."
+	case "slash":
+		dispKey = "/"
+	case "minus":
+		dispKey = "-"
+	case "equal":
+		dispKey = "="
+	case "grave":
+		dispKey = "`"
+	default:
+		if len(key) == 1 {
+			dispKey = strings.ToUpper(key)
+		} else if len(key) <= 3 && (key[0] == 'f' || key[0] == 'F') {
+			dispKey = strings.ToUpper(key)
+		} else {
+			dispKey = key
+		}
+	}
+	tokens = append(tokens, dispKey)
+	return strings.Join(tokens, "+")
+}
+
+func (a *Adapter) queryHyprlandGlobalShortcutTriggers(appID string) map[string]string {
+	if a.hypr == nil || !a.hypr.Available() {
+		return nil
+	}
+	binds, err := a.hypr.Binds()
+	if err != nil || len(binds) == 0 {
+		return nil
+	}
+	if strings.TrimSpace(appID) == "" {
+		appID = model.AppBundleID
+	}
+	prefix := appID + ":"
+
+	grouped := make(map[string][]string)
+	for _, b := range binds {
+		if b.Submap != "" || !strings.EqualFold(strings.TrimSpace(b.Dispatcher), "global") {
+			continue
+		}
+		arg := strings.TrimSpace(b.Arg)
+		var id string
+		switch {
+		case strings.HasPrefix(arg, prefix):
+			id = strings.TrimSpace(strings.TrimPrefix(arg, prefix))
+		case strings.HasPrefix(arg, ":"):
+			id = strings.TrimSpace(strings.TrimPrefix(arg, ":"))
+		default:
+			continue
+		}
+		if id == "" {
+			continue
+		}
+		trig := formatHyprBindTrigger(b.Modmask, b.Key)
+		if trig == "" {
+			continue
+		}
+		if !slices.Contains(grouped[id], trig) {
+			grouped[id] = append(grouped[id], trig)
+		}
+	}
+
+	out := make(map[string]string, len(grouped))
+	for id, list := range grouped {
+		out[id] = strings.Join(list, " / ")
+	}
+	return out
+}
+
+func normalizeIPCActionAliases(portalID string) []string {
+	id := strings.TrimSpace(portalID)
+	switch id {
+	case "toggle_popup":
+		return []string{"toggle_popup", "toggle", "global"}
+	case "quick_phrases":
+		return []string{"quick_phrases", "phrases", "toggle-phrases"}
+	case "scratchpad":
+		return []string{"scratchpad", "toggle-scratchpad"}
+	case "screenshot":
+		return []string{"screenshot"}
+	case "color_picker":
+		return []string{"color_picker", "colorpicker", "color-picker"}
+	case "keep_awake":
+		return []string{"keep_awake", "keepawake", "keep-awake", "toggle-keep-awake"}
+	case "win_minimize_all":
+		return []string{"win_minimize_all", "win:minimize_all_toggle", "win_minimize_all_toggle"}
+	default:
+		if strings.HasPrefix(id, "win_") {
+			act := strings.TrimPrefix(id, "win_")
+			return []string{id, "win:" + act}
+		}
+		return []string{id}
+	}
+}
+
+func (a *Adapter) UsesPortalGlobalShortcuts() bool {
+	if a.disablePortalShortcuts {
+		return false
+	}
+	return a.isWaylandSession()
+}
+
+func (a *Adapter) SetOnPortalShortcutsChanged(fn func()) {
+	a.shortcutMu.Lock()
+	a.onPortalChanged = fn
+	a.shortcutMu.Unlock()
+}
+
+func (a *Adapter) ensurePortalClientLocked() (*portalShortcutsClient, error) {
+	if a.portalClient != nil {
+		return a.portalClient, nil
+	}
+	client, err := newPortalShortcutsClient(
+		a.dbusSessionAddr,
+		model.AppBundleID,
+		func(portalID string) {
+			a.DispatchShortcutAction(portalID)
+		},
+		func() {
+			a.shortcutMu.Lock()
+			cb := a.onPortalChanged
+			a.shortcutMu.Unlock()
+			if cb != nil {
+				cb()
+			}
+		},
+		func() {
+			// Automatically recover if xdg-desktop-portal or xdg-desktop-portal-hyprland restarts.
+			go func() {
+				time.Sleep(450 * time.Millisecond)
+				a.shortcutMu.Lock()
+				specs := slices.Clone(a.portalSpecs)
+				closed := a.closed
+				a.shortcutMu.Unlock()
+				if !closed && len(specs) > 0 {
+					_ = a.SyncPortalGlobalShortcuts(specs)
+				}
+			}()
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
+	a.portalClient = client
+	return client, nil
+}
+
+func (a *Adapter) SyncPortalGlobalShortcuts(specs []platform.PortalShortcutSpec) error {
+	a.shortcutMu.Lock()
+	a.portalSpecs = slices.Clone(specs)
+	a.ipcCallbacks = make(map[string]func(), len(specs)*2)
+	for _, s := range specs {
+		if s.Callback == nil {
+			continue
+		}
+		for _, alias := range normalizeIPCActionAliases(s.PortalID) {
+			a.ipcCallbacks[alias] = s.Callback
+		}
+	}
+	if !a.UsesPortalGlobalShortcuts() || a.closed {
+		a.shortcutMu.Unlock()
+		return nil
+	}
+	client, err := a.ensurePortalClientLocked()
+	a.shortcutMu.Unlock()
+	if err != nil {
+		return err
+	}
+	return client.syncShortcuts(specs)
+}
+
+func (a *Adapter) GetGlobalShortcutsPortalStatus() model.GlobalShortcutsPortalStatus {
+	if !a.UsesPortalGlobalShortcuts() {
+		return model.GlobalShortcutsPortalStatus{ManagedByPortal: false}
+	}
+
+	a.shortcutMu.Lock()
+	specs := slices.Clone(a.portalSpecs)
+	client, _ := a.ensurePortalClientLocked()
+	a.shortcutMu.Unlock()
+
+	var (
+		portalVer      uint32
+		hasSession     bool
+		portalTriggers map[string]string
+	)
+	if client != nil {
+		portalVer, hasSession, portalTriggers = client.snapshotTriggers()
+		if !hasSession && len(specs) > 0 {
+			if client.syncShortcuts(specs) == nil {
+				portalVer, _, portalTriggers = client.snapshotTriggers()
+			}
+		}
+	}
+
+	appID := model.AppBundleID
+	isHypr := a.hypr != nil && a.hypr.Available()
+	hyprTriggers := a.queryHyprlandGlobalShortcutTriggers(appID)
+
+	items := make([]model.GlobalShortcutBindingInfo, 0, len(specs))
+	for _, s := range specs {
+		id := strings.TrimSpace(s.PortalID)
+		if id == "" {
+			continue
+		}
+		trig := ""
+		if portalTriggers != nil {
+			trig = strings.TrimSpace(portalTriggers[id])
+		}
+		if trig == "" && hyprTriggers != nil {
+			trig = strings.TrimSpace(hyprTriggers[id])
+		}
+		items = append(items, model.GlobalShortcutBindingInfo{
+			ID:                 id,
+			FullID:             appID + ":" + id,
+			Description:        strings.TrimSpace(s.Description),
+			TriggerDescription: trig,
+		})
+	}
+
+	return model.GlobalShortcutsPortalStatus{
+		ManagedByPortal:       true,
+		AppID:                 appID,
+		PortalVersion:         portalVer,
+		CanConfigureShortcuts: portalVer >= 2,
+		IsHyprland:            isHypr,
+		Shortcuts:             items,
+	}
+}
+
+func (a *Adapter) ConfigurePortalGlobalShortcuts() error {
+	if !a.UsesPortalGlobalShortcuts() {
+		return errors.New("当前桌面会话未使用 XDG GlobalShortcuts Portal")
+	}
+	a.shortcutMu.Lock()
+	specs := slices.Clone(a.portalSpecs)
+	client, err := a.ensurePortalClientLocked()
+	a.shortcutMu.Unlock()
+	if err != nil {
+		return err
+	}
+	_, hasSession, _ := client.snapshotTriggers()
+	if !hasSession && len(specs) > 0 {
+		if err := client.syncShortcuts(specs); err != nil {
+			return err
+		}
+	}
+	return client.configureShortcuts()
+}
+
+func (a *Adapter) DispatchShortcutAction(actionID string) bool {
+	key := strings.TrimSpace(actionID)
+	if key == "" {
+		return false
+	}
+	a.shortcutMu.Lock()
+	cb := a.ipcCallbacks[key]
+	a.shortcutMu.Unlock()
+	if cb == nil {
+		return false
+	}
+	go cb()
+	return true
+}
+
+func (a *Adapter) closePortalShortcuts() {
+	a.shortcutMu.Lock()
+	a.closed = true
+	client := a.portalClient
+	a.portalClient = nil
+	a.ipcCallbacks = make(map[string]func())
+	a.shortcutMu.Unlock()
+
+	if client != nil {
+		client.Close()
+	}
+}

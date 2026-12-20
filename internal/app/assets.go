@@ -1,8 +1,10 @@
 package app
 
 import (
+	"fmt"
 	"net/http"
 	"os"
+	"runtime"
 	"strings"
 
 	"clipgear/internal/blob"
@@ -99,6 +101,17 @@ func NewLocalAssetMiddlewareWithScreenshot(blobs blob.Manager, screenshotMgr *Sc
 				return
 			}
 			screenshotMgr.ServeAsset(w, r, key)
+
+		case "env":
+			if key != "platform.js" {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+			if r.Method != http.MethodHead {
+				_, _ = fmt.Fprintf(w, "window.__CLIPGEAR_PLATFORM__ = %q;\n", runtime.GOOS)
+			}
 
 		default:
 			http.Error(w, "unknown asset category", http.StatusBadRequest)

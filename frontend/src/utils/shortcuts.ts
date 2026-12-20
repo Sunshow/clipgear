@@ -8,9 +8,21 @@ export function setPlatformOverrideForTest(platform: HostPlatform | null): void 
   platformOverride = platform
 }
 
+declare global {
+  interface Window {
+    __CLIPGEAR_PLATFORM__?: string
+  }
+}
+
 export function detectHostPlatform(): HostPlatform {
   if (platformOverride) {
     return platformOverride
+  }
+  if (typeof window !== 'undefined' && window.__CLIPGEAR_PLATFORM__) {
+    const injected = window.__CLIPGEAR_PLATFORM__.trim().toLowerCase()
+    if (injected === 'linux' || injected === 'windows' || injected === 'darwin') {
+      return injected
+    }
   }
   if (typeof navigator === 'undefined') {
     return 'darwin'
@@ -22,7 +34,12 @@ export function detectHostPlatform(): HostPlatform {
   if (/Windows NT/i.test(ua)) {
     return 'windows'
   }
-  if (/\bLinux\b/i.test(ua) && !/\bAndroid\b/i.test(ua)) {
+  const navPlatform = navigator.platform || ''
+  if (
+    !/\bAndroid\b/i.test(ua) &&
+    (/\b(Linux|Ubuntu|Debian|Fedora|Arch|X11|Wayland)\b/i.test(ua) ||
+      /\bLinux\b/i.test(navPlatform))
+  ) {
     return 'linux'
   }
   return 'darwin'
@@ -525,11 +542,37 @@ export function formatShortcutDisplay(
   return out
 }
 
-const POPUP_SCOPED_SHORTCUT_FIELDS: ReadonlySet<ShortcutField> = new Set([
+export const POPUP_SCOPED_SHORTCUT_FIELDS: ReadonlySet<ShortcutField> = new Set([
   'plainPasteShortcut',
   'prevTabShortcut',
   'nextTabShortcut',
 ])
+
+export function isPopupScopedShortcutField(field: ShortcutField): boolean {
+  return POPUP_SCOPED_SHORTCUT_FIELDS.has(field)
+}
+
+export const PORTAL_SHORTCUT_IDS: Partial<Record<ShortcutField, string>> = {
+  globalShortcut: 'toggle_popup',
+  quickPhraseShortcut: 'quick_phrases',
+  scratchpadShortcut: 'scratchpad',
+  screenshotShortcut: 'screenshot',
+  colorPickerShortcut: 'color_picker',
+  keepAwakeShortcut: 'keep_awake',
+  winMinimizeAllShortcut: 'win_minimize_all',
+  winMaximizeShortcut: 'win_maximize',
+  winCenterShortcut: 'win_center',
+  winPrevMonitorShortcut: 'win_prev_monitor',
+  winNextMonitorShortcut: 'win_next_monitor',
+  winLeftHalfShortcut: 'win_left_half',
+  winRightHalfShortcut: 'win_right_half',
+  winTopHalfShortcut: 'win_top_half',
+  winBottomHalfShortcut: 'win_bottom_half',
+  winTopLeftShortcut: 'win_top_left',
+  winTopRightShortcut: 'win_top_right',
+  winBottomLeftShortcut: 'win_bottom_left',
+  winBottomRightShortcut: 'win_bottom_right',
+}
 
 const ALL_SHORTCUT_FIELDS: readonly ShortcutField[] = [
   ...CORE_SHORTCUT_FIELDS,
