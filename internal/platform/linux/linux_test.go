@@ -49,6 +49,7 @@ type mockHyprlandServer struct {
 	sockPath   string
 	ln         net.Listener
 	mu         sync.Mutex
+	luaMode    bool
 	activeWin  map[string]any
 	clients    []map[string]any
 	monitors   []map[string]any
@@ -157,23 +158,33 @@ func (s *mockHyprlandServer) handleConn(conn net.Conn) {
 		_, _ = conn.Write([]byte(`{"keyboards":[{"name":"main-kb","layout":"us","active_keymap":"English (US)","main":true}]}`))
 	case strings.HasPrefix(cmd, "dispatch "):
 		arg := strings.TrimPrefix(cmd, "dispatch ")
+		if s.luaMode && !strings.HasPrefix(strings.TrimSpace(arg), "hl.dsp.") {
+			_, _ = conn.Write([]byte(
+				`error: 3 [string "return hl.dispatch(` + arg + `)"]:1: ')' expected` +
+					"\n\n → Note: dispatch in lua is a shorthand for hl.dispatch(...), your syntax might need to be updated.",
+			))
+			return
+		}
 		s.dispatches = append(s.dispatches, arg)
-		// Update mock client workspace if movetoworkspacesilent was dispatched so minimize-all/restore works end-to-end!
+		// Update mock client workspace if movetoworkspacesilent or hl.dsp.window.move({ workspace = ... }) was dispatched!
 		if strings.HasPrefix(arg, "movetoworkspacesilent ") {
 			rest := strings.TrimPrefix(arg, "movetoworkspacesilent ")
 			parts := strings.SplitN(rest, ",address:", 2)
 			if len(parts) == 2 {
 				wsSpec := strings.TrimSpace(parts[0])
 				addr := strings.TrimSpace(parts[1])
-				for i := range s.clients {
-					if s.clients[i]["address"] == addr {
-						if strings.HasPrefix(wsSpec, "special:") {
-							s.clients[i]["workspace"] = map[string]any{"id": -99, "name": wsSpec}
-						} else {
-							var wsID int
-							_, _ = fmt.Sscanf(wsSpec, "%d", &wsID)
-							s.clients[i]["workspace"] = map[string]any{"id": wsID, "name": wsSpec}
-						}
+				s.updateMockClientWorkspace(addr, wsSpec)
+			}
+		} else if strings.HasPrefix(arg, "hl.dsp.window.move(") && strings.Contains(arg, "workspace =") {
+			wsIdx := strings.Index(arg, "workspace =")
+			addrIdx := strings.Index(arg, `window = "address:`)
+			if wsIdx >= 0 && addrIdx >= 0 {
+				wsPart := strings.TrimSpace(arg[wsIdx+len("workspace ="):])
+				if comma := strings.IndexByte(wsPart, ','); comma >= 0 {
+					wsSpec := strings.Trim(strings.TrimSpace(wsPart[:comma]), `"`)
+					addrPart := arg[addrIdx+len(`window = "address:`):]
+					if q := strings.IndexByte(addrPart, '"'); q >= 0 {
+						s.updateMockClientWorkspace(addrPart[:q], wsSpec)
 					}
 				}
 			}
@@ -184,6 +195,20 @@ func (s *mockHyprlandServer) handleConn(conn net.Conn) {
 		_, _ = conn.Write([]byte("ok"))
 	default:
 		_, _ = conn.Write([]byte("ok"))
+	}
+}
+
+func (s *mockHyprlandServer) updateMockClientWorkspace(addr, wsSpec string) {
+	for i := range s.clients {
+		if s.clients[i]["address"] == addr {
+			if strings.HasPrefix(wsSpec, "special:") {
+				s.clients[i]["workspace"] = map[string]any{"id": -99, "name": wsSpec}
+			} else {
+				var wsID int
+				_, _ = fmt.Sscanf(wsSpec, "%d", &wsID)
+				s.clients[i]["workspace"] = map[string]any{"id": wsID, "name": wsSpec}
+			}
+		}
 	}
 }
 
@@ -1249,5 +1274,162 @@ func TestXDGGlobalShortcutsPortal_DBusEndToEnd(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for GlobalShortcuts.Activated callback")
+	}
+}
+
+func TestHyprlandLuaMode_DispatchersAndLuaConfigReflection(t *testing.T) {
+	hypr := startMockHyprlandServer(t)
+	hypr.mu.Lock()
+	hypr.luaMode = true
+	// Simulate Hyprland 0.57.2 Lua mode where `j/binds` emits opaque `HL.Dispatcher(global)` arg refs.
+	hypr.binds = []map[string]any{
+		{
+			"modmask":     8,
+			"submap":      "",
+			"key":         "A",
+			"description": "WeChat screenshot",
+			"dispatcher":  "HL.Dispatcher(global)",
+			"arg":         "384",
+		},
+	}
+	hypr.activeWin = map[string]any{
+		"address":   "0xabc123",
+		"mapped":    true,
+		"hidden":    false,
+		"at":        []int{40, 60},
+		"size":      []int{900, 600},
+		"workspace": map[string]any{"id": 1, "name": "1"},
+		"floating":  false,
+		"monitor":   0,
+		"class":     "com.mitchellh.ghostty",
+		"title":     "zsh",
+		"pid":       777777,
+	}
+	hypr.clients = []map[string]any{hypr.activeWin}
+	hypr.mu.Unlock()
+
+	hyprCfgDir := filepath.Join(t.TempDir(), "hypr")
+	if err := os.MkdirAll(filepath.Join(hyprCfgDir, "hyprland"), 0o755); err != nil {
+		t.Fatalf("MkdirAll hyprland: %v", err)
+	}
+	bindingsLua := `-- Hyprland 0.57+ Lua bindings
+bind("SUPER + Q", hl.dsp.exec_cmd("ghostty"), "Launch terminal")
+-- bind("ALT + X", hl.dsp.global("com.sunshow.clipgear:screenshot"), "Commented out")
+bind("ALT + SHIFT + V", hl.dsp.global("com.sunshow.clipgear:toggle_popup"), "ClipGear clipboard")
+hl.bind(
+  "ALT + SHIFT + K",
+  hl.dsp.global("com.sunshow.clipgear:quick_phrases")
+)
+`
+	if err := os.WriteFile(filepath.Join(hyprCfgDir, "hyprland", "bindings.lua"), []byte(bindingsLua), 0o644); err != nil {
+		t.Fatalf("WriteFile bindings.lua: %v", err)
+	}
+
+	adapter := linuxplat.NewAdapter(
+		linuxplat.WithHyprlandSocketPath(hypr.sockPath),
+		linuxplat.WithHyprlandConfigDir(hyprCfgDir),
+		linuxplat.WithDBusSessionAddress("unix:path="+filepath.Join(t.TempDir(), "no-host-dbus.sock")),
+		linuxplat.WithDisableWaylandDataControl(true),
+		linuxplat.WithDataRoot(t.TempDir()),
+	)
+	defer adapter.Close()
+
+	// 1. Verify Lua config `hl.dsp.global("com.sunshow.clipgear:...")` reflection (without bleeding from SUPER+Q or commented lines!)
+	_ = adapter.SyncPortalGlobalShortcuts([]platform.PortalShortcutSpec{
+		{PortalID: "toggle_popup", Description: "Show/Hide Clipboard"},
+		{PortalID: "quick_phrases", Description: "Show/Hide Quick Phrases"},
+		{PortalID: "screenshot", Description: "Screenshot"},
+	})
+	st := adapter.GetGlobalShortcutsPortalStatus()
+	trigMap := make(map[string]string)
+	for _, sc := range st.Shortcuts {
+		trigMap[sc.FullID] = sc.TriggerDescription
+	}
+	if trigMap["com.sunshow.clipgear:toggle_popup"] != "Alt+Shift+V" ||
+		trigMap["com.sunshow.clipgear:quick_phrases"] != "Alt+Shift+K" ||
+		trigMap["com.sunshow.clipgear:screenshot"] != "" {
+		t.Fatalf("unexpected Lua config trigger reflection: %+v", trigMap)
+	}
+
+	// 2. Verify terminal auto-paste + auto-submit switches automatically to Lua `hl.dsp.*` dispatchers!
+	if err := adapter.CapturePreviousApp(model.AppBundleID); err != nil {
+		t.Fatalf("CapturePreviousApp: %v", err)
+	}
+	if err := adapter.RestoreFocusAndPasteWithOptions(true, true); err != nil {
+		t.Fatalf("RestoreFocusAndPasteWithOptions in Lua mode: %v", err)
+	}
+	hypr.mu.Lock()
+	pasteDispatches := strings.Join(hypr.dispatches, " | ")
+	hypr.dispatches = nil
+	hypr.mu.Unlock()
+
+	if !strings.Contains(pasteDispatches, `hl.dsp.focus({ window = "address:0xabc123" })`) ||
+		!strings.Contains(pasteDispatches, `hl.dsp.send_shortcut({ mods = "CTRL + SHIFT", key = "V", window = "address:0xabc123" })`) ||
+		!strings.Contains(pasteDispatches, `hl.dsp.send_shortcut({ mods = "", key = "Return", window = "address:0xabc123" })`) {
+		t.Fatalf("expected Hyprland Lua dispatchers for paste, got: %s", pasteDispatches)
+	}
+
+	// 3. Verify FocusFloatingPanel uses `hl.dsp.window.float/pin/move` + `hl.dsp.focus`!
+	selfPID := os.Getpid()
+	hypr.mu.Lock()
+	hypr.clients = append(hypr.clients, map[string]any{
+		"address":   "0x334455",
+		"mapped":    true,
+		"hidden":    false,
+		"at":        []int{0, 0},
+		"size":      []int{420, 500},
+		"workspace": map[string]any{"id": 1, "name": "1"},
+		"floating":  false,
+		"pinned":    false,
+		"monitor":   0,
+		"class":     "com.sunshow.clipgear",
+		"title":     "ClipGear Quick Phrases",
+		"pid":       selfPID,
+	})
+	hypr.mu.Unlock()
+
+	_ = adapter.ConfigureFloatingPanelNamed(0, "ClipGear Quick Phrases", 1488, 44, 420, 500)
+	adapter.FocusFloatingPanel(0)
+
+	var luaPanelFocused bool
+	for range 30 {
+		hypr.mu.Lock()
+		dStr := strings.Join(hypr.dispatches, " | ")
+		hypr.mu.Unlock()
+		if strings.Contains(dStr, `hl.dsp.window.float({ action = "set", window = "address:0x334455" })`) &&
+			strings.Contains(dStr, `hl.dsp.window.pin({ action = "set", window = "address:0x334455" })`) &&
+			strings.Contains(dStr, `hl.dsp.window.move({ x = 1488, y = 44, relative = false, window = "address:0x334455" })`) &&
+			strings.Contains(dStr, `hl.dsp.focus({ window = "address:0x334455" })`) {
+			luaPanelFocused = true
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !luaPanelFocused {
+		hypr.mu.Lock()
+		dStr := strings.Join(hypr.dispatches, " | ")
+		hypr.mu.Unlock()
+		t.Fatalf("expected Lua float/pin/move/focus for floating panel, got: %s", dStr)
+	}
+
+	// 4. Verify WindowLayoutController (LeftHalf, NextMonitor, MinimizeAllToggle stash & restore) in Lua mode!
+	hypr.mu.Lock()
+	hypr.clients = hypr.clients[:1]
+	hypr.dispatches = nil
+	hypr.mu.Unlock()
+
+	if _, err := adapter.PerformWindowAction(model.WindowActionNextMonitor, model.WindowActionOptions{}); err != nil {
+		t.Fatalf("PerformWindowAction(NextMonitor) in Lua mode: %v", err)
+	}
+	if _, err := adapter.PerformWindowAction(model.WindowActionLeftHalf, model.WindowActionOptions{}); err != nil {
+		t.Fatalf("PerformWindowAction(LeftHalf) in Lua mode: %v", err)
+	}
+	minRes, err := adapter.PerformWindowAction(model.WindowActionMinimizeAllToggle, model.WindowActionOptions{})
+	if err != nil || minRes.MinimizedCount != 1 {
+		t.Fatalf("MinimizeAllToggle (stash) in Lua mode = (%+v, %v), want 1", minRes, err)
+	}
+	resRes, err := adapter.PerformWindowAction(model.WindowActionMinimizeAllToggle, model.WindowActionOptions{})
+	if err != nil || resRes.RestoredCount != 1 {
+		t.Fatalf("MinimizeAllToggle (restore) in Lua mode = (%+v, %v), want 1", resRes, err)
 	}
 }

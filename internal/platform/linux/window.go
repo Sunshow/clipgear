@@ -176,20 +176,19 @@ func (a *Adapter) focusFloatingPanelAsync(nativeWindowPtr uintptr, spec floating
 		return
 	}
 
-	addrSpec := "address:" + target.Address
 	if !target.Floating {
-		_ = a.hypr.Dispatch("setfloating " + addrSpec)
+		_ = a.hypr.SetFloating(target.Address, true)
 	}
 	if !target.Pinned {
-		_ = a.hypr.Dispatch("pin " + addrSpec)
+		_ = a.hypr.SetPinned(target.Address, true)
 	}
 	if spec.HasPos {
 		if spec.W > 0 && spec.H > 0 && (target.Size[0] != spec.W || target.Size[1] != spec.H) {
-			_ = a.hypr.Dispatch(fmt.Sprintf("resizewindowpixel exact %d %d,%s", spec.W, spec.H, addrSpec))
+			_ = a.hypr.ResizeWindowExact(target.Address, spec.W, spec.H)
 		}
-		_ = a.hypr.Dispatch(fmt.Sprintf("movewindowpixel exact %d %d,%s", spec.X, spec.Y, addrSpec))
+		_ = a.hypr.MoveWindowExact(target.Address, spec.X, spec.Y)
 	}
-	_ = a.hypr.Dispatch("focuswindow " + addrSpec)
+	_ = a.hypr.FocusWindow(target.Address)
 }
 
 func absInt(v int) int {
@@ -242,7 +241,7 @@ func (a *Adapter) SetSettingsWindowOpen(nativeWindowPtr uintptr, open bool) erro
 		if clients, err := a.hypr.Clients(); err == nil {
 			for _, c := range clients {
 				if c.PID == selfPID && c.Title == "ClipGear 偏好设置" && c.Address != "" {
-					_ = a.hypr.Dispatch("focuswindow address:" + c.Address)
+					_ = a.hypr.FocusWindow(c.Address)
 					break
 				}
 			}
@@ -627,7 +626,7 @@ func (a *Adapter) RestoreFocusAndPasteWithOptions(simulatePaste bool, autoSubmit
 		}
 
 		if targetSpec != "" {
-			_ = a.hypr.Dispatch("focuswindow " + targetSpec)
+			_ = a.hypr.FocusWindow(targetSpec)
 		}
 		if !simulatePaste {
 			return nil
@@ -635,17 +634,18 @@ func (a *Adapter) RestoreFocusAndPasteWithOptions(simulatePaste bool, autoSubmit
 
 		time.Sleep(35 * time.Millisecond)
 
-		modSpec := "CTRL"
+		legacyMods := "CTRL"
+		luaMods := "CTRL"
 		if isTerm {
-			modSpec = "CTRL_SHIFT"
+			legacyMods = "CTRL_SHIFT"
+			luaMods = "CTRL + SHIFT"
 		}
-		pasteCmd := fmt.Sprintf("sendshortcut %s, V, %s", modSpec, targetSpec)
-		if err := a.hypr.Dispatch(pasteCmd); err != nil {
+		if err := a.hypr.SendShortcut(legacyMods, luaMods, "V", targetSpec); err != nil {
 			return err
 		}
 		if autoSubmit {
 			time.Sleep(30 * time.Millisecond)
-			if err := a.hypr.Dispatch(fmt.Sprintf("sendshortcut , Return, %s", targetSpec)); err != nil {
+			if err := a.hypr.SendShortcut("", "", "Return", targetSpec); err != nil {
 				return err
 			}
 		}

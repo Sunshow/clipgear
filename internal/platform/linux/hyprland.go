@@ -12,7 +12,9 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -138,6 +140,7 @@ type hyprDevices struct {
 
 type hyprlandClient struct {
 	socketPath string
+	luaMode    atomic.Bool
 }
 
 func resolveHyprlandSocketFromEnv() string {
@@ -207,6 +210,199 @@ func (c *hyprlandClient) Dispatch(args string) error {
 		return fmt.Errorf("hyprland dispatch %q: %s", args, trimmed)
 	}
 	return nil
+}
+
+func isHyprlandLuaDispatchError(msg string) bool {
+	return strings.Contains(msg, "hl.dispatch(") ||
+		strings.Contains(msg, "dispatch in lua is a shorthand")
+}
+
+func quoteLuaString(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) + 4)
+	b.WriteByte('"')
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		case '\t':
+			b.WriteString(`\t`)
+		case 0:
+			b.WriteString(`\000`)
+		default:
+			b.WriteByte(s[i])
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+func normalizeHyprAddressSpec(addr string) string {
+	trimmed := strings.TrimSpace(addr)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.HasPrefix(trimmed, "address:") {
+		return trimmed
+	}
+	return "address:" + trimmed
+}
+
+// dispatchDual executes legacyCmd first by default (compatible with Hyprland <= 0.56 .conf mode).
+// On Hyprland 0.57+ in Lua config mode, IPC `dispatch <arg>` evaluates `return hl.dispatch(<arg>)`;
+// upon seeing the Lua dispatch error once, hyprlandClient switches to Lua `hl.dsp.*` expressions.
+func (c *hyprlandClient) dispatchDual(legacyCmd, luaExpr string) error {
+	if c == nil {
+		return errors.New("hyprland client is nil")
+	}
+	if c.luaMode.Load() {
+		return c.Dispatch(luaExpr)
+	}
+	err := c.Dispatch(legacyCmd)
+	if err != nil && isHyprlandLuaDispatchError(err.Error()) {
+		c.luaMode.Store(true)
+		return c.Dispatch(luaExpr)
+	}
+	return err
+}
+
+func (c *hyprlandClient) FocusWindow(addr string) error {
+	spec := normalizeHyprAddressSpec(addr)
+	if spec == "" {
+		return nil
+	}
+	return c.dispatchDual(
+		"focuswindow "+spec,
+		fmt.Sprintf("hl.dsp.focus({ window = %s })", quoteLuaString(spec)),
+	)
+}
+
+func (c *hyprlandClient) SetFloating(addr string, floating bool) error {
+	spec := normalizeHyprAddressSpec(addr)
+	if spec == "" {
+		return nil
+	}
+	legacy := "setfloating " + spec
+	action := "set"
+	if !floating {
+		legacy = "settiled " + spec
+		action = "unset"
+	}
+	return c.dispatchDual(
+		legacy,
+		fmt.Sprintf("hl.dsp.window.float({ action = %s, window = %s })", quoteLuaString(action), quoteLuaString(spec)),
+	)
+}
+
+func (c *hyprlandClient) SetPinned(addr string, pinned bool) error {
+	spec := normalizeHyprAddressSpec(addr)
+	if spec == "" {
+		return nil
+	}
+	action := "set"
+	if !pinned {
+		action = "unset"
+	}
+	return c.dispatchDual(
+		"pin "+spec,
+		fmt.Sprintf("hl.dsp.window.pin({ action = %s, window = %s })", quoteLuaString(action), quoteLuaString(spec)),
+	)
+}
+
+func (c *hyprlandClient) ResizeWindowExact(addr string, w, h int) error {
+	spec := normalizeHyprAddressSpec(addr)
+	if spec == "" {
+		return nil
+	}
+	return c.dispatchDual(
+		fmt.Sprintf("resizewindowpixel exact %d %d,%s", w, h, spec),
+		fmt.Sprintf("hl.dsp.window.resize({ x = %d, y = %d, relative = false, window = %s })", w, h, quoteLuaString(spec)),
+	)
+}
+
+func (c *hyprlandClient) MoveWindowExact(addr string, x, y int) error {
+	spec := normalizeHyprAddressSpec(addr)
+	if spec == "" {
+		return nil
+	}
+	return c.dispatchDual(
+		fmt.Sprintf("movewindowpixel exact %d %d,%s", x, y, spec),
+		fmt.Sprintf("hl.dsp.window.move({ x = %d, y = %d, relative = false, window = %s })", x, y, quoteLuaString(spec)),
+	)
+}
+
+func (c *hyprlandClient) ExitFullscreen(addr string) error {
+	spec := normalizeHyprAddressSpec(addr)
+	luaExpr := `hl.dsp.window.fullscreen({ action = "unset" })`
+	if spec != "" {
+		luaExpr = fmt.Sprintf(`hl.dsp.window.fullscreen({ action = "unset", window = %s })`, quoteLuaString(spec))
+	}
+	return c.dispatchDual("fullscreen 0", luaExpr)
+}
+
+func (c *hyprlandClient) MoveToWorkspaceSilent(addr, wsSpec string) error {
+	spec := normalizeHyprAddressSpec(addr)
+	ws := strings.TrimSpace(wsSpec)
+	if spec == "" || ws == "" {
+		return nil
+	}
+	var luaWS string
+	if wsID, err := strconv.Atoi(ws); err == nil && wsID > 0 {
+		luaWS = strconv.Itoa(wsID)
+	} else {
+		luaWS = quoteLuaString(ws)
+	}
+	return c.dispatchDual(
+		fmt.Sprintf("movetoworkspacesilent %s,%s", ws, spec),
+		fmt.Sprintf("hl.dsp.window.move({ workspace = %s, silent = true, window = %s })", luaWS, quoteLuaString(spec)),
+	)
+}
+
+func (c *hyprlandClient) MoveWindowToMonitor(addr, monitorName string) error {
+	spec := normalizeHyprAddressSpec(addr)
+	mon := strings.TrimSpace(monitorName)
+	if mon == "" {
+		return nil
+	}
+	var luaExpr string
+	if spec != "" {
+		luaExpr = fmt.Sprintf("hl.dsp.window.move({ monitor = %s, window = %s })", quoteLuaString(mon), quoteLuaString(spec))
+	} else {
+		luaExpr = fmt.Sprintf("hl.dsp.window.move({ monitor = %s })", quoteLuaString(mon))
+	}
+	return c.dispatchDual("movewindow mon:"+mon, luaExpr)
+}
+
+func (c *hyprlandClient) SendShortcut(legacyMods, luaMods, key, addr string) error {
+	spec := normalizeHyprAddressSpec(addr)
+	legacy := fmt.Sprintf("sendshortcut %s, %s, %s", legacyMods, key, spec)
+	var luaExpr string
+	if spec != "" {
+		luaExpr = fmt.Sprintf("hl.dsp.send_shortcut({ mods = %s, key = %s, window = %s })",
+			quoteLuaString(legacyOrLuaMods(legacyMods, luaMods)),
+			quoteLuaString(key),
+			quoteLuaString(spec),
+		)
+	} else {
+		luaExpr = fmt.Sprintf("hl.dsp.send_shortcut({ mods = %s, key = %s })",
+			quoteLuaString(legacyOrLuaMods(legacyMods, luaMods)),
+			quoteLuaString(key),
+		)
+	}
+	return c.dispatchDual(legacy, luaExpr)
+}
+
+func legacyOrLuaMods(legacyMods, luaMods string) string {
+	if luaMods != "" || legacyMods == "" {
+		return luaMods
+	}
+	return legacyMods
 }
 
 func (c *hyprlandClient) Keyword(args string) error {

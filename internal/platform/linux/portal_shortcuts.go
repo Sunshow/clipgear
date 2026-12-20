@@ -6,6 +6,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -765,10 +768,311 @@ func (a *Adapter) queryHyprlandGlobalShortcutTriggers(appID string) map[string]s
 		}
 	}
 
+	// Hyprland 0.57+ Lua config mode reports `HL.Dispatcher(global)` with an opaque Lua registry ID in `j/binds`.
+	// Scan active `.lua` files in `~/.config/hypr` (read-only) for `bind(..., hl.dsp.global("appID:id"))` so live bindings appear in Settings.
+	if cfgDir := a.resolveHyprlandConfigDir(); cfgDir != "" {
+		for id, trigs := range scanHyprlandLuaGlobalShortcutBinds(cfgDir, appID) {
+			for _, trig := range trigs {
+				if !slices.Contains(grouped[id], trig) {
+					grouped[id] = append(grouped[id], trig)
+				}
+			}
+		}
+	}
+
 	out := make(map[string]string, len(grouped))
 	for id, list := range grouped {
 		out[id] = strings.Join(list, " / ")
 	}
+	return out
+}
+
+func (a *Adapter) resolveHyprlandConfigDir() string {
+	if a.hyprConfigDir != "" {
+		return a.hyprConfigDir
+	}
+	if a.hasHyprSocketOverride {
+		return ""
+	}
+	cfgRoot, err := os.UserConfigDir()
+	if err != nil || cfgRoot == "" {
+		return ""
+	}
+	return filepath.Join(cfgRoot, "hypr")
+}
+
+func isLuaIdentChar(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+func readLuaQuotedLiteral(src string, quotePos int) (val string, nextPos int, ok bool) {
+	if quotePos < 0 || quotePos >= len(src) {
+		return "", quotePos, false
+	}
+	quote := src[quotePos]
+	if quote != '"' && quote != '\'' {
+		return "", quotePos, false
+	}
+	var b strings.Builder
+	i := quotePos + 1
+	for i < len(src) {
+		c := src[i]
+		i++
+		if c == '\\' && i < len(src) {
+			esc := src[i]
+			i++
+			b.WriteByte(esc)
+			continue
+		}
+		if c == quote {
+			return b.String(), i, true
+		}
+		if c == '\n' || c == '\r' {
+			return "", i, false
+		}
+		b.WriteByte(c)
+	}
+	return "", i, false
+}
+
+// extractHyprLuaGlobalBinds finds balanced `bind(...)` / `hl.bind(...)` calls in comment-stripped Lua source
+// so neighboring `bind("SUPER + Q", hl.dsp.exec_cmd(...))` calls never bleed into subsequent `hl.dsp.global(...)` binds.
+func extractHyprLuaGlobalBinds(cleaned string) [][2]string {
+	var pairs [][2]string
+	n := len(cleaned)
+	for i := 0; i < n; {
+		c := cleaned[i]
+		if c == '"' || c == '\'' {
+			_, next, _ := readLuaQuotedLiteral(cleaned, i)
+			if next <= i {
+				i++
+			} else {
+				i = next
+			}
+			continue
+		}
+		if i+4 <= n && cleaned[i:i+4] == "bind" &&
+			(i == 0 || !isLuaIdentChar(cleaned[i-1])) &&
+			(i+4 == n || !isLuaIdentChar(cleaned[i+4])) {
+			j := i + 4
+			for j < n && (cleaned[j] == ' ' || cleaned[j] == '\t' || cleaned[j] == '\r' || cleaned[j] == '\n') {
+				j++
+			}
+			if j < n && cleaned[j] == '(' {
+				openPos := j
+				depth := 1
+				k := openPos + 1
+				for k < n && depth > 0 {
+					ch := cleaned[k]
+					if ch == '"' || ch == '\'' {
+						_, next, _ := readLuaQuotedLiteral(cleaned, k)
+						if next <= k {
+							k++
+						} else {
+							k = next
+						}
+						continue
+					}
+					switch ch {
+					case '(':
+						depth++
+					case ')':
+						depth--
+					}
+					k++
+				}
+				if depth == 0 {
+					callBody := cleaned[openPos+1 : k-1]
+					if trigRaw, targetFull, ok := parseSingleLuaBindCall(callBody); ok {
+						pairs = append(pairs, [2]string{trigRaw, targetFull})
+					}
+					i = k
+					continue
+				}
+			}
+		}
+		i++
+	}
+	return pairs
+}
+
+func parseSingleLuaBindCall(callBody string) (trigRaw, targetFull string, ok bool) {
+	n := len(callBody)
+	p := 0
+	for p < n && (callBody[p] == ' ' || callBody[p] == '\t' || callBody[p] == '\r' || callBody[p] == '\n') {
+		p++
+	}
+	if p >= n || (callBody[p] != '"' && callBody[p] != '\'') {
+		return "", "", false
+	}
+	trig, afterTrig, ok := readLuaQuotedLiteral(callBody, p)
+	if !ok || strings.TrimSpace(trig) == "" {
+		return "", "", false
+	}
+	rest := callBody[afterTrig:]
+	idx := strings.Index(rest, "hl.dsp.global")
+	if idx < 0 {
+		return "", "", false
+	}
+	q := idx + len("hl.dsp.global")
+	for q < len(rest) && (rest[q] == ' ' || rest[q] == '\t' || rest[q] == '\r' || rest[q] == '\n') {
+		q++
+	}
+	if q >= len(rest) || rest[q] != '(' {
+		return "", "", false
+	}
+	q++
+	for q < len(rest) && (rest[q] == ' ' || rest[q] == '\t' || rest[q] == '\r' || rest[q] == '\n') {
+		q++
+	}
+	target, _, ok := readLuaQuotedLiteral(rest, q)
+	if !ok || strings.TrimSpace(target) == "" {
+		return "", "", false
+	}
+	return trig, target, true
+}
+
+func stripLuaComments(src string) string {
+	var b strings.Builder
+	b.Grow(len(src))
+	n := len(src)
+	for i := 0; i < n; {
+		ch := src[i]
+		if ch == '"' || ch == '\'' {
+			quote := ch
+			b.WriteByte(ch)
+			i++
+			for i < n {
+				c := src[i]
+				b.WriteByte(c)
+				i++
+				if c == '\\' && i < n {
+					b.WriteByte(src[i])
+					i++
+					continue
+				}
+				if c == quote {
+					break
+				}
+			}
+			continue
+		}
+		if ch == '-' && i+1 < n && src[i+1] == '-' {
+			if i+3 < n && src[i+2] == '[' && src[i+3] == '[' {
+				end := strings.Index(src[i+4:], "]]")
+				if end < 0 {
+					break
+				}
+				i += 4 + end + 2
+				b.WriteByte(' ')
+				continue
+			}
+			nl := strings.IndexByte(src[i+2:], '\n')
+			if nl < 0 {
+				break
+			}
+			i += 2 + nl
+			continue
+		}
+		b.WriteByte(ch)
+		i++
+	}
+	return b.String()
+}
+
+func formatHyprLuaTrigger(raw string) string {
+	parts := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == '+' || r == ',' || r == ' ' || r == '\t'
+	})
+	if len(parts) == 0 {
+		return ""
+	}
+	var modmask uint32
+	var keyTok string
+	for _, p := range parts {
+		switch strings.ToUpper(strings.TrimSpace(p)) {
+		case "":
+			continue
+		case "CTRL", "CONTROL", "CTRL_L", "CTRL_R", "CONTROL_L", "CONTROL_R":
+			modmask |= hyprModCtrl
+		case "ALT", "MOD1", "ALT_L", "ALT_R":
+			modmask |= hyprModAlt
+		case "SHIFT", "SHIFT_L", "SHIFT_R":
+			modmask |= hyprModShift
+		case "SUPER", "WIN", "LOGO", "MOD4", "SUPER_L", "SUPER_R":
+			modmask |= hyprModSuper
+		default:
+			keyTok = p
+		}
+	}
+	if keyTok == "" {
+		return ""
+	}
+	return formatHyprBindTrigger(modmask, keyTok)
+}
+
+func scanHyprlandLuaGlobalShortcutBinds(rootDir, appID string) map[string][]string {
+	resolvedRoot := rootDir
+	if eval, err := filepath.EvalSymlinks(rootDir); err == nil && eval != "" {
+		resolvedRoot = eval
+	}
+	st, err := os.Stat(resolvedRoot)
+	if err != nil || !st.IsDir() {
+		return nil
+	}
+
+	prefix := appID + ":"
+	out := make(map[string][]string)
+	filesRead := 0
+
+	_ = filepath.WalkDir(resolvedRoot, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if strings.HasPrefix(d.Name(), ".") && path != resolvedRoot {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(strings.ToLower(d.Name()), ".lua") {
+			return nil
+		}
+		if filesRead >= 64 {
+			return filepath.SkipAll
+		}
+		info, iErr := os.Stat(path)
+		if iErr != nil || info.IsDir() || info.Size() > 256*1024 {
+			return nil
+		}
+		raw, rErr := os.ReadFile(path)
+		if rErr != nil {
+			return nil
+		}
+		filesRead++
+
+		cleaned := stripLuaComments(string(raw))
+		for _, pair := range extractHyprLuaGlobalBinds(cleaned) {
+			fullTarget := strings.TrimSpace(pair[1])
+			var id string
+			switch {
+			case strings.HasPrefix(fullTarget, prefix):
+				id = strings.TrimSpace(strings.TrimPrefix(fullTarget, prefix))
+			case strings.HasPrefix(fullTarget, ":"):
+				id = strings.TrimSpace(strings.TrimPrefix(fullTarget, ":"))
+			default:
+				continue
+			}
+			if id == "" {
+				continue
+			}
+			trig := formatHyprLuaTrigger(pair[0])
+			if trig != "" && !slices.Contains(out[id], trig) {
+				out[id] = append(out[id], trig)
+			}
+		}
+		return nil
+	})
 	return out
 }
 

@@ -38,6 +38,13 @@ type Option func(*Adapter)
 func WithHyprlandSocketPath(sockPath string) Option {
 	return func(a *Adapter) {
 		a.hypr = newHyprlandClientWithSocket(sockPath)
+		a.hasHyprSocketOverride = true
+	}
+}
+
+func WithHyprlandConfigDir(dir string) Option {
+	return func(a *Adapter) {
+		a.hyprConfigDir = strings.TrimSpace(dir)
 	}
 }
 
@@ -120,6 +127,8 @@ type floatingPanelSpec struct {
 type Adapter struct {
 	dataRoot               string
 	autostartDir           string
+	hyprConfigDir          string
+	hasHyprSocketOverride  bool
 	exePathOverride        string
 	waylandSocketOverride  string
 	dbusSessionAddr        string

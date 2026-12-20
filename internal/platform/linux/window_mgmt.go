@@ -97,12 +97,12 @@ func (a *Adapter) toggleHyprMinimizeAll() (model.WindowActionResult, error) {
 			if wsID <= 0 {
 				wsID = 1
 			}
-			if err := a.hypr.Dispatch(fmt.Sprintf("movetoworkspacesilent %d,address:%s", wsID, rec.Address)); err == nil {
+			if err := a.hypr.MoveToWorkspaceSilent(rec.Address, strconv.Itoa(wsID)); err == nil {
 				restored++
 			}
 		}
 		if a.savedActiveWin != "" {
-			_ = a.hypr.Dispatch("focuswindow address:" + a.savedActiveWin)
+			_ = a.hypr.FocusWindow(a.savedActiveWin)
 		}
 		a.minimizedBatch = nil
 		a.savedActiveWin = ""
@@ -141,7 +141,7 @@ func (a *Adapter) toggleHyprMinimizeAll() (model.WindowActionResult, error) {
 		if !activeWS[c.Workspace.ID] {
 			continue
 		}
-		if err := a.hypr.Dispatch(fmt.Sprintf("movetoworkspacesilent %s,address:%s", hyprSpecialMinimizeWorkspace, c.Address)); err == nil {
+		if err := a.hypr.MoveToWorkspaceSilent(c.Address, hyprSpecialMinimizeWorkspace); err == nil {
 			stashed = append(stashed, minimizedWinRecord{
 				Address:     c.Address,
 				WorkspaceID: c.Workspace.ID,
@@ -203,11 +203,9 @@ func (a *Adapter) PerformWindowAction(action model.WindowAction, opts model.Wind
 		if err != nil {
 			return model.WindowActionResult{}, err
 		}
-		addrSpec := "address:" + win.Address
-
 		// Exit fullscreen first so floating geometry changes take effect cleanly.
 		if win.IsFullscreen() {
-			_ = a.hypr.Dispatch("fullscreen 0")
+			_ = a.hypr.ExitFullscreen(win.Address)
 		}
 
 		curRect := platform.Rect{
@@ -228,8 +226,8 @@ func (a *Adapter) PerformWindowAction(action model.WindowAction, opts model.Wind
 				dstID := displays[dstDispIdx].ID
 				for _, m := range mons {
 					if m.ID == dstID && m.Name != "" {
-						_ = a.hypr.Dispatch("focuswindow " + addrSpec)
-						if err := a.hypr.Dispatch("movewindow mon:" + m.Name); err != nil {
+						_ = a.hypr.FocusWindow(win.Address)
+						if err := a.hypr.MoveWindowToMonitor(win.Address, m.Name); err != nil {
 							return model.WindowActionResult{}, err
 						}
 						return model.WindowActionResult{Action: action}, nil
@@ -239,15 +237,15 @@ func (a *Adapter) PerformWindowAction(action model.WindowAction, opts model.Wind
 		}
 
 		if !win.Floating {
-			if err := a.hypr.Dispatch("setfloating " + addrSpec); err != nil {
+			if err := a.hypr.SetFloating(win.Address, true); err != nil {
 				return model.WindowActionResult{}, err
 			}
 		}
 
-		if err := a.hypr.Dispatch(fmt.Sprintf("resizewindowpixel exact %d %d,%s", targetRect.W, targetRect.H, addrSpec)); err != nil {
+		if err := a.hypr.ResizeWindowExact(win.Address, targetRect.W, targetRect.H); err != nil {
 			return model.WindowActionResult{}, err
 		}
-		if err := a.hypr.Dispatch(fmt.Sprintf("movewindowpixel exact %d %d,%s", targetRect.X, targetRect.Y, addrSpec)); err != nil {
+		if err := a.hypr.MoveWindowExact(win.Address, targetRect.X, targetRect.Y); err != nil {
 			return model.WindowActionResult{}, err
 		}
 
@@ -257,14 +255,14 @@ func (a *Adapter) PerformWindowAction(action model.WindowAction, opts model.Wind
 				if c.Address == win.Address {
 					adjX, adjY := platform.AdjustPositionForConstrainedSize(action, targetWork, targetRect, c.Size[0], c.Size[1])
 					if adjX != targetRect.X || adjY != targetRect.Y {
-						_ = a.hypr.Dispatch(fmt.Sprintf("movewindowpixel exact %d %d,%s", adjX, adjY, addrSpec))
+						_ = a.hypr.MoveWindowExact(win.Address, adjX, adjY)
 					}
 					break
 				}
 			}
 		}
 
-		_ = a.hypr.Dispatch("focuswindow " + addrSpec)
+		_ = a.hypr.FocusWindow(win.Address)
 		return model.WindowActionResult{Action: action}, nil
 	}
 
