@@ -11,6 +11,7 @@ export function useTheme(themePref: MaybeRefOrGetter<'system' | 'light' | 'dark'
     const apply = () => {
       const isDark = mode === 'dark' || (mode === 'system' && Boolean(mql?.matches))
       document.documentElement.classList.toggle('dark', isDark)
+      document.documentElement.style.colorScheme = isDark ? 'dark' : 'light'
     }
     apply()
 

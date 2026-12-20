@@ -2,6 +2,66 @@
 
 @custom-variant dark (&:where(.dark, .dark *));
 
+@layer base {
+  :root {
+    color-scheme: light;
+  }
+  :root.dark {
+    color-scheme: dark;
+  }
+
+  input[type="checkbox"],
+  input[type="radio"],
+  input[type="range"] {
+    accent-color: #2563eb;
+  }
+
+  select {
+    color: #171717;
+    background-color: #ffffff;
+  }
+  :where(.dark, .dark *) select {
+    color: #f5f5f5;
+    background-color: #262626;
+  }
+
+  select option {
+    color: #171717;
+    background-color: #ffffff;
+  }
+  :where(.dark, .dark *) select option {
+    color: #f5f5f5;
+    background-color: #262626;
+  }
+}
+
+/* Custom cross-platform <select> skin so WebKitGTK 6.0 / WebView2 / WKWebView
+   always honor light & dark card backgrounds instead of painting a light native menulist button. */
+select {
+  -webkit-appearance: none;
+  appearance: none;
+  padding-right: 2rem;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%23525252' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 0.55rem center;
+  background-size: 0.95rem 0.95rem;
+  cursor: pointer;
+}
+
+:where(.dark, .dark *) select {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%23a3a3a3' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+}
+
+select:focus-visible {
+  outline: none;
+  border-color: #3b82f6;
+  box-shadow: 0 0 0 2px rgb(59 130 246 / 0.25);
+}
+
+select:disabled {
+  cursor: not-allowed;
+}
+
 ::-webkit-scrollbar {
   width: 5px;
   height: 5px;

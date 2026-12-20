@@ -57,6 +57,8 @@ Usage:
 		return "", false, true
 	case "toggle":
 		return "toggle", false, false
+	case "--autostart", "--daemon", "daemon":
+		return "autostart", false, false
 	case "show":
 		return "show", false, false
 	case "hide":
@@ -93,6 +95,8 @@ func dispatchDesktopIPCCommand(d *app.DesktopApp, rawCmd string) {
 	cmd := strings.TrimSpace(rawCmd)
 	d.RunOnMainThread(func() {
 		switch cmd {
+		case "autostart", "daemon", "noop":
+			return
 		case "", "show":
 			d.ShowPopup()
 		case "hide":
@@ -305,7 +309,7 @@ func main() {
 	histSvc.StartBackgroundWorkers(ctx)
 	coord := capture.NewCoordinator(cfgMgr, plat, plat, histSvc, 250)
 	desktop.SetPreShowPopupHook(coord.FlushNow)
-	if cliCmd != "" {
+	if cliCmd != "" && cliCmd != "autostart" {
 		desktop.SetInitialStartupAction(func() {
 			dispatchDesktopIPCCommand(desktop, cliCmd)
 		})

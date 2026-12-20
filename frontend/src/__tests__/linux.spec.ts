@@ -289,6 +289,18 @@ describe('Linux / Omarchy platform UI and shortcut adaptation', () => {
     expect(wrapper.text()).toContain('登录 Linux 桌面时自动启动')
     expect(wrapper.text()).toContain('自动粘贴（Hyprland / 输入模拟）')
     expect(wrapper.text()).toContain('Ctrl+Shift+V')
+    // Switching theme updates documentElement.style.colorScheme so WebKitGTK native <select>/<option>/checkbox popups match dark/light theme
+    const themeSelect = wrapper
+      .findAll('select')
+      .find((s) => s.text().includes('深色模式'))!
+    await themeSelect.setValue('dark')
+    await flushPromises()
+    expect(document.documentElement.classList.contains('dark')).toBe(true)
+    expect(document.documentElement.style.colorScheme).toBe('dark')
+    await themeSelect.setValue('light')
+    await flushPromises()
+    expect(document.documentElement.classList.contains('dark')).toBe(false)
+    expect(document.documentElement.style.colorScheme).toBe('light')
     // Must not render macOS TCC screen recording permission rows on Linux
     expect(wrapper.find('[data-testid="screencapture-permission-row"]').exists()).toBe(false)
 

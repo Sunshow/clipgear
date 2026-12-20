@@ -61,3 +61,13 @@ func TestWaitWithTimeout(t *testing.T) {
 		t.Fatalf("timeout took unexpectedly long: %v", elapsed)
 	}
 }
+
+func TestParseDesktopCLIArgs_AutostartIsNonTransientDaemonNoop(t *testing.T) {
+	for _, flag := range []string{"--autostart", "--daemon", "daemon"} {
+		cmd, isTransient, handledExit := parseDesktopCLIArgs([]string{flag})
+		if cmd != "autostart" || isTransient || handledExit {
+			t.Fatalf("parseDesktopCLIArgs(%q) = (%q, %v, %v), want (\"autostart\", false, false)",
+				flag, cmd, isTransient, handledExit)
+		}
+	}
+}
