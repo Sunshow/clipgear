@@ -58,6 +58,7 @@ const noteModalInputEl = ref<HTMLInputElement | null>(null)
 const syncStatus = ref<SyncStatus | null>(null)
 const updateStatus = ref<UpdateStatus | null>(null)
 const keepAwakeStatus = ref<KeepAwakeStatus>({ active: false, mode: 'display' })
+const pinned = ref(false)
 const hasCustomPosition = ref(false)
 const statusNotice = ref('')
 
@@ -698,6 +699,11 @@ async function onRequestAccessibility() {
   }
 }
 
+function onToggleWindowPin() {
+  pinned.value = !pinned.value
+  void Promise.resolve(props.api.setPopupPinned?.(pinned.value)).catch(reportError)
+}
+
 function onOpenSettings() {
   searchBarRef.value?.blur()
   void props.api.openSettingsWindow().catch(reportError)
@@ -1091,11 +1097,17 @@ function onGlobalKeyDown(e: KeyboardEvent) {
   }
 }
 
+function onWindowBlur() {
+  clearDragCandidate()
+  closeContextMenu()
+}
+
 const unsubs: Array<() => void> = []
 
 onMounted(async () => {
   window.addEventListener('keydown', onGlobalKeyDown)
   window.addEventListener('click', closeContextMenu)
+  window.addEventListener('blur', onWindowBlur)
 
   unsubs.push(
     props.api.onEvent('clip:changed', async (payload: any) => {
@@ -1115,6 +1127,7 @@ onMounted(async () => {
       closeContextMenu()
       savePhraseModal.value = null
       noteModal.value = null
+      pinned.value = false
       state.handlePopupHidden()
     }),
     props.api.onEvent('popup:shown', (data: any) => {
@@ -1123,6 +1136,9 @@ onMounted(async () => {
       closeContextMenu()
       savePhraseModal.value = null
       noteModal.value = null
+      if (typeof data?.pinned === 'boolean') {
+        pinned.value = data.pinned
+      }
       if (typeof data?.customPosition === 'boolean') {
         hasCustomPosition.value = data.customPosition
       }
@@ -1204,6 +1220,7 @@ onMounted(async () => {
 onUnmounted(() => {
   unmounted = true
   clearDragCandidate()
+  window.removeEventListener('blur', onWindowBlur)
   window.removeEventListener('keydown', onGlobalKeyDown)
   window.removeEventListener('click', closeContextMenu)
   closeContextMenu()
@@ -1230,6 +1247,7 @@ onUnmounted(() => {
       ref="searchBarRef"
       :model-value="state.keyword.value"
       :paused="Boolean(state.config.value?.pauseCapture)"
+      :pinned="pinned"
       :phrases-hint="phrasesHintLabel"
       :scratchpad-hint="scratchpadHintLabel"
       :screenshot-enabled="Boolean(state.config.value?.screenshotEnabled)"
@@ -1241,6 +1259,7 @@ onUnmounted(() => {
       :keep-awake-hint="keepAwakeHintLabel"
       @update:model-value="state.setKeywordDebounced"
       @resume="onResumeCapture"
+      @toggle-pin="onToggleWindowPin"
       @open-phrases="onOpenPhrases"
       @open-scratchpad="onOpenScratchpad"
       @start-screenshot="onStartScreenshot"

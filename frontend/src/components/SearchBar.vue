@@ -5,6 +5,7 @@ import { isDesktopCtrlPlatform } from '../utils/shortcuts'
 defineProps<{
   modelValue: string
   paused: boolean
+  pinned?: boolean
   phrasesHint?: string
   scratchpadHint?: string
   screenshotEnabled?: boolean
@@ -21,6 +22,7 @@ const isWin = isDesktopCtrlPlatform()
 const emit = defineEmits<{
   (e: 'update:modelValue', v: string): void
   (e: 'resume'): void
+  (e: 'togglePin'): void
   (e: 'openPhrases'): void
   (e: 'openScratchpad'): void
   (e: 'startScreenshot'): void
@@ -234,6 +236,42 @@ defineExpose({
       @click="emit('openSettings')"
     >
       ⚙️
+    </button>
+
+    <button
+      type="button"
+      data-testid="popup-pin-btn"
+      :aria-pressed="Boolean(pinned)"
+      :title="
+        pinned
+          ? '已钉住置顶（切换应用不自动消失，便于复制对比；点击恢复失焦自动收起）'
+          : '钉住窗口（切换应用不自动消失，便于复制对比；可拖动到任意位置）'
+      "
+      class="p-1.5 rounded-lg transition-colors cursor-pointer"
+      :class="
+        pinned
+          ? 'bg-blue-500/15 text-blue-600 dark:text-blue-400 hover:bg-blue-500/25'
+          : 'text-neutral-500 hover:text-neutral-800 dark:hover:text-neutral-200 hover:bg-black/5 dark:hover:bg-white/10'
+      "
+      @mousedown.prevent
+      @click="emit('togglePin')"
+    >
+      <svg
+        class="w-3.5 h-3.5 transition-transform"
+        :class="pinned ? '' : 'rotate-45'"
+        viewBox="0 0 16 16"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="1.5"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+      >
+        <path
+          d="M5.2 2.2h5.6l-.7 3.8 2.1 2v1.3H3.8V8l2.1-2-.7-3.8Z"
+          :fill="pinned ? 'currentColor' : 'none'"
+        />
+        <path d="M8 9.3v4.5" />
+      </svg>
     </button>
   </div>
 </template>

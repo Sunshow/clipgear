@@ -32,6 +32,8 @@ var (
 
 type WindowController interface {
 	HidePopup()
+	SetPopupPinned(pinned bool)
+	IsPopupPinned() bool
 	StartPopupDrag()
 	ResetPopupPosition()
 	ShowPhrasesPopup()
@@ -181,6 +183,19 @@ type globalShortcutSuppressor interface {
 	SuppressGlobalShortcuts(dur time.Duration)
 }
 
+func (b *ClipGearBinding) hidePopupIfUnpinned() {
+	if b.winCtrl == nil {
+		return
+	}
+	if b.winCtrl.IsPopupPinned() {
+		if b.winInt != nil {
+			_ = b.winInt.CapturePreviousApp(model.AppBundleID)
+		}
+		return
+	}
+	b.winCtrl.HidePopup()
+}
+
 func (b *ClipGearBinding) PasteItem(id string, mode model.PasteMode) error {
 	ensureCtx, cancel := context.WithTimeout(context.Background(), pasteEnsureBlobTimeout)
 	err := b.svc.EnsureItemBlobs(ensureCtx, id, mode)
@@ -199,7 +214,7 @@ func (b *ClipGearBinding) PasteItem(id string, mode model.PasteMode) error {
 		if sup, ok := b.winCtrl.(globalShortcutSuppressor); ok {
 			sup.SuppressGlobalShortcuts(200 * time.Millisecond)
 		}
-		b.winCtrl.HidePopup()
+		b.hidePopupIfUnpinned()
 	}
 	err = b.svc.PasteItem(context.Background(), id, mode)
 	if err != nil && b.emitter != nil {
@@ -253,7 +268,7 @@ func (b *ClipGearBinding) PasteItems(ids []string, mode model.PasteMode) error {
 		if sup, ok := b.winCtrl.(globalShortcutSuppressor); ok {
 			sup.SuppressGlobalShortcuts(200 * time.Millisecond)
 		}
-		b.winCtrl.HidePopup()
+		b.hidePopupIfUnpinned()
 	}
 	return b.svc.PasteItems(context.Background(), clean, mode)
 }
@@ -269,7 +284,7 @@ func (b *ClipGearBinding) SaveItemAs(id string) (string, error) {
 	if b.winCtrl == nil {
 		return "", errors.New("window controller is unavailable")
 	}
-	b.winCtrl.HidePopup()
+	b.hidePopupIfUnpinned()
 
 	var (
 		destPath  string
@@ -345,6 +360,12 @@ func (b *ClipGearBinding) DeleteCollection(id string) error {
 
 func (b *ClipGearBinding) SetItemCollections(itemID string, collectionIDs []string) error {
 	return b.svc.SetItemCollections(context.Background(), itemID, collectionIDs)
+}
+
+func (b *ClipGearBinding) SetPopupPinned(pinned bool) {
+	if b.winCtrl != nil {
+		b.winCtrl.SetPopupPinned(pinned)
+	}
 }
 
 func (b *ClipGearBinding) StartPopupDrag() {
@@ -1311,7 +1332,7 @@ func (b *ClipGearBinding) OpenItem(id string, fileIndex int) error {
 			return urlErr
 		}
 		if b.winCtrl != nil {
-			b.winCtrl.HidePopup()
+			b.hidePopupIfUnpinned()
 		}
 		var openErr error
 		if b.shellOpenHook != nil {
@@ -1335,7 +1356,7 @@ func (b *ClipGearBinding) OpenItem(id string, fileIndex int) error {
 			return resolveErr
 		}
 		if b.winCtrl != nil {
-			b.winCtrl.HidePopup()
+			b.hidePopupIfUnpinned()
 		}
 		var openErr error
 		if fileIndex >= 0 || len(paths) == 1 {
@@ -1376,7 +1397,7 @@ func (b *ClipGearBinding) RevealItemInFolder(id string, fileIndex int) error {
 		return resolveErr
 	}
 	if b.winCtrl != nil {
-		b.winCtrl.HidePopup()
+		b.hidePopupIfUnpinned()
 	}
 	var revealErr error
 	if b.shellOpenHook != nil {

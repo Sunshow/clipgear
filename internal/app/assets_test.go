@@ -220,6 +220,7 @@ type mockWinCtrl struct {
 	hidePhrasesCount int
 	showScratchCount int
 	hideScratchCount int
+	popupPinned      bool
 	scratchPinned    bool
 	lastOldScratchSc string
 	lastNewScratchSc string
@@ -236,7 +237,20 @@ type mockWinCtrl struct {
 func (m *mockWinCtrl) HidePopup() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.popupPinned = false
 	m.hideCount++
+}
+
+func (m *mockWinCtrl) SetPopupPinned(pinned bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.popupPinned = pinned
+}
+
+func (m *mockWinCtrl) IsPopupPinned() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.popupPinned
 }
 
 func (m *mockWinCtrl) StartPopupDrag() {}
@@ -592,6 +606,21 @@ func TestClipGearBinding_FacadeWorkflows_AndConfigGuards(t *testing.T) {
 	}
 	if winCtrl.hideCount != 1 {
 		t.Fatalf("expected HidePopup called once on PasteItem, got %d", winCtrl.hideCount)
+	}
+	// 钉住剪贴板浮窗后执行粘贴：保持浮窗不消失（不触发 HidePopup），取消钉住后恢复默认
+	binding.SetPopupPinned(true)
+	if !winCtrl.IsPopupPinned() {
+		t.Fatal("expected popupPinned=true after SetPopupPinned(true)")
+	}
+	if err := binding.PasteItem(itemID, model.PastePlainText); err != nil {
+		t.Fatalf("PasteItem() while pinned error = %v", err)
+	}
+	if winCtrl.hideCount != 1 {
+		t.Fatalf("expected pinned popup NOT hidden on PasteItem, got hideCount=%d", winCtrl.hideCount)
+	}
+	binding.SetPopupPinned(false)
+	if winCtrl.IsPopupPinned() {
+		t.Fatal("expected popupPinned=false after SetPopupPinned(false)")
 	}
 	if err := binding.PasteItem("non-existent-id", model.PasteOriginal); err == nil {
 		t.Fatal("expected PasteItem error for missing item")

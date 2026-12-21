@@ -720,6 +720,10 @@ export function useClipboardPopup(api: BackendAPI) {
     if (typeof data?.accessibilityTrusted === 'boolean') {
       accessibilityTrusted.value = data.accessibilityTrusted
     }
+    const wasHidden = lastHiddenAt > 0
+    if (Boolean(data?.pinned) && !wasHidden) {
+      return { preservedContext: true }
+    }
     if (previewDetail.value) {
       ++previewSeq
       previewDetail.value = null
@@ -729,7 +733,6 @@ export function useClipboardPopup(api: BackendAPI) {
     }
 
     const now = Date.now()
-    const wasHidden = lastHiddenAt > 0
     const refTime = lastHiddenAt > 0 ? lastHiddenAt : lastInteractionAt
     const withinTTL =
       hasBrowsingContext.value &&

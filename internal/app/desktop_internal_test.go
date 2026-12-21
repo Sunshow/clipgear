@@ -1040,6 +1040,103 @@ func TestDesktopApp_PreShowPopupHookAndIdempotentPopupHiddenEvent(t *testing.T) 
 	}
 }
 
+func TestDesktopApp_PopupPinToTopDefaultOffBlurKeepOpenAndCoexistWithPanels(t *testing.T) {
+	cfgMgr, err := config.NewFileManager(t.TempDir() + "/config.json")
+	if err != nil {
+		t.Fatalf("NewFileManager() error = %v", err)
+	}
+	if _, err := cfgMgr.Update(func(c *config.AppConfig) error {
+		c.ForcePopupInputSource = true
+		c.PopupInputSourceID = "com.apple.keylayout.ABC"
+		return nil
+	}); err != nil {
+		t.Fatalf("cfgMgr.Update() error = %v", err)
+	}
+
+	mockPlat := platform.NewMockPlatform()
+	mockPlat.SetCurrentInputSource("com.apple.inputmethod.SCIM.ITABC")
+
+	var (
+		popupVis        bool
+		lastShownPinned bool
+		hiddenCount     int
+	)
+	d := &DesktopApp{
+		cfgMgr: cfgMgr,
+		winInt: mockPlat,
+		isPopupVisFn: func() bool {
+			return popupVis
+		},
+		emitFn: func(eventName string, payload any) {
+			switch eventName {
+			case "popup:shown":
+				if m, ok := payload.(map[string]any); ok {
+					lastShownPinned, _ = m["pinned"].(bool)
+				}
+			case "popup:hidden":
+				hiddenCount++
+			}
+		},
+	}
+	binding := NewClipGearBinding(t.TempDir(), cfgMgr, nil, mockPlat, d, d)
+
+	// 1. 默认不固定置顶：首次唤起 pinned=false
+	if d.IsPopupPinned() {
+		t.Fatal("expected IsPopupPinned() false by default")
+	}
+	d.ShowPopup()
+	popupVis = true
+	if lastShownPinned || d.IsPopupPinned() {
+		t.Fatalf("expected initial popup:shown pinned=false, got shown=%v state=%v", lastShownPinned, d.IsPopupPinned())
+	}
+	if mockPlat.LastSelectedInputSourceID != "com.apple.keylayout.ABC" {
+		t.Fatalf("expected input source switched to ABC on ShowPopup, got %q", mockPlat.LastSelectedInputSourceID)
+	}
+
+	// 2. 用户点击钉住置顶后切到外部应用复制对比：失焦不隐藏窗口，但自动恢复原输入法并收起右键菜单状态
+	binding.SetPopupPinned(true)
+	d.SetContextMenuOpen(true)
+	if !d.IsPopupPinned() {
+		t.Fatal("expected IsPopupPinned() true after SetPopupPinned(true)")
+	}
+
+	d.hidePopupOnBlur()
+	if hiddenCount != 0 || !d.IsPopupPinned() {
+		t.Fatalf("expected pinned popup to stay open on blur (hiddenCount=%d, pinned=%v)", hiddenCount, d.IsPopupPinned())
+	}
+	if d.contextMenuOpen.Load() {
+		t.Fatal("expected contextMenuOpen reset on pinned popup blur")
+	}
+	if mockPlat.LastSelectedInputSourceID != "com.apple.inputmethod.SCIM.ITABC" {
+		t.Fatalf("expected external app input source ITABC restored when pinned popup loses focus, got %q",
+			mockPlat.LastSelectedInputSourceID)
+	}
+
+	// 3. 钉住期间打开随手记、快捷短语或偏好设置，剪贴板浮窗保持固定不消失
+	d.ShowScratchpadPopup()
+	d.ShowPhrasesPopup()
+	d.OpenSettings()
+	if hiddenCount != 0 || !d.IsPopupPinned() {
+		t.Fatalf("expected pinned popup preserved across sibling panels, hiddenCount=%d pinned=%v",
+			hiddenCount, d.IsPopupPinned())
+	}
+
+	// 4. 主动关闭（如 Esc 或全局快捷键 TogglePopup -> HidePopup）自动解除钉住，下次唤起恢复默认不固定
+	d.HidePopup()
+	popupVis = false
+	if hiddenCount != 1 || d.IsPopupPinned() {
+		t.Fatalf("expected explicit HidePopup() to emit popup:hidden once and reset IsPopupPinned=false, got hidden=%d pinned=%v",
+			hiddenCount, d.IsPopupPinned())
+	}
+
+	lastShownPinned = true
+	d.ShowPopup()
+	if lastShownPinned || d.IsPopupPinned() {
+		t.Fatalf("expected reopened popup to default back to unpinned, got shown=%v state=%v",
+			lastShownPinned, d.IsPopupPinned())
+	}
+}
+
 func TestDesktopApp_PostResetPermissionStartupRequestAndArgParsing(t *testing.T) {
 	if got := parseReopenSettingsRequestArg([]string{"--foo", "--reopen-settings-request=ScreenCapture"}); got != "ScreenCapture" {
 		t.Fatalf("expected ScreenCapture, got %q", got)

@@ -1620,6 +1620,7 @@ describe('QuickPreviewModal specialized types', () => {
       'input[placeholder="Type to Search..."]',
       '[data-testid="popup-phrases-btn"]',
       '[data-testid="popup-scratchpad-btn"]',
+      '[data-testid="popup-pin-btn"]',
       '[data-testid="popup-sync-status"]',
       '[data-testid="popup-reset-pos-btn"]',
     ]) {
@@ -1645,6 +1646,124 @@ describe('QuickPreviewModal specialized types', () => {
     await flushPromises()
     expect(api.resetPopupPosition).toHaveBeenCalledTimes(2)
     expect(wrapper.find('[data-testid="popup-reset-pos-btn"]').exists()).toBe(false)
+
+    wrapper.unmount()
+  })
+
+  it('supports Pin to top (default off) to keep clipboard open across app switches and live-compare newly copied items', async () => {
+    const liveItems: ClipItemSummary[] = sampleItems.map((i) => ({ ...i }))
+    const listeners = new Map<string, Set<(data: any) => void>>()
+    const emit = (name: string, payload?: any) => {
+      for (const cb of Array.from(listeners.get(name) ?? [])) {
+        cb(payload)
+      }
+    }
+
+    const api: BackendAPI = {
+      ...createMockAPI(liveItems),
+      listItems: vi.fn(async () => ({
+        items: liveItems.map((i) => ({ ...i })),
+        nextCursor: '',
+        hasMore: false,
+        totalCount: liveItems.length,
+      })),
+      getItemDetail: vi.fn(async (id: string) => {
+        const found = liveItems.find((i) => i.id === id)!
+        return { ...found, plainText: found.snippet + ' FULL', createdAt: found.lastCopiedAt }
+      }),
+      setPopupPinned: vi.fn(async () => {}),
+      onEvent: vi.fn((name: string, cb: (data: any) => void) => {
+        let set = listeners.get(name)
+        if (!set) {
+          set = new Set()
+          listeners.set(name, set)
+        }
+        set.add(cb)
+        return () => set!.delete(cb)
+      }),
+    }
+
+    const wrapper = mount(PopupView, { props: { api } })
+    await flushPromises()
+
+    // 1. 默认不是钉住状态（aria-pressed="false"）
+    const pinBtn = wrapper.find('[data-testid="popup-pin-btn"]')
+    expect(pinBtn.exists()).toBe(true)
+    expect(pinBtn.attributes('aria-pressed')).toBe('false')
+
+    // 2. 点击钉住按钮开启窗口固定置顶
+    await pinBtn.trigger('click')
+    await flushPromises()
+    expect(pinBtn.attributes('aria-pressed')).toBe('true')
+    expect(api.setPopupPinned).toHaveBeenCalledWith(true)
+
+    // 3. 钉住状态下右键菜单打开时切换到外部应用（触发 window blur）：右键菜单自动收起，钉住状态保持不变
+    const firstCard = wrapper.findAllComponents({ name: 'ClipCard' })[0]
+    await firstCard.find('.group').trigger('contextmenu', { clientX: 60, clientY: 90 })
+    expect(wrapper.find('[data-testid="popup-context-menu"]').exists()).toBe(true)
+
+    window.dispatchEvent(new Event('blur'))
+    await flushPromises()
+    expect(wrapper.find('[data-testid="popup-context-menu"]').exists()).toBe(false)
+    expect(pinBtn.attributes('aria-pressed')).toBe('true')
+
+    // 4. 用户在外部应用复制新内容做对比：列表实时刷新，新复制项与原条目同屏并列展示
+    liveItems.unshift({
+      id: 'item-compare-1',
+      primaryType: 'text',
+      snippet: 'newly copied text for comparison',
+      truncated: false,
+      charCount: 32,
+      byteSize: 32,
+      previewMeta: '{}',
+      sourceAppId: 'com.google.Chrome',
+      sourceAppName: 'Chrome',
+      isPinned: false,
+      collectionIds: [],
+      copyCount: 1,
+      lastCopiedAt: Date.now() + 1000,
+    })
+    emit('clip:changed', { reason: 'ingested', itemId: 'item-compare-1' })
+    await flushPromises()
+
+    const cardsAfterFirstCopy = wrapper.findAllComponents({ name: 'ClipCard' })
+    expect(cardsAfterFirstCopy.length).toBe(3)
+    expect(cardsAfterFirstCopy[0].text()).toContain('newly copied text for comparison')
+    expect(cardsAfterFirstCopy[1].text()).toContain('git@github.com:Sunshow/clipgear.git')
+
+    // 5. 用户选中第 2 条作为对比基准，再从外部复制一条：保持基准选中项不跳走，并弹出「↑ 有新复制 · 回到最新」提示
+    await cardsAfterFirstCopy[1].trigger('click')
+    liveItems.unshift({
+      id: 'item-compare-2',
+      primaryType: 'text',
+      snippet: 'second copied snippet',
+      truncated: false,
+      charCount: 21,
+      byteSize: 21,
+      previewMeta: '{}',
+      sourceAppId: 'com.apple.Terminal',
+      sourceAppName: 'Terminal',
+      isPinned: false,
+      collectionIds: [],
+      copyCount: 1,
+      lastCopiedAt: Date.now() + 2000,
+    })
+    emit('clip:changed', { reason: 'ingested', itemId: 'item-compare-2' })
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="popup-jump-latest-btn"]').exists()).toBe(true)
+
+    // 6. 再次点击可手动取消钉住；或从后端收起（Esc / 快捷键隐藏）时自动复位为未钉住
+    await pinBtn.trigger('click')
+    await flushPromises()
+    expect(pinBtn.attributes('aria-pressed')).toBe('false')
+    expect(api.setPopupPinned).toHaveBeenLastCalledWith(false)
+
+    await pinBtn.trigger('click')
+    expect(pinBtn.attributes('aria-pressed')).toBe('true')
+    emit('popup:hidden')
+    await flushPromises()
+    expect(pinBtn.attributes('aria-pressed')).toBe('false')
 
     wrapper.unmount()
   })

@@ -131,6 +131,7 @@ type DesktopApp struct {
 	contextMenuOpen              atomic.Bool
 	popupShown                   atomic.Bool
 	phrasesShown                 atomic.Bool
+	popupPinned                  atomic.Bool
 	popupMoving                  atomic.Bool
 	phrasesMoving                atomic.Bool
 	scratchpadPinned             atomic.Bool
@@ -859,6 +860,10 @@ func (d *DesktopApp) setupWindows() {
 		if d.shuttingDown.Load() || d.popupMoving.Load() || time.Now().UnixMilli() < d.suppressBlurUntil.Load() {
 			return
 		}
+		if d.popupPinned.Load() {
+			d.onPinnedPopupBlur()
+			return
+		}
 		d.hidePopupOnBlur()
 	})
 	d.popupWin.OnWindowEvent(events.Common.WindowDidMove, func(_ *application.WindowEvent) {
@@ -1192,7 +1197,9 @@ func (d *DesktopApp) setupTray(iconBytes []byte) {
 			if d.winInt != nil {
 				_ = d.winInt.CapturePreviousApp(model.AppBundleID)
 			}
-			d.HidePopup()
+			if !d.popupPinned.Load() {
+				d.HidePopup()
+			}
 			d.HidePhrasesPopup()
 			tray.OpenMenu()
 			return
@@ -1206,7 +1213,9 @@ func (d *DesktopApp) setupTray(iconBytes []byte) {
 		if d.cfgMgr != nil {
 			d.refreshTrayMenuLabelsForConfig(d.cfgMgr.Get())
 		}
-		d.HidePopup()
+		if !d.popupPinned.Load() {
+			d.HidePopup()
+		}
 		d.HidePhrasesPopup()
 		tray.OpenMenu()
 	})
@@ -2579,6 +2588,7 @@ func (d *DesktopApp) showPopupInternal(fromTrayClick bool) {
 	d.Emit("popup:shown", map[string]any{
 		"accessibilityTrusted": trusted,
 		"customPosition":       popupCustom,
+		"pinned":               d.popupPinned.Load(),
 	})
 }
 
@@ -2598,7 +2608,30 @@ func (d *DesktopApp) restorePopupInputSource() {
 	}
 }
 
+func (d *DesktopApp) SetPopupPinned(pinned bool) {
+	d.popupPinned.Store(pinned)
+}
+
+func (d *DesktopApp) IsPopupPinned() bool {
+	return d.popupPinned.Load()
+}
+
+func (d *DesktopApp) onPinnedPopupBlur() {
+	d.contextMenuOpen.Store(false)
+	d.finalizePopupDragAndFlush()
+	if !d.isPhrasesPopupVisible() {
+		d.restorePopupInputSource()
+	}
+	if d.winInt != nil {
+		_ = d.winInt.CapturePreviousApp(model.AppBundleID)
+	}
+}
+
 func (d *DesktopApp) hidePopupOnBlur() {
+	if d.popupPinned.Load() {
+		d.onPinnedPopupBlur()
+		return
+	}
 	d.lastBlurHideAt.Store(time.Now().UnixMilli())
 	d.contextMenuOpen.Store(false)
 	d.finalizePopupDragAndFlush()
@@ -2612,6 +2645,7 @@ func (d *DesktopApp) hidePopupOnBlur() {
 }
 
 func (d *DesktopApp) HidePopup() {
+	d.popupPinned.Store(false)
 	d.lastBlurHideAt.Store(0)
 	d.contextMenuOpen.Store(false)
 	d.finalizePopupDragAndFlush()
@@ -2637,7 +2671,7 @@ func (d *DesktopApp) TogglePhrasesPopup() {
 
 func (d *DesktopApp) ShowPhrasesPopup() {
 	alreadyVisible := d.isPhrasesPopupVisible()
-	if d.isPopupVisible() {
+	if d.isPopupVisible() && !d.popupPinned.Load() {
 		d.suppressBlurUntil.Store(time.Now().Add(200 * time.Millisecond).UnixMilli())
 		d.contextMenuOpen.Store(false)
 		d.finalizePopupDragAndFlush()
@@ -2646,6 +2680,13 @@ func (d *DesktopApp) ShowPhrasesPopup() {
 		}
 		d.restorePopupInputSource()
 		d.emitPopupHiddenIfShown()
+	} else if d.isPopupVisible() && d.popupPinned.Load() {
+		d.contextMenuOpen.Store(false)
+		d.finalizePopupDragAndFlush()
+		d.restorePopupInputSource()
+		if d.winInt != nil {
+			_ = d.winInt.CapturePreviousApp(model.AppBundleID)
+		}
 	} else if d.isScratchpadPopupVisible() && !d.scratchpadPinned.Load() {
 		d.suppressScratchpadBlurUntil.Store(time.Now().Add(200 * time.Millisecond).UnixMilli())
 		d.finalizeScratchpadDragAndFlush()
@@ -3398,7 +3439,7 @@ func (d *DesktopApp) ToggleScratchpadPopup() {
 
 func (d *DesktopApp) ShowScratchpadPopup() {
 	alreadyVisible := d.isScratchpadPopupVisible()
-	if d.isPopupVisible() {
+	if d.isPopupVisible() && !d.popupPinned.Load() {
 		d.suppressBlurUntil.Store(time.Now().Add(200 * time.Millisecond).UnixMilli())
 		d.contextMenuOpen.Store(false)
 		d.finalizePopupDragAndFlush()
@@ -3407,6 +3448,10 @@ func (d *DesktopApp) ShowScratchpadPopup() {
 		}
 		d.restorePopupInputSource()
 		d.emitPopupHiddenIfShown()
+	} else if d.isPopupVisible() && d.popupPinned.Load() {
+		d.contextMenuOpen.Store(false)
+		d.finalizePopupDragAndFlush()
+		d.restorePopupInputSource()
 	}
 	if d.isPhrasesPopupVisible() {
 		d.suppressPhrasesBlurUntil.Store(time.Now().Add(200 * time.Millisecond).UnixMilli())
@@ -3514,7 +3559,13 @@ func (d *DesktopApp) OpenSettingsTab(tab string) {
 
 	d.suppressBlurUntil.Store(time.Now().Add(300 * time.Millisecond).UnixMilli())
 	d.suppressPhrasesBlurUntil.Store(time.Now().Add(300 * time.Millisecond).UnixMilli())
-	d.HidePopup()
+	if !d.popupPinned.Load() {
+		d.HidePopup()
+	} else {
+		d.contextMenuOpen.Store(false)
+		d.finalizePopupDragAndFlush()
+		d.restorePopupInputSource()
+	}
 	d.HidePhrasesPopup()
 	if d.settingsWin != nil {
 		if firstShow {

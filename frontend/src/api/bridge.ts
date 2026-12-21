@@ -58,6 +58,7 @@ export interface BackendAPI {
   updateConfig(cfg: AppConfig): Promise<AppConfig>
   setPauseCapture(paused: boolean): Promise<AppConfig>
   hidePopup(): Promise<void>
+  setPopupPinned?(pinned: boolean): Promise<void>
   startPopupDrag?(): Promise<void>
   resetPopupPosition?(): Promise<void>
   openSettingsWindow(): Promise<void>
@@ -174,6 +175,7 @@ export const defaultBackendAPI: BackendAPI = {
   updateConfig: (cfg) => Call.ByName(BINDING_PREFIX + 'UpdateConfig', cfg),
   setPauseCapture: (paused) => Call.ByName(BINDING_PREFIX + 'SetPauseCapture', paused),
   hidePopup: () => Call.ByName(BINDING_PREFIX + 'HidePopup'),
+  setPopupPinned: (pinned) => Call.ByName(BINDING_PREFIX + 'SetPopupPinned', pinned),
   startPopupDrag: () => Call.ByName(BINDING_PREFIX + 'StartPopupDrag'),
   resetPopupPosition: () => Call.ByName(BINDING_PREFIX + 'ResetPopupPosition'),
   openSettingsWindow: () => Call.ByName(BINDING_PREFIX + 'OpenSettingsWindow'),
