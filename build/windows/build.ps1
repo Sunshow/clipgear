@@ -5,7 +5,7 @@ param(
     [ValidateSet("x64", "amd64", "arm64")]
     [string]$Arch = "x64",
 
-    [string]$Version = "0.8.4"
+    [string]$Version = "0.9.0"
 )
 
 $ErrorActionPreference = "Stop"

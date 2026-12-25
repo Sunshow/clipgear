@@ -1,5 +1,5 @@
 APP_NAME := ClipGear
-VERSION ?= 0.8.4
+VERSION ?= 0.9.0
 CLEAN_VERSION := $(patsubst v%,%,$(VERSION))
 UNAME_S := $(shell uname -s)
 HOST_ARCH := $(shell uname -m)
@@ -129,7 +129,7 @@ endif
 
 test: $(FRONTEND_STAMP)
 	pnpm --dir frontend test
-	node --test deploy/cloudflare/test/*.spec.ts
+	node --test deploy/cloudflare/test/worker.spec.ts
 	VITE_APP_VERSION="$(CLEAN_VERSION)" pnpm --dir frontend build
 	go test -count=1 ./...
 

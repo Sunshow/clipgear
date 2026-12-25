@@ -1,6 +1,6 @@
 {
   "name": "clipgear-cloudflare-worker",
-  "version": "1.0.0",
+  "version": "0.9.0",
   "private": true,
   "type": "module",
   "description": "Zero-knowledge forward-secure ClipGear sync server for Cloudflare Free Tier (Workers + D1 + Durable Objects Hibernation + R2 / D1 fallback)",

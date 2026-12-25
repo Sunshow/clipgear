@@ -2,7 +2,7 @@
 set -euo pipefail
 
 RAW_ARCH="${1:-}"
-RAW_VERSION="${2:-0.8.4}"
+RAW_VERSION="${2:-0.9.0}"
 ICON_PATH="${3:-}"
 
 if [[ -z "$RAW_ARCH" ]]; then
