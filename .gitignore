@@ -14,9 +14,12 @@ build/linux/*.pkg.tar.*
 *.syso
 *.exe
 
-# Frontend dependencies & build
+# Frontend & Cloudflare Worker dependencies / local state
 frontend/node_modules/
 frontend/dist/
+deploy/cloudflare/node_modules/
+deploy/cloudflare/.wrangler/
+deploy/cloudflare/.dev.vars
 *.tsbuildinfo
 
 # Local test/dev data

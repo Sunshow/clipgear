@@ -103,7 +103,7 @@ ClipGear 坚持**本地优先**。当你拥有多台电脑（例如公司 Mac + 
   <img src="docs/images/sync-and-privacy.png" alt="端到端加密云同步与密码软件隐私过滤设置" width="100%" />
 </p>
 
-- **真正的端到端加密**：登录账号密码与「同步主密码」完全独立。同步主密码只在你自己的设备上用于加解密，从不发送给服务器；所有剪贴板记录、图片、复制的文件、快捷短语与随手记均在本机加密后才上传，连服务器管理员也无法查看任何明文。
+- **真正的端到端加密与前向安全（Forward Secrecy）**：登录账号密码与「同步主密码」完全独立。同步主密码仅在初始化或新设备首次解锁时用于解封 X25519 身份密钥，日常同步仅在系统钥匙串保留当前代数的单向棘轮密钥（`ChainKey`）。删除敏感记录后系统将自动（也可在云同步设置中随时点击「轮换前向密钥」）单向推进密钥代数、仅重包云端存活记录的 78 字节密钥头（**零大图/大文件重传、免重输主密码**），并彻底擦除旧代数密钥与已删附件的随机 `BlobDEK`——即便日后设备钥匙串或云端密文泄露，过去已删除的历史密文也永久无法被回溯解密。
 - **跨设备剪贴板与文件实时接力**：其他设备刚刚复制的文字、图片或常用大小内的文件，几秒内即可自动同步到本机剪贴板，直接按下粘贴键就能接力使用。
 - **密码与隐私自动过滤**：默认自动忽略主流密码管理器复制的密码，支持按应用自由添加屏蔽黑名单，也支持在菜单栏/托盘一键暂停记录。
 - **贴心输入法联动与自动升级**：支持设置「每次唤起剪贴板面板时自动切回英文输入法」，方便直接按键操作与检索；内置版本检查，发现新版本可一键下载校验并平滑升级重启。
@@ -192,13 +192,47 @@ bind("ALT + SHIFT + S", hl.dsp.global("com.sunshow.clipgear:screenshot"), "ClipG
 
 <a id="sync"></a>
 
-## ☁️ 跨设备同步服务自建（可选）
+## ☁️ 跨设备同步服务自建（可选：支持 Cloudflare 免费版 & Docker 自托管）
 
-> **提示**：如果你只在一台电脑上使用 ClipGear，**完全不需要部署服务端**。只有当你希望在多台电脑之间加密同步剪贴板、文件、快捷短语和随手记时，才需要部署仓库自带的轻量同步服务。
+> **提示**：如果你只在一台电脑上使用 ClipGear，**完全不需要部署服务端**。只有当你希望在多台电脑之间加密同步剪贴板、文件、快捷短语和随手记时，可任选以下两种方式部署同步服务：
+> - **方案 A（零成本免服务器，推荐个人使用）**：直接部署到 **Cloudflare Free Tier**（Workers + D1 + Durable Objects WebSocket 休眠推送 + 可选 R2 10GB / 免绑卡纯 D1 自动回退），无需购买 VPS 与域名即可免费运行。
+> - **方案 B（VPS / 家用 NAS 自托管）**：使用仓库自带的 **Docker Compose** 一键启动（同时支持挂载 Cloudflare R2 免费 10GB 对象存储）。
 
-### 第一步：使用 Docker Compose 一键启动
+### 方案 A：零成本部署到 Cloudflare Free Tier（无需服务器）
 
-仓库已内置开箱即用的 [deploy/docker-compose.yml](deploy/docker-compose.yml)（仅包含数据库与同步服务两个轻量容器，加密图片与文件默认保存在本地目录，无需额外配置外部对象存储）：
+完整源码与配置位于 [`deploy/cloudflare/`](deploy/cloudflare/README.md)，100% 兼容桌面端同步与前向安全棘轮协议，且针对免费额度深度优化（WebSocket Hibernation 空闲连接 **0 计费**、棘轮轮换仅更新 78 字节头部**零正文读写**、未绑卡未开通 R2 时**自动回退至 D1 分块对象存储**）：
+
+```bash
+cd deploy/cloudflare
+npm install
+
+# 1. 登录 Cloudflare 并创建免费 D1 数据库（将输出的 database_id 填入 wrangler.toml）
+npx wrangler login
+npx wrangler d1 create clipgear-sync
+npx wrangler d1 migrations apply clipgear-sync --remote
+
+# 2.（可选）如已开通 R2 免费 10GB，可创建存储桶并取消 wrangler.toml 中 [[r2_buckets]] 的注释；
+#    若未绑卡未开通 R2，跳过本步即可自动使用纯 D1 分块存储图片与文件！
+# npx wrangler r2 bucket create clipgear-blobs
+
+# 3. 配置高强度 JWT 签名密钥与管理员运维令牌，然后一键发布
+npx wrangler secret put JWT_SECRET
+npx wrangler secret put ADMIN_TOKEN
+npx wrangler deploy
+
+# 4. 使用内置零依赖运维 CLI 生成注册邀请码
+CF_SYNC_URL="https://clipgear-sync.<你的子域名>.workers.dev" \
+CF_ADMIN_TOKEN="<你的ADMIN_TOKEN>" \
+  node scripts/admin.mjs invite create --max-uses 5 --expires-hours 168
+```
+
+> 详细的自定义域名、配额调整与日常运维命令请参阅 [`deploy/cloudflare/README.md`](deploy/cloudflare/README.md)。
+
+---
+
+### 方案 B：使用 Docker Compose 在 VPS / NAS 一键启动
+
+仓库同样内置开箱即用的 [deploy/docker-compose.yml](deploy/docker-compose.yml)（仅包含数据库与同步服务两个轻量容器，加密图片与文件默认保存在本地目录，也可直连 Cloudflare R2 免费存储桶）：
 
 ```bash
 # 1. 设置数据库密码与随机令牌密钥
@@ -244,9 +278,20 @@ docker compose -f deploy/docker-compose.yml exec clipgear-server \
   clipgear-server admin user disable --username alice --enable
 ```
 
-若希望将加密后的图片与文件存放在外部兼容 S3 的对象存储（如 Cloudflare R2、MinIO、RustFS、AWS S3），只需在启动前额外设置环境变量即可自动切换：
+若希望将加密后的图片与文件存放在 **Cloudflare R2（免费 10GB 存储、零出网流量费）**，只需在启动前设置以下环境变量即可原生对接（兼容仅授予单桶 Object Read & Write 最小权限的 R2 API Token）：
 
 ```bash
+export STORAGE_DRIVER="r2"
+export CF_ACCOUNT_ID="你的_Cloudflare_Account_ID"
+export R2_BUCKET="clipgear-blobs"
+export R2_ACCESS_KEY_ID="你的_R2_Access_Key_ID"
+export R2_SECRET_ACCESS_KEY="你的_R2_Secret_Access_Key"
+```
+
+或对接任意兼容 S3 的对象存储（如 MinIO、RustFS、AWS S3）：
+
+```bash
+export STORAGE_DRIVER="s3"
 export S3_ENDPOINT="https://s3.your-domain.com"
 export S3_PUBLIC_ENDPOINT="https://s3.your-domain.com"
 export S3_BUCKET="clipgear"

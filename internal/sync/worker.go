@@ -63,6 +63,7 @@ func (e *Engine) handleVaultEpochMismatch(gen uint64, newEpoch int, reason strin
 		e.mu.Unlock()
 		return
 	}
+	oldKR := e.keyRing
 	e.keyRing = nil
 	if newEpoch > e.vaultMeta.VaultEpoch {
 		e.vaultMeta.VaultEpoch = newEpoch
@@ -78,6 +79,9 @@ func (e *Engine) handleVaultEpochMismatch(gen uint64, newEpoch int, reason strin
 	e.wsCancel = nil
 	e.wsGen = 0
 	e.mu.Unlock()
+	if oldKR != nil {
+		oldKR.Destroy()
+	}
 
 	if wsCancel != nil {
 		wsCancel()
@@ -87,6 +91,9 @@ func (e *Engine) handleVaultEpochMismatch(gen uint64, newEpoch int, reason strin
 	if e.creds != nil && cfg.SyncUserID != "" && cfg.SyncServerURL != "" {
 		if sc, err := e.loadStoredCredential(cfg.SyncServerURL, cfg.SyncUserID); err == nil {
 			sc.VaultKeyBase64 = ""
+			sc.ChainKeyBase64 = ""
+			sc.KeyGen = 0
+			sc.VaultPubKeyBase64 = ""
 			if newEpoch > 0 {
 				sc.VaultEpoch = newEpoch
 			}
@@ -167,6 +174,172 @@ func (e *Engine) onWSVaultReset(gen uint64, newEpoch int) {
 	e.handleVaultEpochMismatch(gen, newEpoch, "cloud vault was reset on another device")
 }
 
+func (e *Engine) onWSVaultRatchet(gen uint64, vaultEpoch, newKeyGen int) {
+	sess := e.snapshotSession()
+	if sess.gen != gen || !sess.enabled || sess.keyRing == nil || !sess.keyRing.IsForwardSecure() {
+		return
+	}
+	if vaultEpoch > 0 && vaultEpoch != sess.vaultEpoch {
+		return
+	}
+	if newKeyGen <= sess.keyRing.KeyGen() {
+		return
+	}
+	e.pokeMu.Lock()
+	if newKeyGen > e.maxSeenRatchetGen {
+		e.maxSeenRatchetGen = newKeyGen
+	}
+	e.pokeMu.Unlock()
+
+	select {
+	case e.ratchetWakeCh <- struct{}{}:
+	default:
+	}
+}
+
+// advanceLocalRatchetTo 在已持有 cycleMu 的前提下将本机 KeyRing 单向推进至 targetKeyGen，
+// 先清理本机不再被存活记录引用的 BlobDEK，再原地擦除旧代数内存密钥并覆盖更新系统钥匙串与状态快照。
+func (e *Engine) advanceLocalRatchetTo(ctx context.Context, gen uint64, targetKeyGen int) error {
+	sess := e.snapshotSession()
+	if sess.gen != gen || sess.keyRing == nil || !sess.keyRing.IsForwardSecure() {
+		return nil
+	}
+	if targetKeyGen <= sess.keyRing.KeyGen() {
+		return nil
+	}
+	if err := e.store.PurgeUnreferencedBlobKeys(ctx, sess.vaultEpoch); err != nil {
+		return err
+	}
+	if err := e.store.SetSyncKeyGen(ctx, targetKeyGen, true); err != nil {
+		return err
+	}
+	if err := sess.keyRing.RatchetTo(targetKeyGen); err != nil {
+		return err
+	}
+	if sess.serverURL != "" && sess.userID != "" {
+		_ = e.saveKeyRingCredential(sess.serverURL, sess.userID, "", sess.keyRing, sess.vaultEpoch)
+	}
+
+	e.mu.Lock()
+	if e.gen == gen {
+		if targetKeyGen > e.vaultMeta.KeyGen {
+			e.vaultMeta.KeyGen = targetKeyGen
+		}
+	}
+	e.mu.Unlock()
+
+	e.emitStatusAsync()
+	return nil
+}
+
+// ratchetVaultOnce 在已持有 cycleMu 的前提下执行一次零载荷拷贝的前向安全棘轮演进：
+// 拉取云端全部存活实体的 78B DEK 头部并重包至下一代，原子提交后彻底擦除本机旧代数密钥与孤儿 BlobDEK。
+func (e *Engine) ratchetVaultOnce(ctx context.Context, sess sessionSnapshot) (retErr error) {
+	if sess.userID == "" {
+		return ErrNotAuthenticated
+	}
+	if sess.keyRing == nil || sess.vaultEpoch <= 0 {
+		return errors.New("sync vault is locked")
+	}
+	if !sess.keyRing.IsForwardSecure() {
+		return errors.New("current vault is legacy v1; reset vault to upgrade to forward-secure v2")
+	}
+
+	e.mu.Lock()
+	if e.gen != sess.gen {
+		e.mu.Unlock()
+		return context.Canceled
+	}
+	if e.cfgMgr.Get().SyncEnabled {
+		e.state = model.SyncStateSyncing
+	}
+	e.mu.Unlock()
+	e.emitStatusAsync()
+
+	defer func() {
+		if retErr == nil {
+			e.mu.Lock()
+			if e.gen == sess.gen && e.circuit == circuitNone {
+				if e.cfgMgr.Get().SyncEnabled {
+					e.state = model.SyncStateIdle
+					e.lastError = ""
+				} else {
+					e.state = model.SyncStateDisabled
+				}
+			}
+			e.mu.Unlock()
+			e.emitStatusAsync()
+		}
+	}()
+
+	for attempt := 0; attempt < 3; attempt++ {
+		if ctx.Err() != nil || e.currentGen() != sess.gen {
+			return context.Canceled
+		}
+		hdrResp, err := e.client.GetRatchetHeaders(ctx, sess.gen, sess.vaultEpoch)
+		if err != nil {
+			return err
+		}
+		if hdrResp.KeyGen > sess.keyRing.KeyGen() {
+			if advErr := e.advanceLocalRatchetTo(ctx, sess.gen, hdrResp.KeyGen); advErr != nil {
+				return advErr
+			}
+			sess = e.snapshotSession()
+		}
+
+		targetGen := hdrResp.KeyGen + 1
+		wrappedCK, err := sess.keyRing.PrepareRatchet(sess.userID, sess.vaultEpoch, targetGen)
+		if err != nil {
+			return err
+		}
+
+		updates := make([]syncproto.RatchetEntityUpdate, 0, len(hdrResp.Items))
+		for _, h := range hdrResp.Items {
+			newWrap, rwErr := sess.keyRing.RewrapEntityHeaderV2(
+				sess.userID,
+				sess.vaultEpoch,
+				h.EntityType,
+				h.EntityID,
+				h.DekWrap,
+				h.BodySHA256,
+				targetGen,
+			)
+			if rwErr != nil {
+				return rwErr
+			}
+			updates = append(updates, syncproto.RatchetEntityUpdate{
+				EntityType:  h.EntityType,
+				EntityID:    h.EntityID,
+				ExpectedSeq: h.ServerSeq,
+				NewDekWrap:  newWrap,
+			})
+		}
+
+		updatedMeta, rErr := e.client.RatchetVault(ctx, sess.gen, syncproto.RatchetVaultRequest{
+			VaultEpoch:      sess.vaultEpoch,
+			ExpectedKeyGen:  hdrResp.KeyGen,
+			NewKeyGen:       targetGen,
+			WrappedChainKey: wrappedCK,
+			Items:           updates,
+		})
+		if rErr == nil {
+			return e.advanceLocalRatchetTo(ctx, sess.gen, updatedMeta.KeyGen)
+		}
+		if staleGen, isStale := extractStaleKeyGen(rErr); isStale && staleGen > sess.keyRing.KeyGen() {
+			if advErr := e.advanceLocalRatchetTo(ctx, sess.gen, staleGen); advErr != nil {
+				return advErr
+			}
+			sess = e.snapshotSession()
+			continue
+		}
+		if isRatchetConflictError(rErr) {
+			continue
+		}
+		return rErr
+	}
+	return errors.New("vault ratchet conflicted repeatedly with concurrent writes")
+}
+
 func (e *Engine) isAutoSyncReady(sess sessionSnapshot) bool {
 	return sess.enabled &&
 		sess.userID != "" &&
@@ -176,7 +349,7 @@ func (e *Engine) isAutoSyncReady(sess sessionSnapshot) bool {
 		sess.circuit == circuitNone
 }
 
-func (e *Engine) runManualSyncDirect(ctx context.Context) error {
+func (e *Engine) runManualSyncDirect(ctx context.Context, rotateKeys bool) error {
 	e.mu.Lock()
 	if e.circuit == circuitQuotaExceeded {
 		e.circuit = circuitNone
@@ -192,8 +365,14 @@ func (e *Engine) runManualSyncDirect(ctx context.Context) error {
 	if sess.keyRing == nil || sess.vaultEpoch <= 0 {
 		return errors.New("sync vault is locked")
 	}
-	_, err := e.executeSyncCycle(ctx, sess, true, true)
-	return err
+	_, _, err := e.executeSyncCycle(ctx, sess, true, true)
+	if err != nil {
+		return err
+	}
+	if rotateKeys {
+		return e.ratchetVaultOnce(ctx, e.snapshotSession())
+	}
+	return nil
 }
 
 func stopTimer(t *time.Timer) {
@@ -219,11 +398,14 @@ func (e *Engine) runWorkerLoop(ctx context.Context) {
 		retryTimer      *time.Timer
 		retryCh         <-chan time.Time
 		retryAttempt    int
+		ratchetTimer    *time.Timer
+		ratchetCh       <-chan time.Time
 	)
 
 	defer func() {
 		stopTimer(debounceTimer)
 		stopTimer(retryTimer)
+		stopTimer(ratchetTimer)
 	}()
 
 	scheduleDebounce := func(delay time.Duration) {
@@ -262,6 +444,19 @@ func (e *Engine) runWorkerLoop(ctx context.Context) {
 		retryCh = nil
 	}
 
+	scheduleRatchet := func(d time.Duration) {
+		if d <= 0 || ratchetCh != nil {
+			return
+		}
+		ratchetTimer = time.NewTimer(d)
+		ratchetCh = ratchetTimer.C
+	}
+
+	clearRatchet := func() {
+		stopTimer(ratchetTimer)
+		ratchetCh = nil
+	}
+
 	runReadyCycle := func(forcePull, forcePush bool) error {
 		clearDebounce()
 
@@ -287,7 +482,7 @@ func (e *Engine) runWorkerLoop(ctx context.Context) {
 			}
 		}
 
-		hasDeferredThumb, cycleErr := e.executeSyncCycle(ctx, sess, doPull, doPush)
+		hasDeferredThumb, needsRatchet, cycleErr := e.executeSyncCycle(ctx, sess, doPull, doPush)
 		e.cycleMu.Unlock()
 
 		if cycleErr != nil {
@@ -314,6 +509,9 @@ func (e *Engine) runWorkerLoop(ctx context.Context) {
 		if hasDeferredThumb {
 			pendingPush = true
 			scheduleDebounce(pendingThumbRetryDelay)
+		}
+		if needsRatchet && e.autoRatchetDelay > 0 {
+			scheduleRatchet(e.autoRatchetDelay)
 		}
 
 		// 检查周期执行期间是否有更新的远端 poke 到达
@@ -348,6 +546,16 @@ func (e *Engine) runWorkerLoop(ctx context.Context) {
 			clearDebounce()
 			clearRetry()
 			retryAttempt = 0
+			wantRotate := false
+			for _, w := range waiters {
+				if w.rotateKeys {
+					wantRotate = true
+					break
+				}
+			}
+			if wantRotate {
+				clearRatchet()
+			}
 
 			// 手动「立即同步」允许尝试从配额超限或离线退避中恢复
 			e.mu.Lock()
@@ -370,11 +578,21 @@ func (e *Engine) runWorkerLoop(ctx context.Context) {
 			default:
 				pendingPull = false
 				pendingPush = false
-				var deferredThumb bool
-				deferredThumb, manualErr = e.executeSyncCycle(ctx, sess, true, true)
+				var deferredThumb, needsRatchet bool
+				deferredThumb, needsRatchet, manualErr = e.executeSyncCycle(ctx, sess, true, true)
+				if manualErr == nil && wantRotate {
+					manualErr = e.ratchetVaultOnce(ctx, e.snapshotSession())
+					if manualErr != nil {
+						e.classifyAndApplyCycleError(sess.gen, manualErr)
+					}
+					needsRatchet = false
+				}
 				if deferredThumb && manualErr == nil {
 					pendingPush = true
 					scheduleDebounce(pendingThumbRetryDelay)
+				}
+				if needsRatchet && manualErr == nil && e.autoRatchetDelay > 0 {
+					scheduleRatchet(e.autoRatchetDelay)
 				}
 			}
 			e.cycleMu.Unlock()
@@ -388,6 +606,7 @@ func (e *Engine) runWorkerLoop(ctx context.Context) {
 			if !cfg.SyncEnabled {
 				clearDebounce()
 				clearRetry()
+				clearRatchet()
 				e.stopWS()
 				e.blobTransfer.ClearPrefetchQueue()
 				e.mu.Lock()
@@ -470,6 +689,34 @@ func (e *Engine) runWorkerLoop(ctx context.Context) {
 			if e.isAutoSyncReady(e.snapshotSession()) {
 				_ = runReadyCycle(true, true)
 			}
+
+		case <-e.ratchetWakeCh:
+			e.cycleMu.Lock()
+			sess := e.snapshotSession()
+			e.pokeMu.Lock()
+			targetGen := e.maxSeenRatchetGen
+			e.pokeMu.Unlock()
+			if e.isAutoSyncReady(sess) && sess.keyRing.IsForwardSecure() && targetGen > sess.keyRing.KeyGen() {
+				_ = e.advanceLocalRatchetTo(ctx, sess.gen, targetGen)
+			}
+			e.cycleMu.Unlock()
+
+		case <-ratchetCh:
+			ratchetCh = nil
+			e.cycleMu.Lock()
+			sess := e.snapshotSession()
+			if e.isAutoSyncReady(sess) && sess.keyRing.IsForwardSecure() {
+				if cnt, _ := e.store.CountOutbox(ctx); cnt > 0 {
+					_, _, _ = e.executeSyncCycle(ctx, sess, true, true)
+					sess = e.snapshotSession()
+				}
+				if e.isAutoSyncReady(sess) && sess.keyRing.IsForwardSecure() {
+					if rErr := e.ratchetVaultOnce(ctx, sess); rErr != nil {
+						e.classifyAndApplyCycleError(sess.gen, rErr)
+					}
+				}
+			}
+			e.cycleMu.Unlock()
 		}
 	}
 }
@@ -485,11 +732,11 @@ func (e *Engine) executeSyncCycle(
 	sess sessionSnapshot,
 	doPull bool,
 	doPush bool,
-) (deferredThumb bool, err error) {
+) (deferredThumb bool, needsRatchet bool, err error) {
 	e.mu.Lock()
 	if e.gen != sess.gen {
 		e.mu.Unlock()
-		return false, context.Canceled
+		return false, false, context.Canceled
 	}
 	if e.cfgMgr.Get().SyncEnabled {
 		e.state = model.SyncStateSyncing
@@ -511,7 +758,7 @@ func (e *Engine) executeSyncCycle(
 		// 重新快照以拿到 runPull 更新后的最新 lastPulledSeq
 		sess = e.snapshotSession()
 		if sess.keyRing != nil && sess.circuit == circuitNone {
-			deferredThumb, cycleErr = e.runPush(ctx, sess)
+			deferredThumb, needsRatchet, cycleErr = e.runPush(ctx, sess)
 		}
 	}
 	if cycleErr == nil && !doPull && !doPush {
@@ -520,7 +767,13 @@ func (e *Engine) executeSyncCycle(
 
 	if cycleErr != nil {
 		e.classifyAndApplyCycleError(sess.gen, cycleErr)
-		return false, cycleErr
+		return false, false, cycleErr
+	}
+
+	if !needsRatchet && sess.keyRing != nil && sess.keyRing.IsForwardSecure() {
+		if b, bErr := e.store.GetSyncBinding(ctx); bErr == nil && b != nil && b.PendingFSRatchet {
+			needsRatchet = true
+		}
 	}
 
 	nowMs := time.Now().UnixMilli()
@@ -538,7 +791,7 @@ func (e *Engine) executeSyncCycle(
 	}
 	e.mu.Unlock()
 	e.emitStatusAsync()
-	return deferredThumb, nil
+	return deferredThumb, needsRatchet, nil
 }
 
 func (e *Engine) classifyAndApplyCycleError(gen uint64, err error) {
@@ -578,8 +831,9 @@ func (e *Engine) classifyAndApplyCycleError(gen uint64, err error) {
 	e.emitStatusAsync()
 }
 
-func decodeSyncEntities(sess sessionSnapshot, items []syncproto.SyncEntity) ([]store.RemoteDecodedEntity, error) {
+func decodeSyncEntities(sess sessionSnapshot, items []syncproto.SyncEntity) ([]store.RemoteDecodedEntity, int, error) {
 	out := make([]store.RemoteDecodedEntity, 0, len(items))
+	maxObservedGen := 0
 	for _, ent := range items {
 		dec := store.RemoteDecodedEntity{
 			ServerSeq:       ent.ServerSeq,
@@ -590,58 +844,63 @@ func decodeSyncEntities(sess sessionSnapshot, items []syncproto.SyncEntity) ([]s
 			OriginDeviceID:  ent.OriginDeviceID,
 		}
 		if ent.DeletedAt == nil {
+			if len(ent.Ciphertext) >= crypto.EntityHeaderLenV2 && ent.Ciphertext[0] == crypto.CipherVersionV2 {
+				if _, hdrGen, hErr := crypto.InspectEntityHeaderV2(ent.Ciphertext[:crypto.EntityHeaderLenV2]); hErr == nil && hdrGen > maxObservedGen {
+					maxObservedGen = hdrGen
+				}
+			}
 			plainJSON, err := sess.keyRing.OpenEntity(sess.userID, sess.vaultEpoch, ent.EntityType, ent.EntityID, ent.Ciphertext)
 			if err != nil {
-				return nil, fmt.Errorf("decrypt remote %s %s: %w", ent.EntityType, ent.EntityID, err)
+				return nil, 0, fmt.Errorf("decrypt remote %s %s: %w", ent.EntityType, ent.EntityID, err)
 			}
 			switch ent.EntityType {
 			case syncproto.EntityTypeClipItem:
 				var p syncproto.ClipItemPayload
 				if err := json.Unmarshal(plainJSON, &p); err != nil {
-					return nil, fmt.Errorf("unmarshal clip_item %s: %w", ent.EntityID, err)
+					return nil, 0, fmt.Errorf("unmarshal clip_item %s: %w", ent.EntityID, err)
 				}
 				dec.Clip = &p
 			case syncproto.EntityTypeCollection:
 				var p syncproto.CollectionPayload
 				if err := json.Unmarshal(plainJSON, &p); err != nil {
-					return nil, fmt.Errorf("unmarshal collection %s: %w", ent.EntityID, err)
+					return nil, 0, fmt.Errorf("unmarshal collection %s: %w", ent.EntityID, err)
 				}
 				dec.Col = &p
 			case syncproto.EntityTypeCollectionItem:
 				var p syncproto.CollectionItemPayload
 				if err := json.Unmarshal(plainJSON, &p); err != nil {
-					return nil, fmt.Errorf("unmarshal collection_item %s: %w", ent.EntityID, err)
+					return nil, 0, fmt.Errorf("unmarshal collection_item %s: %w", ent.EntityID, err)
 				}
 				dec.Link = &p
 			case syncproto.EntityTypePhraseGroup:
 				var p syncproto.PhraseGroupPayload
 				if err := json.Unmarshal(plainJSON, &p); err != nil {
-					return nil, fmt.Errorf("unmarshal phrase_group %s: %w", ent.EntityID, err)
+					return nil, 0, fmt.Errorf("unmarshal phrase_group %s: %w", ent.EntityID, err)
 				}
 				dec.PhraseGroup = &p
 			case syncproto.EntityTypePhraseSlot:
 				var p syncproto.PhraseSlotPayload
 				if err := json.Unmarshal(plainJSON, &p); err != nil {
-					return nil, fmt.Errorf("unmarshal phrase_slot %s: %w", ent.EntityID, err)
+					return nil, 0, fmt.Errorf("unmarshal phrase_slot %s: %w", ent.EntityID, err)
 				}
 				dec.PhraseSlot = &p
 			case syncproto.EntityTypeUserSettings:
 				var p syncproto.UserSettingsPayload
 				if err := json.Unmarshal(plainJSON, &p); err != nil {
-					return nil, fmt.Errorf("unmarshal user_settings %s: %w", ent.EntityID, err)
+					return nil, 0, fmt.Errorf("unmarshal user_settings %s: %w", ent.EntityID, err)
 				}
 				dec.Settings = &p
 			case syncproto.EntityTypeScratchNote:
 				var p syncproto.ScratchNotePayload
 				if err := json.Unmarshal(plainJSON, &p); err != nil {
-					return nil, fmt.Errorf("unmarshal scratch_note %s: %w", ent.EntityID, err)
+					return nil, 0, fmt.Errorf("unmarshal scratch_note %s: %w", ent.EntityID, err)
 				}
 				dec.ScratchNote = &p
 			}
 		}
 		out = append(out, dec)
 	}
-	return out, nil
+	return out, maxObservedGen, nil
 }
 
 func pickNewerRelay(a, b *store.RelayCandidate) *store.RelayCandidate {
@@ -685,9 +944,12 @@ func (e *Engine) replayPhrases(ctx context.Context, sess sessionSnapshot, after 
 		phrases := slices.DeleteFunc(page.Items, func(ent syncproto.SyncEntity) bool {
 			return ent.EntityType != syncproto.EntityTypePhraseGroup && ent.EntityType != syncproto.EntityTypePhraseSlot
 		})
-		decoded, err := decodeSyncEntities(sess, phrases)
+		decoded, obsGen, err := decodeSyncEntities(sess, phrases)
 		if err != nil {
 			return err
+		}
+		if obsGen > sess.keyRing.KeyGen() {
+			_ = e.advanceLocalRatchetTo(ctx, sess.gen, obsGen)
 		}
 		batch, err := e.store.ApplyRemoteBatch(ctx, store.RemoteBatchInput{
 			LocalDeviceID: sess.deviceID, VaultEpoch: sess.vaultEpoch, Entities: decoded,
@@ -735,6 +997,7 @@ func (e *Engine) runPull(ctx context.Context, sess sessionSnapshot) error {
 		allSyncedFileItem []string
 		bestRelay         *store.RelayCandidate
 		isSnapshot        bool
+		maxPulledKeyGen   int
 	)
 
 	for {
@@ -752,6 +1015,9 @@ func (e *Engine) runPull(ctx context.Context, sess sessionSnapshot) error {
 			return pullErr
 		}
 		e.updateQuotaMetrics(sess.gen, resp.UsedBytes, resp.QuotaBytes)
+		if resp.KeyGen > maxPulledKeyGen {
+			maxPulledKeyGen = resp.KeyGen
+		}
 
 		if resp.ResetRequired {
 			isSnapshot = true
@@ -779,9 +1045,12 @@ func (e *Engine) runPull(ctx context.Context, sess sessionSnapshot) error {
 		}
 
 		if len(resp.Items) > 0 {
-			decoded, decErr := decodeSyncEntities(sess, resp.Items)
+			decoded, obsGen, decErr := decodeSyncEntities(sess, resp.Items)
 			if decErr != nil {
 				return decErr
+			}
+			if obsGen > maxPulledKeyGen {
+				maxPulledKeyGen = obsGen
 			}
 			batchRes, applyErr := e.store.ApplyRemoteBatch(ctx, store.RemoteBatchInput{
 				LocalDeviceID: sess.deviceID,
@@ -826,6 +1095,14 @@ func (e *Engine) runPull(ctx context.Context, sess sessionSnapshot) error {
 		if !resp.HasMore {
 			break
 		}
+	}
+
+	if maxPulledKeyGen > sess.keyRing.KeyGen() {
+		if err := e.advanceLocalRatchetTo(ctx, sess.gen, maxPulledKeyGen); err != nil {
+			return err
+		}
+	} else if anyChanged && sess.keyRing.IsForwardSecure() && sess.keyRing.KeyGen() > 1 {
+		_ = e.store.PurgeUnreferencedBlobKeys(ctx, sess.vaultEpoch)
 	}
 
 	if anyChanged && e.events != nil {
@@ -887,6 +1164,9 @@ func (e *Engine) runSnapshotReconciliation(
 		if pullErr != nil {
 			return false, false, false, nil, nil, nil, nil, 0, pullErr
 		}
+		if pageResp.KeyGen > sess.keyRing.KeyGen() {
+			_ = e.advanceLocalRatchetTo(ctx, sess.gen, pageResp.KeyGen)
+		}
 
 		for _, ent := range pageResp.Items {
 			if ent.DeletedAt != nil {
@@ -909,9 +1189,12 @@ func (e *Engine) runSnapshotReconciliation(
 		}
 
 		if len(pageResp.Items) > 0 {
-			decoded, decErr := decodeSyncEntities(sess, pageResp.Items)
+			decoded, obsGen, decErr := decodeSyncEntities(sess, pageResp.Items)
 			if decErr != nil {
 				return false, false, false, nil, nil, nil, nil, 0, decErr
+			}
+			if obsGen > sess.keyRing.KeyGen() {
+				_ = e.advanceLocalRatchetTo(ctx, sess.gen, obsGen)
 			}
 			batchRes, applyErr := e.store.ApplyRemoteBatch(ctx, store.RemoteBatchInput{
 				LocalDeviceID: sess.deviceID,
@@ -1132,6 +1415,7 @@ func isPermanentMissingFormatBlobError(err error) bool {
 		errors.Is(err, blob.ErrInvalidHash) ||
 		errors.Is(err, blob.ErrBlobHashMismatch) ||
 		errors.Is(err, crypto.ErrDecryptionFailed) ||
+		errors.Is(err, crypto.ErrKeyGenExpired) ||
 		errors.Is(err, crypto.ErrBlobHashMismatch) ||
 		errors.Is(err, crypto.ErrCiphertextTooShort) ||
 		errors.Is(err, crypto.ErrUnsupportedVersion) {
@@ -1145,31 +1429,34 @@ func isPermanentMissingFormatBlobError(err error) bool {
 	return false
 }
 
-// runPush 读取本地 sync_outbox 候选，先去重上传关联加密 Blob，再批量推送实体（内联消解 conflicts 并对 ERR_MISSING_BLOB 单次自愈）。
-func (e *Engine) runPush(ctx context.Context, sess sessionSnapshot) (deferredThumb bool, err error) {
+// runPush 读取本地 sync_outbox 候选，先去重上传关联加密 Blob，再批量推送实体（内联消解 conflicts 并对 ERR_MISSING_BLOB / ERR_VAULT_KEY_GEN_STALE 自动收敛）。
+func (e *Engine) runPush(ctx context.Context, sess sessionSnapshot) (deferredThumb bool, needsRatchet bool, err error) {
 	seenPhraseConflicts := make(map[string]int64)
 	for {
 		if ctx.Err() != nil || e.currentGen() != sess.gen {
-			return false, context.Canceled
+			return false, false, context.Canceled
 		}
 
 		nowMs := time.Now().UnixMilli()
 		candidates, listErr := e.store.ListOutboxCandidates(ctx, syncproto.MaxPushBatchSize, nowMs)
 		if listErr != nil {
-			return false, listErr
+			return false, false, listErr
 		}
 		if len(candidates) == 0 {
 			remCount, _ := e.store.CountOutbox(ctx)
-			return remCount > 0, nil
+			return remCount > 0, needsRatchet, nil
 		}
 
 		pushItems := make([]syncproto.PushEntityItem, 0, len(candidates))
 		pushedCands := make([]store.OutboxCandidate, 0, len(candidates))
 		var uploadSpecs []blobUploadSpec
 		var allBatchBlobIDs []string
+		batchHasTombstone := false
+		isFS := sess.keyRing.IsForwardSecure()
 
 		for _, cand := range candidates {
 			if cand.DeletedAt != nil {
+				batchHasTombstone = true
 				pushItems = append(pushItems, syncproto.PushEntityItem{
 					EntityType:      cand.EntityType,
 					EntityID:        cand.EntityID,
@@ -1198,16 +1485,29 @@ func (e *Engine) runPush(ctx context.Context, sess sessionSnapshot) (deferredThu
 				if payload.ThumbPlainSHA != "" {
 					imgHash := extractClipImageBlobHash(&payload)
 					thumbPath := e.blobs.ThumbPath(imgHash)
-					thumbBlobID := sess.keyRing.DeriveBlobID(syncproto.BlobKindThumb, payload.ThumbPlainSHA)
+					var thumbBlobID string
+					var thumbBlobDEK []byte
+					if isFS {
+						tCred, tErr := e.store.GetOrCreateBlobCredential(ctx, sess.vaultEpoch, syncproto.BlobKindThumb, payload.ThumbPlainSHA)
+						if tErr != nil {
+							return false, false, tErr
+						}
+						thumbBlobID = tCred.BlobID
+						thumbBlobDEK = tCred.BlobDEK
+					} else {
+						thumbBlobID = sess.keyRing.DeriveBlobID(syncproto.BlobKindThumb, payload.ThumbPlainSHA)
+					}
 					unsyncedCheck, _ := e.store.FilterUnsyncedBlobs(ctx, sess.vaultEpoch, []string{thumbBlobID})
 					if len(unsyncedCheck) == 0 || fileExistsNonEmpty(thumbPath) {
 						payload.ThumbBlobID = thumbBlobID
+						payload.ThumbBlobDEK = thumbBlobDEK
 						blobIDs = append(blobIDs, thumbBlobID)
 						tPath := thumbPath
 						candSpecs = append(candSpecs, blobUploadSpec{
 							Kind:     syncproto.BlobKindThumb,
 							PlainSHA: payload.ThumbPlainSHA,
 							BlobID:   thumbBlobID,
+							BlobDEK:  thumbBlobDEK,
 							LoadPlain: func(_ context.Context) ([]byte, error) {
 								return os.ReadFile(tPath)
 							},
@@ -1215,6 +1515,7 @@ func (e *Engine) runPush(ctx context.Context, sess sessionSnapshot) (deferredThu
 					} else {
 						payload.ThumbPlainSHA = ""
 						payload.ThumbBlobID = ""
+						payload.ThumbBlobDEK = nil
 					}
 				}
 
@@ -1225,10 +1526,21 @@ func (e *Engine) runPush(ctx context.Context, sess sessionSnapshot) (deferredThu
 						validFormats = append(validFormats, f)
 						continue
 					}
-					remoteBlobID := sess.keyRing.DeriveBlobID(syncproto.BlobKindBlob, plainSHA)
+					var remoteBlobID string
+					var remoteBlobDEK []byte
+					if isFS {
+						bCred, bErr := e.store.GetOrCreateBlobCredential(ctx, sess.vaultEpoch, syncproto.BlobKindBlob, plainSHA)
+						if bErr != nil {
+							return false, false, bErr
+						}
+						remoteBlobID = bCred.BlobID
+						remoteBlobDEK = bCred.BlobDEK
+					} else {
+						remoteBlobID = sess.keyRing.DeriveBlobID(syncproto.BlobKindBlob, plainSHA)
+					}
 					unsyncedBlob, fErr := e.store.FilterUnsyncedBlobs(ctx, sess.vaultEpoch, []string{remoteBlobID})
 					if fErr != nil {
-						return false, fErr
+						return false, false, fErr
 					}
 					if len(unsyncedBlob) > 0 && !fileExistsNonEmpty(e.blobs.BlobPath(plainSHA)) {
 						// 本地未缓存该外部大对象（如 AutoPrefetchMaxMB=0 懒加载记录遭遇 ResetVault 清空云端旧对象），尝试按需拉取确认；
@@ -1237,11 +1549,12 @@ func (e *Engine) runPush(ctx context.Context, sess sessionSnapshot) (deferredThu
 							if isPermanentMissingFormatBlobError(ensErr) {
 								continue
 							}
-							return false, ensErr
+							return false, false, ensErr
 						}
 					}
 
 					f.RemoteBlobID = remoteBlobID
+					f.BlobDEK = remoteBlobDEK
 					validFormats = append(validFormats, f)
 					blobIDs = append(blobIDs, remoteBlobID)
 					shaCopy := plainSHA
@@ -1249,6 +1562,7 @@ func (e *Engine) runPush(ctx context.Context, sess sessionSnapshot) (deferredThu
 						Kind:     syncproto.BlobKindBlob,
 						PlainSHA: shaCopy,
 						BlobID:   remoteBlobID,
+						BlobDEK:  remoteBlobDEK,
 						LoadPlain: func(loadCtx context.Context) ([]byte, error) {
 							if b, gErr := e.blobs.GetBytes(shaCopy); gErr == nil {
 								return b, nil
@@ -1273,7 +1587,7 @@ func (e *Engine) runPush(ctx context.Context, sess sessionSnapshot) (deferredThu
 				if ((payload.PrimaryType == model.TypeImage || payload.PrimaryType == model.TypeFile) && !hasValidPayload) || (len(validFormats) == 0 && payload.PlainText == "") {
 					// 原图或全部格式已在本地与云端双端永久缺失，直接确认移除该陈旧出箱项（且不上传其孤儿缩略图），绝不毒化整批推送或空转刷接口。
 					if err := e.store.AckOutboxItem(ctx, cand.Seq, cand.EntityType, cand.EntityID); err != nil {
-						return false, err
+						return false, false, err
 					}
 					continue
 				}
@@ -1328,12 +1642,12 @@ func (e *Engine) runPush(ctx context.Context, sess sessionSnapshot) (deferredThu
 			}
 
 			if mErr != nil {
-				return false, mErr
+				return false, false, mErr
 			}
 
 			ciphertext, sealErr := sess.keyRing.SealEntity(sess.userID, sess.vaultEpoch, cand.EntityType, cand.EntityID, plainJSON)
 			if sealErr != nil {
-				return false, sealErr
+				return false, false, sealErr
 			}
 
 			uploadSpecs = append(uploadSpecs, candSpecs...)
@@ -1364,7 +1678,7 @@ func (e *Engine) runPush(ctx context.Context, sess sessionSnapshot) (deferredThu
 			}
 		}
 		if err := e.blobTransfer.EnsureBlobsUploaded(ctx, sess, uploadSpecs); err != nil {
-			return false, err
+			return false, false, err
 		}
 
 		pushResp, pushErr := e.client.PushEntities(ctx, sess.gen, syncproto.PushRequest{
@@ -1372,6 +1686,13 @@ func (e *Engine) runPush(ctx context.Context, sess sessionSnapshot) (deferredThu
 			Items:      pushItems,
 		})
 		if pushErr != nil {
+			if staleGen, isStale := extractStaleKeyGen(pushErr); isStale && isFS && staleGen > sess.keyRing.KeyGen() {
+				if advErr := e.advanceLocalRatchetTo(ctx, sess.gen, staleGen); advErr != nil {
+					return false, false, advErr
+				}
+				sess = e.snapshotSession()
+				continue
+			}
 			// 若服务端因孤儿回收清理了某未引用 sync_blobs 返回 400 ERR_MISSING_BLOB，清除本地 synced_blobs 缓存原地补传重试 1 次！
 			if missingIDs, isMissing := extractMissingBlobIDs(pushErr); isMissing {
 				toUnmark := missingIDs
@@ -1379,14 +1700,14 @@ func (e *Engine) runPush(ctx context.Context, sess sessionSnapshot) (deferredThu
 					toUnmark = allBatchBlobIDs
 				}
 				if err := e.store.UnmarkBlobsSynced(ctx, toUnmark); err != nil {
-					return false, err
+					return false, false, err
 				}
 				if reupErr := e.blobTransfer.EnsureBlobsUploaded(ctx, sess, uploadSpecs); reupErr != nil {
 					// 若重传阶段发现某懒加载对象在本地与远端均已永久不存在，进入下一轮循环自动剥离/确认该项，不阻断其余健康候选。
 					if isPermanentMissingFormatBlobError(reupErr) {
 						continue
 					}
-					return false, reupErr
+					return false, false, reupErr
 				}
 				pushResp, pushErr = e.client.PushEntities(ctx, sess.gen, syncproto.PushRequest{
 					VaultEpoch: sess.vaultEpoch,
@@ -1395,7 +1716,12 @@ func (e *Engine) runPush(ctx context.Context, sess sessionSnapshot) (deferredThu
 			}
 		}
 		if pushErr != nil {
-			return false, pushErr
+			return false, false, pushErr
+		}
+
+		if batchHasTombstone && isFS {
+			needsRatchet = true
+			_ = e.store.MarkPendingFSRatchet(ctx)
 		}
 
 		e.updateQuotaMetrics(sess.gen, pushResp.UsedBytes, pushResp.QuotaBytes)
@@ -1408,9 +1734,15 @@ func (e *Engine) runPush(ctx context.Context, sess sessionSnapshot) (deferredThu
 					seenPhraseConflicts[cf.EntityID] = cf.ServerSeq
 				}
 			}
-			decodedConflicts, decErr := decodeSyncEntities(sess, pushResp.Conflicts)
+			decodedConflicts, obsGen, decErr := decodeSyncEntities(sess, pushResp.Conflicts)
 			if decErr != nil {
-				return false, decErr
+				return false, false, decErr
+			}
+			if obsGen > sess.keyRing.KeyGen() {
+				if advErr := e.advanceLocalRatchetTo(ctx, sess.gen, obsGen); advErr != nil {
+					return false, false, advErr
+				}
+				sess = e.snapshotSession()
 			}
 			cfRes, applyErr := e.store.ApplyRemoteBatch(ctx, store.RemoteBatchInput{
 				LocalDeviceID: sess.deviceID,
@@ -1419,7 +1751,7 @@ func (e *Engine) runPush(ctx context.Context, sess sessionSnapshot) (deferredThu
 				Entities:      decodedConflicts,
 			})
 			if applyErr != nil {
-				return false, applyErr
+				return false, false, applyErr
 			}
 			if cfRes.Changed && e.events != nil {
 				e.events.Emit("clip:changed", map[string]any{
@@ -1442,7 +1774,7 @@ func (e *Engine) runPush(ctx context.Context, sess sessionSnapshot) (deferredThu
 			}
 			if len(cfRes.Thumbs) > 0 {
 				if err := e.blobTransfer.DownloadThumbnails(ctx, sess, cfRes.Thumbs); err != nil {
-					return false, err
+					return false, false, err
 				}
 			}
 			if len(cfRes.SyncedFileItemIDs) > 0 {
@@ -1458,7 +1790,7 @@ func (e *Engine) runPush(ctx context.Context, sess sessionSnapshot) (deferredThu
 				continue
 			}
 			if err := e.store.AckOutboxItem(ctx, cand.Seq, cand.EntityType, cand.EntityID); err != nil {
-				return false, err
+				return false, false, err
 			}
 		}
 
@@ -1481,5 +1813,5 @@ func (e *Engine) runPush(ctx context.Context, sess sessionSnapshot) (deferredThu
 	}
 
 	remCount, _ := e.store.CountOutbox(ctx)
-	return remCount > 0, nil
+	return remCount > 0, needsRatchet, nil
 }

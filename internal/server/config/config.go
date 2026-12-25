@@ -33,11 +33,24 @@ type StorageDriver string
 const (
 	StorageDriverLocal StorageDriver = "local"
 	StorageDriverS3    StorageDriver = "s3"
+	StorageDriverR2    StorageDriver = "r2"
 )
 
 // IsValid 校验存储驱动枚举是否合法。
 func (d StorageDriver) IsValid() bool {
-	return d == StorageDriverLocal || d == StorageDriverS3
+	return d == StorageDriverLocal || d == StorageDriverS3 || d == StorageDriverR2
+}
+
+// IsCloudflareR2Endpoint 判断端点是否为 Cloudflare R2 官方 S3 兼容域名。
+func IsCloudflareR2Endpoint(endpoint string) bool {
+	trimmed := strings.ToLower(strings.TrimSpace(endpoint))
+	trimmed = strings.TrimPrefix(trimmed, "https://")
+	trimmed = strings.TrimPrefix(trimmed, "http://")
+	trimmed = strings.TrimRight(trimmed, "/")
+	if idx := strings.IndexByte(trimmed, ':'); idx >= 0 {
+		trimmed = trimmed[:idx]
+	}
+	return strings.HasSuffix(trimmed, ".r2.cloudflarestorage.com")
 }
 
 const (
@@ -115,7 +128,7 @@ func (c *ServeConfig) Validate() error {
 		c.StorageDriver = driver
 	}
 	if !driver.IsValid() {
-		return fmt.Errorf("invalid STORAGE_DRIVER %q (expected local or s3)", driver)
+		return fmt.Errorf("invalid STORAGE_DRIVER %q (expected local, s3, or r2)", driver)
 	}
 
 	if driver == StorageDriverLocal {
@@ -182,6 +195,10 @@ func ParseServeConfig(getenv func(string) string) (*ServeConfig, error) {
 	}
 
 	s3Endpoint := strings.TrimSpace(getenv("S3_ENDPOINT"))
+	cfAccountID := strings.TrimSpace(getenv("CF_ACCOUNT_ID"))
+	if s3Endpoint == "" && cfAccountID != "" {
+		s3Endpoint = fmt.Sprintf("https://%s.r2.cloudflarestorage.com", cfAccountID)
+	}
 	s3PublicEndpoint := strings.TrimSpace(getenv("S3_PUBLIC_ENDPOINT"))
 	if s3PublicEndpoint == "" {
 		s3PublicEndpoint = s3Endpoint
@@ -192,12 +209,39 @@ func ParseServeConfig(getenv func(string) string) (*ServeConfig, error) {
 	switch rawDriver {
 	case "", "auto":
 		if s3Endpoint != "" {
-			driver = StorageDriverS3
+			if IsCloudflareR2Endpoint(s3Endpoint) {
+				driver = StorageDriverR2
+			} else {
+				driver = StorageDriverS3
+			}
 		} else {
 			driver = StorageDriverLocal
 		}
+	case "cf-r2", "cloudflare-r2":
+		driver = StorageDriverR2
 	default:
 		driver = StorageDriver(rawDriver)
+	}
+
+	s3Region := strings.TrimSpace(getenv("S3_REGION"))
+	if s3Region == "" {
+		if driver == StorageDriverR2 || IsCloudflareR2Endpoint(s3Endpoint) {
+			s3Region = "auto"
+		} else {
+			s3Region = DefaultS3Region
+		}
+	}
+	s3Bucket := envOrDefault(getenv, "S3_BUCKET", strings.TrimSpace(getenv("R2_BUCKET")))
+	if s3Bucket == "" {
+		s3Bucket = DefaultS3Bucket
+	}
+	s3AccessKey := strings.TrimSpace(getenv("S3_ACCESS_KEY"))
+	if s3AccessKey == "" {
+		s3AccessKey = strings.TrimSpace(getenv("R2_ACCESS_KEY_ID"))
+	}
+	s3SecretKey := getenv("S3_SECRET_KEY")
+	if s3SecretKey == "" {
+		s3SecretKey = getenv("R2_SECRET_ACCESS_KEY")
 	}
 
 	publicBaseURL := strings.TrimRight(strings.TrimSpace(getenv("PUBLIC_BASE_URL")), "/")
@@ -217,10 +261,10 @@ func ParseServeConfig(getenv func(string) string) (*ServeConfig, error) {
 		PublicBaseURL:          publicBaseURL,
 		S3Endpoint:             s3Endpoint,
 		S3PublicEndpoint:       s3PublicEndpoint,
-		S3Region:               envOrDefault(getenv, "S3_REGION", DefaultS3Region),
-		S3Bucket:               envOrDefault(getenv, "S3_BUCKET", DefaultS3Bucket),
-		S3AccessKey:            strings.TrimSpace(getenv("S3_ACCESS_KEY")),
-		S3SecretKey:            getenv("S3_SECRET_KEY"),
+		S3Region:               s3Region,
+		S3Bucket:               s3Bucket,
+		S3AccessKey:            s3AccessKey,
+		S3SecretKey:            s3SecretKey,
 		S3UseSSL:               useSSL,
 		S3PathStyle:            pathStyle,
 	}

@@ -287,6 +287,23 @@ func (h *Hub) BroadcastVaultReset(userID string, vaultEpoch int, excludeDeviceID
 	h.broadcastUser(userID, payload, excluded)
 }
 
+// BroadcastVaultRatchet 向该用户其他在线设备广播前向安全棘轮演进通知帧，驱动在线设备立即推进并擦除旧代数密钥。
+func (h *Hub) BroadcastVaultRatchet(userID string, vaultEpoch, keyGen int, excludeDeviceID ...string) {
+	excluded := ""
+	if len(excludeDeviceID) > 0 {
+		excluded = excludeDeviceID[0]
+	}
+	payload, err := json.Marshal(syncproto.WSControlFrame{
+		Type:       syncproto.WSFrameVaultRatchet,
+		VaultEpoch: vaultEpoch,
+		KeyGen:     keyGen,
+	})
+	if err != nil {
+		return
+	}
+	h.broadcastUser(userID, payload, excluded)
+}
+
 func (h *Hub) broadcastUser(userID string, payload []byte, excludeDeviceID string) {
 	h.mu.RLock()
 	userMap := h.users[userID]

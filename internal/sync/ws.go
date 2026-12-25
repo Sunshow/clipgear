@@ -244,6 +244,9 @@ func (e *Engine) readWSConn(wsCtx context.Context, gen uint64, conn *websocket.C
 			e.onWSVaultReset(gen, frame.VaultEpoch)
 			return true
 
+		case syncproto.WSFrameVaultRatchet:
+			e.onWSVaultRatchet(gen, frame.VaultEpoch, frame.KeyGen)
+
 		case syncproto.WSFrameDeviceRevoked:
 			_ = conn.CloseNow()
 			e.handleAuthExpired(gen, "device session has been revoked")

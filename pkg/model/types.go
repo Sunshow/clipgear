@@ -188,6 +188,8 @@ type SyncStatus struct {
 	Username           string    `json:"username"`
 	VaultInitialized   bool      `json:"vaultInitialized"`
 	VaultEpoch         int       `json:"vaultEpoch"`
+	ForwardSecrecy     bool      `json:"forwardSecrecy,omitempty"`
+	KeyGen             int       `json:"keyGen,omitempty"`
 	UsedBytes          int64     `json:"usedBytes"`
 	QuotaBytes         int64     `json:"quotaBytes"`
 	LastSyncAt         int64     `json:"lastSyncAt"`

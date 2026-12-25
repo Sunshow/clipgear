@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"clipgear/internal/server/auth"
+	"clipgear/pkg/crypto"
 	"clipgear/pkg/syncproto"
 )
 
@@ -63,13 +64,20 @@ CREATE TABLE IF NOT EXISTS user_devices (
 CREATE TABLE IF NOT EXISTS user_vaults (
     user_id           UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
     vault_epoch       INTEGER NOT NULL DEFAULT 1,
+    key_gen           INTEGER NOT NULL DEFAULT 0,
+    vault_pub_key     BYTEA DEFAULT NULL,
     vault_salt        BYTEA NOT NULL,
     kdf_time          INTEGER NOT NULL,
     kdf_memory_kb     INTEGER NOT NULL,
     kdf_threads       INTEGER NOT NULL,
     wrapped_vault_key BYTEA NOT NULL,
+    wrapped_chain_key BYTEA DEFAULT NULL,
     updated_at        BIGINT NOT NULL
 );
+
+ALTER TABLE user_vaults ADD COLUMN IF NOT EXISTS key_gen INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE user_vaults ADD COLUMN IF NOT EXISTS vault_pub_key BYTEA DEFAULT NULL;
+ALTER TABLE user_vaults ADD COLUMN IF NOT EXISTS wrapped_chain_key BYTEA DEFAULT NULL;
 
 CREATE TABLE IF NOT EXISTS sync_blobs (
     user_id      UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -92,6 +100,8 @@ CREATE TABLE IF NOT EXISTS sync_entities (
     entity_type       TEXT NOT NULL CHECK (entity_type IN ('clip_item', 'collection', 'collection_item', 'phrase_group', 'phrase_slot', 'user_settings', 'scratch_note')),
     entity_id         TEXT NOT NULL,
     vault_epoch       INTEGER NOT NULL,
+    dek_wrap          BYTEA DEFAULT NULL,
+    body_sha256       BYTEA DEFAULT NULL,
     ciphertext        BYTEA DEFAULT NULL,
     blob_ids          TEXT[] NOT NULL DEFAULT '{}',
     client_updated_at BIGINT NOT NULL,
@@ -100,6 +110,9 @@ CREATE TABLE IF NOT EXISTS sync_entities (
     server_seq        BIGINT NOT NULL,
     PRIMARY KEY (user_id, entity_type, entity_id)
 );
+
+ALTER TABLE sync_entities ADD COLUMN IF NOT EXISTS dek_wrap BYTEA DEFAULT NULL;
+ALTER TABLE sync_entities ADD COLUMN IF NOT EXISTS body_sha256 BYTEA DEFAULT NULL;
 
 DO $$
 DECLARE
@@ -843,12 +856,12 @@ func (r *PostgresRepo) GetVault(ctx context.Context, userID string) (syncproto.V
 	}
 
 	var meta syncproto.VaultMetadata
-	var salt, wrapped []byte
+	var pubKey, salt, wrapped, wrappedChain []byte
 	err := r.pool.QueryRow(ctx, `
-		SELECT v.vault_epoch, v.vault_salt, v.kdf_time, v.kdf_memory_kb, v.kdf_threads, v.wrapped_vault_key
+		SELECT v.vault_epoch, v.key_gen, v.vault_pub_key, v.vault_salt, v.kdf_time, v.kdf_memory_kb, v.kdf_threads, v.wrapped_vault_key, v.wrapped_chain_key
 		FROM user_vaults v
 		WHERE v.user_id = $1::uuid
-	`, uid).Scan(&meta.VaultEpoch, &salt, &meta.KDFTime, &meta.KDFMemoryKB, &meta.KDFThreads, &wrapped)
+	`, uid).Scan(&meta.VaultEpoch, &meta.KeyGen, &pubKey, &salt, &meta.KDFTime, &meta.KDFMemoryKB, &meta.KDFThreads, &wrapped, &wrappedChain)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			var userExists bool
@@ -864,8 +877,10 @@ func (r *PostgresRepo) GetVault(ctx context.Context, userID string) (syncproto.V
 	}
 
 	meta.Initialized = true
+	meta.VaultPubKey = bytes.Clone(pubKey)
 	meta.VaultSalt = bytes.Clone(salt)
 	meta.WrappedVaultKey = bytes.Clone(wrapped)
+	meta.WrappedChainKey = bytes.Clone(wrappedChain)
 	return meta, nil
 }
 
@@ -893,38 +908,70 @@ func (r *PostgresRepo) PutVault(ctx context.Context, userID string, req syncprot
 		return syncproto.VaultMetadata{}, fmt.Errorf("lock user for put vault: %w", err)
 	}
 
-	var currentEpoch int
-	err = tx.QueryRow(ctx, `SELECT vault_epoch FROM user_vaults WHERE user_id = $1::uuid`, uid).Scan(&currentEpoch)
+	var currentEpoch, existingKeyGen int
+	var existingPubKey, existingWrappedCK []byte
+	err = tx.QueryRow(ctx, `SELECT vault_epoch, key_gen, vault_pub_key, wrapped_chain_key FROM user_vaults WHERE user_id = $1::uuid`, uid).
+		Scan(&currentEpoch, &existingKeyGen, &existingPubKey, &existingWrappedCK)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return syncproto.VaultMetadata{}, fmt.Errorf("query current vault epoch: %w", err)
 	}
+
+	effectiveKeyGen := req.KeyGen
+	effectivePubKey := req.VaultPubKey
+	effectiveWrappedCK := req.WrappedChainKey
 
 	if errors.Is(err, pgx.ErrNoRows) {
 		if req.ExpectedEpoch != 0 {
 			return syncproto.VaultMetadata{}, ErrVaultEpochMismatch
 		}
+		if req.KeyGen > 1 {
+			return syncproto.VaultMetadata{}, fmt.Errorf("%w: initial vault keyGen must be 0 or 1", ErrInvalidInput)
+		}
+		if err := validateVaultWriteShape(effectiveKeyGen, effectivePubKey, req.WrappedVaultKey, effectiveWrappedCK); err != nil {
+			return syncproto.VaultMetadata{}, err
+		}
 		currentEpoch = 1
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO user_vaults (
-				user_id, vault_epoch, vault_salt, kdf_time, kdf_memory_kb, kdf_threads, wrapped_vault_key, updated_at
-			) VALUES ($1::uuid, 1, $2, $3, $4, $5, $6, $7)
-		`, uid, req.VaultSalt, req.KDFTime, req.KDFMemoryKB, req.KDFThreads, req.WrappedVaultKey, nowMs); err != nil {
+				user_id, vault_epoch, key_gen, vault_pub_key, vault_salt, kdf_time, kdf_memory_kb, kdf_threads,
+				wrapped_vault_key, wrapped_chain_key, updated_at
+			) VALUES ($1::uuid, 1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+		`, uid, effectiveKeyGen, effectivePubKey, req.VaultSalt, req.KDFTime, req.KDFMemoryKB, req.KDFThreads, req.WrappedVaultKey, effectiveWrappedCK, nowMs); err != nil {
 			return syncproto.VaultMetadata{}, fmt.Errorf("insert user vault: %w", err)
 		}
 	} else {
 		if req.ExpectedEpoch != currentEpoch {
 			return syncproto.VaultMetadata{}, ErrVaultEpochMismatch
 		}
+		if existingKeyGen > 0 {
+			if req.KeyGen != 0 && req.KeyGen != existingKeyGen {
+				return syncproto.VaultMetadata{}, &StaleKeyGenError{CurrentKeyGen: existingKeyGen}
+			}
+			if len(req.VaultPubKey) > 0 && !bytes.Equal(req.VaultPubKey, existingPubKey) {
+				return syncproto.VaultMetadata{}, fmt.Errorf("%w: vault public key cannot change without reset", ErrInvalidInput)
+			}
+			effectiveKeyGen = existingKeyGen
+			effectivePubKey = existingPubKey
+			if len(req.WrappedChainKey) == 0 {
+				effectiveWrappedCK = existingWrappedCK
+			}
+		}
+		if err := validateVaultWriteShape(effectiveKeyGen, effectivePubKey, req.WrappedVaultKey, effectiveWrappedCK); err != nil {
+			return syncproto.VaultMetadata{}, err
+		}
 		if _, err := tx.Exec(ctx, `
 			UPDATE user_vaults
-			SET vault_salt        = $2,
-			    kdf_time          = $3,
-			    kdf_memory_kb     = $4,
-			    kdf_threads       = $5,
-			    wrapped_vault_key = $6,
-			    updated_at        = $7
+			SET key_gen           = $2,
+			    vault_pub_key     = $3,
+			    vault_salt        = $4,
+			    kdf_time          = $5,
+			    kdf_memory_kb     = $6,
+			    kdf_threads       = $7,
+			    wrapped_vault_key = $8,
+			    wrapped_chain_key = $9,
+			    updated_at        = $10
 			WHERE user_id = $1::uuid
-		`, uid, req.VaultSalt, req.KDFTime, req.KDFMemoryKB, req.KDFThreads, req.WrappedVaultKey, nowMs); err != nil {
+		`, uid, effectiveKeyGen, effectivePubKey, req.VaultSalt, req.KDFTime, req.KDFMemoryKB, req.KDFThreads, req.WrappedVaultKey, effectiveWrappedCK, nowMs); err != nil {
 			return syncproto.VaultMetadata{}, fmt.Errorf("update user vault: %w", err)
 		}
 	}
@@ -936,11 +983,14 @@ func (r *PostgresRepo) PutVault(ctx context.Context, userID string, req syncprot
 	return syncproto.VaultMetadata{
 		Initialized:     true,
 		VaultEpoch:      currentEpoch,
+		KeyGen:          effectiveKeyGen,
+		VaultPubKey:     bytes.Clone(effectivePubKey),
 		VaultSalt:       bytes.Clone(req.VaultSalt),
 		KDFTime:         req.KDFTime,
 		KDFMemoryKB:     req.KDFMemoryKB,
 		KDFThreads:      req.KDFThreads,
 		WrappedVaultKey: bytes.Clone(req.WrappedVaultKey),
+		WrappedChainKey: bytes.Clone(effectiveWrappedCK),
 	}, nil
 }
 
@@ -951,6 +1001,12 @@ func (r *PostgresRepo) ResetVault(ctx context.Context, userID string, req syncpr
 	}
 	if len(req.VaultSalt) == 0 || len(req.WrappedVaultKey) == 0 || req.KDFTime <= 0 || req.KDFMemoryKB <= 0 || req.KDFThreads <= 0 {
 		return nil, fmt.Errorf("%w: invalid reset vault parameters", ErrInvalidInput)
+	}
+	if req.KeyGen > 1 {
+		return nil, fmt.Errorf("%w: reset vault initial keyGen must be 0 or 1", ErrInvalidInput)
+	}
+	if err := validateVaultWriteShape(req.KeyGen, req.VaultPubKey, req.WrappedVaultKey, req.WrappedChainKey); err != nil {
+		return nil, err
 	}
 	nowMs = resolveNowMs(nowMs)
 
@@ -1007,17 +1063,21 @@ func (r *PostgresRepo) ResetVault(ctx context.Context, userID string, req syncpr
 	}
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO user_vaults (
-			user_id, vault_epoch, vault_salt, kdf_time, kdf_memory_kb, kdf_threads, wrapped_vault_key, updated_at
-		) VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8)
+			user_id, vault_epoch, key_gen, vault_pub_key, vault_salt, kdf_time, kdf_memory_kb, kdf_threads,
+			wrapped_vault_key, wrapped_chain_key, updated_at
+		) VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 		ON CONFLICT (user_id) DO UPDATE SET
 			vault_epoch       = EXCLUDED.vault_epoch,
+			key_gen           = EXCLUDED.key_gen,
+			vault_pub_key     = EXCLUDED.vault_pub_key,
 			vault_salt        = EXCLUDED.vault_salt,
 			kdf_time          = EXCLUDED.kdf_time,
 			kdf_memory_kb     = EXCLUDED.kdf_memory_kb,
 			kdf_threads       = EXCLUDED.kdf_threads,
 			wrapped_vault_key = EXCLUDED.wrapped_vault_key,
+			wrapped_chain_key = EXCLUDED.wrapped_chain_key,
 			updated_at        = EXCLUDED.updated_at
-	`, uid, newEpoch, req.VaultSalt, req.KDFTime, req.KDFMemoryKB, req.KDFThreads, req.WrappedVaultKey, nowMs); err != nil {
+	`, uid, newEpoch, req.KeyGen, req.VaultPubKey, req.VaultSalt, req.KDFTime, req.KDFMemoryKB, req.KDFThreads, req.WrappedVaultKey, req.WrappedChainKey, nowMs); err != nil {
 		return nil, fmt.Errorf("upsert reset vault: %w", err)
 	}
 
@@ -1029,14 +1089,243 @@ func (r *PostgresRepo) ResetVault(ctx context.Context, userID string, req syncpr
 		Vault: syncproto.VaultMetadata{
 			Initialized:     true,
 			VaultEpoch:      newEpoch,
+			KeyGen:          req.KeyGen,
+			VaultPubKey:     bytes.Clone(req.VaultPubKey),
 			VaultSalt:       bytes.Clone(req.VaultSalt),
 			KDFTime:         req.KDFTime,
 			KDFMemoryKB:     req.KDFMemoryKB,
 			KDFThreads:      req.KDFThreads,
 			WrappedVaultKey: bytes.Clone(req.WrappedVaultKey),
+			WrappedChainKey: bytes.Clone(req.WrappedChainKey),
 		},
 		DeletedS3Keys: deletedS3Keys,
 	}, nil
+}
+
+func (r *PostgresRepo) GetRatchetHeaders(ctx context.Context, userID string, vaultEpoch int) (*syncproto.RatchetHeadersResponse, error) {
+	uid, ok := parseLookupUserID(userID)
+	if !ok {
+		return nil, ErrUserNotFound
+	}
+
+	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{
+		IsoLevel:   pgx.RepeatableRead,
+		AccessMode: pgx.ReadOnly,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("begin get ratchet headers tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var dbEpoch, dbKeyGen int
+	err = tx.QueryRow(ctx, `
+		SELECT COALESCE(v.vault_epoch, 0), COALESCE(v.key_gen, 0)
+		FROM users u
+		LEFT JOIN user_vaults v ON v.user_id = u.id
+		WHERE u.id = $1::uuid
+	`, uid).Scan(&dbEpoch, &dbKeyGen)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrUserNotFound
+		}
+		return nil, fmt.Errorf("query vault for ratchet headers: %w", err)
+	}
+	if dbEpoch == 0 || dbEpoch != vaultEpoch {
+		return nil, ErrVaultEpochMismatch
+	}
+	if dbKeyGen < 1 {
+		return nil, fmt.Errorf("%w: vault is not forward-secure v2", ErrInvalidInput)
+	}
+
+	rows, err := tx.Query(ctx, `
+		SELECT entity_type, entity_id, server_seq, dek_wrap, body_sha256
+		FROM sync_entities
+		WHERE user_id = $1::uuid AND deleted_at IS NULL
+		ORDER BY entity_type ASC, entity_id ASC
+	`, uid)
+	if err != nil {
+		return nil, fmt.Errorf("query ratchet entity headers: %w", err)
+	}
+	headers := make([]syncproto.RatchetEntityHeader, 0)
+	for rows.Next() {
+		var h syncproto.RatchetEntityHeader
+		var dekWrap, bodySHA []byte
+		if err := rows.Scan(&h.EntityType, &h.EntityID, &h.ServerSeq, &dekWrap, &bodySHA); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("scan ratchet entity header: %w", err)
+		}
+		if len(dekWrap) != crypto.EntityHeaderLenV2 || len(bodySHA) != 32 {
+			rows.Close()
+			return nil, fmt.Errorf("%w: missing v2 dek_wrap header on entity %s/%s", ErrInvalidInput, h.EntityType, h.EntityID)
+		}
+		h.DekWrap = bytes.Clone(dekWrap)
+		h.BodySHA256 = bytes.Clone(bodySHA)
+		headers = append(headers, h)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, fmt.Errorf("iterate ratchet entity headers: %w", err)
+	}
+	rows.Close()
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit get ratchet headers tx: %w", err)
+	}
+	return &syncproto.RatchetHeadersResponse{
+		VaultEpoch: dbEpoch,
+		KeyGen:     dbKeyGen,
+		Items:      headers,
+	}, nil
+}
+
+func (r *PostgresRepo) RatchetVault(ctx context.Context, userID string, req syncproto.RatchetVaultRequest, nowMs int64) (syncproto.VaultMetadata, error) {
+	uid, ok := parseLookupUserID(userID)
+	if !ok {
+		return syncproto.VaultMetadata{}, ErrUserNotFound
+	}
+	if req.ExpectedKeyGen < 1 || req.NewKeyGen != req.ExpectedKeyGen+1 {
+		return syncproto.VaultMetadata{}, fmt.Errorf("%w: newKeyGen must equal expectedKeyGen + 1", ErrInvalidInput)
+	}
+	if len(req.WrappedChainKey) != crypto.WrappedChainKeyLen || req.WrappedChainKey[0] != crypto.CipherVersionV2 {
+		return syncproto.VaultMetadata{}, fmt.Errorf("%w: invalid wrappedChainKey", ErrInvalidInput)
+	}
+	nowMs = resolveNowMs(nowMs)
+
+	seenUpd := make(map[entityKey]syncproto.RatchetEntityUpdate, len(req.Items))
+	for _, upd := range req.Items {
+		if !isValidEntityType(upd.EntityType) || strings.TrimSpace(upd.EntityID) == "" || upd.ExpectedSeq <= 0 {
+			return syncproto.VaultMetadata{}, fmt.Errorf("%w: invalid ratchet entity update", ErrInvalidInput)
+		}
+		if len(upd.NewDekWrap) != crypto.EntityHeaderLenV2 {
+			return syncproto.VaultMetadata{}, fmt.Errorf("%w: newDekWrap must be %d bytes", ErrInvalidInput, crypto.EntityHeaderLenV2)
+		}
+		_, hdrGen, err := crypto.InspectEntityHeaderV2(upd.NewDekWrap)
+		if err != nil || hdrGen != req.NewKeyGen {
+			return syncproto.VaultMetadata{}, fmt.Errorf("%w: newDekWrap keyGen mismatch", ErrInvalidInput)
+		}
+		ek := entityKey{entityType: upd.EntityType, entityID: upd.EntityID}
+		if _, dup := seenUpd[ek]; dup {
+			return syncproto.VaultMetadata{}, fmt.Errorf("%w: duplicate ratchet entity update", ErrInvalidInput)
+		}
+		seenUpd[ek] = upd
+	}
+
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return syncproto.VaultMetadata{}, fmt.Errorf("begin ratchet vault tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var lockedID string
+	if err := tx.QueryRow(ctx, `SELECT id::text FROM users WHERE id = $1::uuid FOR UPDATE`, uid).Scan(&lockedID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return syncproto.VaultMetadata{}, ErrUserNotFound
+		}
+		return syncproto.VaultMetadata{}, fmt.Errorf("lock user for ratchet vault: %w", err)
+	}
+
+	var meta syncproto.VaultMetadata
+	var pubKey, salt, wrappedVK []byte
+	err = tx.QueryRow(ctx, `
+		SELECT vault_epoch, key_gen, vault_pub_key, vault_salt, kdf_time, kdf_memory_kb, kdf_threads, wrapped_vault_key
+		FROM user_vaults
+		WHERE user_id = $1::uuid
+	`, uid).Scan(&meta.VaultEpoch, &meta.KeyGen, &pubKey, &salt, &meta.KDFTime, &meta.KDFMemoryKB, &meta.KDFThreads, &wrappedVK)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return syncproto.VaultMetadata{}, ErrVaultEpochMismatch
+		}
+		return syncproto.VaultMetadata{}, fmt.Errorf("load vault for ratchet: %w", err)
+	}
+	if meta.VaultEpoch != req.VaultEpoch {
+		return syncproto.VaultMetadata{}, ErrVaultEpochMismatch
+	}
+	if meta.KeyGen < 1 {
+		return syncproto.VaultMetadata{}, fmt.Errorf("%w: vault is not forward-secure v2", ErrInvalidInput)
+	}
+	if meta.KeyGen != req.ExpectedKeyGen {
+		return syncproto.VaultMetadata{}, &StaleKeyGenError{CurrentKeyGen: meta.KeyGen}
+	}
+
+	rows, err := tx.Query(ctx, `
+		SELECT entity_type, entity_id, server_seq, (dek_wrap IS NOT NULL)
+		FROM sync_entities
+		WHERE user_id = $1::uuid AND deleted_at IS NULL
+	`, uid)
+	if err != nil {
+		return syncproto.VaultMetadata{}, fmt.Errorf("query alive entities for ratchet: %w", err)
+	}
+	aliveCount := 0
+	for rows.Next() {
+		var et, eid string
+		var seq int64
+		var hasDek bool
+		if err := rows.Scan(&et, &eid, &seq, &hasDek); err != nil {
+			rows.Close()
+			return syncproto.VaultMetadata{}, fmt.Errorf("scan alive entity for ratchet: %w", err)
+		}
+		aliveCount++
+		upd, found := seenUpd[entityKey{entityType: et, entityID: eid}]
+		if !found || upd.ExpectedSeq != seq || !hasDek {
+			rows.Close()
+			return syncproto.VaultMetadata{}, ErrRatchetConflict
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return syncproto.VaultMetadata{}, fmt.Errorf("iterate alive entities for ratchet: %w", err)
+	}
+	rows.Close()
+
+	if aliveCount != len(seenUpd) {
+		return syncproto.VaultMetadata{}, ErrRatchetConflict
+	}
+
+	if len(req.Items) > 0 {
+		var batch pgx.Batch
+		for _, upd := range req.Items {
+			batch.Queue(`
+				UPDATE sync_entities
+				SET dek_wrap = $1
+				WHERE user_id = $2::uuid AND entity_type = $3 AND entity_id = $4 AND server_seq = $5 AND deleted_at IS NULL
+			`, upd.NewDekWrap, uid, upd.EntityType, upd.EntityID, upd.ExpectedSeq)
+		}
+		br := tx.SendBatch(ctx, &batch)
+		for i := 0; i < batch.Len(); i++ {
+			tag, execErr := br.Exec()
+			if execErr != nil {
+				_ = br.Close()
+				return syncproto.VaultMetadata{}, fmt.Errorf("exec ratchet header update: %w", execErr)
+			}
+			if tag.RowsAffected() != 1 {
+				_ = br.Close()
+				return syncproto.VaultMetadata{}, ErrRatchetConflict
+			}
+		}
+		if err := br.Close(); err != nil {
+			return syncproto.VaultMetadata{}, fmt.Errorf("close ratchet header batch: %w", err)
+		}
+	}
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE user_vaults
+		SET key_gen = $2, wrapped_chain_key = $3, updated_at = $4
+		WHERE user_id = $1::uuid
+	`, uid, req.NewKeyGen, req.WrappedChainKey, nowMs); err != nil {
+		return syncproto.VaultMetadata{}, fmt.Errorf("update ratcheted user_vaults: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return syncproto.VaultMetadata{}, fmt.Errorf("commit ratchet vault tx: %w", err)
+	}
+
+	meta.Initialized = true
+	meta.KeyGen = req.NewKeyGen
+	meta.VaultPubKey = bytes.Clone(pubKey)
+	meta.VaultSalt = bytes.Clone(salt)
+	meta.WrappedVaultKey = bytes.Clone(wrappedVK)
+	meta.WrappedChainKey = bytes.Clone(req.WrappedChainKey)
+	return meta, nil
 }
 
 func (r *PostgresRepo) PrepareBlobUploads(
@@ -1579,8 +1868,8 @@ func (r *PostgresRepo) PushEntities(
 		return nil, fmt.Errorf("lock user for push entities: %w", err)
 	}
 
-	var dbEpoch int
-	if err := tx.QueryRow(ctx, `SELECT vault_epoch FROM user_vaults WHERE user_id = $1::uuid`, uid).Scan(&dbEpoch); err != nil {
+	var dbEpoch, dbKeyGen int
+	if err := tx.QueryRow(ctx, `SELECT vault_epoch, key_gen FROM user_vaults WHERE user_id = $1::uuid`, uid).Scan(&dbEpoch, &dbKeyGen); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrVaultEpochMismatch
 		}
@@ -1588,6 +1877,17 @@ func (r *PostgresRepo) PushEntities(
 	}
 	if dbEpoch != vaultEpoch {
 		return nil, ErrVaultEpochMismatch
+	}
+	if dbKeyGen >= 1 {
+		for _, it := range items {
+			if it.DeletedAt != nil {
+				continue
+			}
+			_, _, _, itemGen, splitErr := crypto.SplitEntityEnvelopeV2(it.Ciphertext)
+			if splitErr != nil || itemGen != dbKeyGen {
+				return nil, &StaleKeyGenError{CurrentKeyGen: dbKeyGen}
+			}
+		}
 	}
 
 	if len(requiredBlobsMap) > 0 {
@@ -1639,7 +1939,7 @@ func (r *PostgresRepo) PushEntities(
 
 	existingMap := make(map[entityKey]*syncproto.SyncEntity, len(lookupTypes))
 	existRows, err := tx.Query(ctx, `
-		SELECT entity_type, entity_id, vault_epoch, ciphertext, blob_ids,
+		SELECT entity_type, entity_id, vault_epoch, dek_wrap, ciphertext, blob_ids,
 		       client_updated_at, deleted_at, origin_device_id, server_seq
 		FROM sync_entities
 		WHERE user_id = $1::uuid
@@ -1725,7 +2025,7 @@ func (r *PostgresRepo) PushEntities(
 		seqIdx++
 		maxSeq = seq
 
-		var cipherParam []byte
+		var dekWrapParam, bodySHA256Param, cipherParam, fullCipher []byte
 		dbBlobIDs := []string{}
 		var entityBlobIDs []string
 		var delCopy *int64
@@ -1734,7 +2034,18 @@ func (r *PostgresRepo) PushEntities(
 			delCopy = cloneInt64Ptr(it.DeletedAt)
 		} else {
 			if len(it.Ciphertext) > 0 {
-				cipherParam = bytes.Clone(it.Ciphertext)
+				fullCipher = bytes.Clone(it.Ciphertext)
+				if fullCipher[0] == crypto.CipherVersionV2 {
+					hdr, body, bodySHA, _, splitErr := crypto.SplitEntityEnvelopeV2(fullCipher)
+					if splitErr != nil {
+						return nil, fmt.Errorf("%w: %v", ErrInvalidInput, splitErr)
+					}
+					dekWrapParam = hdr
+					bodySHA256Param = bodySHA
+					cipherParam = body
+				} else {
+					cipherParam = fullCipher
+				}
 			}
 			deduped := dedupeNonEmptyStrings(it.BlobIDs)
 			dbBlobIDs = deduped
@@ -1745,24 +2056,26 @@ func (r *PostgresRepo) PushEntities(
 
 		batch.Queue(`
 			INSERT INTO sync_entities (
-				user_id, entity_type, entity_id, vault_epoch, ciphertext, blob_ids,
+				user_id, entity_type, entity_id, vault_epoch, dek_wrap, body_sha256, ciphertext, blob_ids,
 				client_updated_at, deleted_at, origin_device_id, server_seq
-			) VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+			) VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
 			ON CONFLICT (user_id, entity_type, entity_id) DO UPDATE SET
 				vault_epoch       = EXCLUDED.vault_epoch,
+				dek_wrap          = EXCLUDED.dek_wrap,
+				body_sha256       = EXCLUDED.body_sha256,
 				ciphertext        = EXCLUDED.ciphertext,
 				blob_ids          = EXCLUDED.blob_ids,
 				client_updated_at = EXCLUDED.client_updated_at,
 				deleted_at        = EXCLUDED.deleted_at,
 				origin_device_id  = EXCLUDED.origin_device_id,
 				server_seq        = EXCLUDED.server_seq
-		`, uid, it.EntityType, it.EntityID, vaultEpoch, cipherParam, dbBlobIDs, it.ClientUpdatedAt, delCopy, devID, seq)
+		`, uid, it.EntityType, it.EntityID, vaultEpoch, dekWrapParam, bodySHA256Param, cipherParam, dbBlobIDs, it.ClientUpdatedAt, delCopy, devID, seq)
 
 		existingMap[ek] = &syncproto.SyncEntity{
 			EntityType:      it.EntityType,
 			EntityID:        it.EntityID,
 			VaultEpoch:      vaultEpoch,
-			Ciphertext:      cipherParam,
+			Ciphertext:      fullCipher,
 			BlobIDs:         entityBlobIDs,
 			ClientUpdatedAt: it.ClientUpdatedAt,
 			DeletedAt:       delCopy,
@@ -1824,13 +2137,13 @@ func (r *PostgresRepo) PullChanges(
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	var quotaBytes, usedBytes int64
-	var dbEpoch int
+	var dbEpoch, dbKeyGen int
 	err = tx.QueryRow(ctx, `
-		SELECT u.quota_bytes, u.used_bytes, COALESCE(v.vault_epoch, 0)
+		SELECT u.quota_bytes, u.used_bytes, COALESCE(v.vault_epoch, 0), COALESCE(v.key_gen, 0)
 		FROM users u
 		LEFT JOIN user_vaults v ON v.user_id = u.id
 		WHERE u.id = $1::uuid
-	`, uid).Scan(&quotaBytes, &usedBytes, &dbEpoch)
+	`, uid).Scan(&quotaBytes, &usedBytes, &dbEpoch, &dbKeyGen)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrUserNotFound
@@ -1857,6 +2170,7 @@ func (r *PostgresRepo) PullChanges(
 			ResetRequired:  true,
 			MinRetainedSeq: minRetainedSeq,
 			HighSeq:        highSeq,
+			KeyGen:         dbKeyGen,
 			UsedBytes:      usedBytes,
 			QuotaBytes:     quotaBytes,
 		}, nil
@@ -1866,7 +2180,7 @@ func (r *PostgresRepo) PullChanges(
 		excludeDev = ""
 	}
 	rows, err := tx.Query(ctx, `
-		SELECT entity_type, entity_id, vault_epoch, ciphertext, blob_ids,
+		SELECT entity_type, entity_id, vault_epoch, dek_wrap, ciphertext, blob_ids,
 		       client_updated_at, deleted_at, origin_device_id, server_seq
 		FROM sync_entities
 		WHERE user_id = $1::uuid AND server_seq > $2 AND server_seq <= $3
@@ -1916,6 +2230,7 @@ func (r *PostgresRepo) PullChanges(
 		ResetRequired:  false,
 		MinRetainedSeq: minRetainedSeq,
 		HighSeq:        highSeq,
+		KeyGen:         dbKeyGen,
 		UsedBytes:      usedBytes,
 		QuotaBytes:     quotaBytes,
 	}, nil
@@ -1923,12 +2238,13 @@ func (r *PostgresRepo) PullChanges(
 
 func scanSyncEntityRow(rows pgx.Rows) (syncproto.SyncEntity, error) {
 	var ent syncproto.SyncEntity
-	var cipher []byte
+	var dekWrap, cipher []byte
 	var blobIDs []string
 	if err := rows.Scan(
 		&ent.EntityType,
 		&ent.EntityID,
 		&ent.VaultEpoch,
+		&dekWrap,
 		&cipher,
 		&blobIDs,
 		&ent.ClientUpdatedAt,
@@ -1938,7 +2254,12 @@ func scanSyncEntityRow(rows pgx.Rows) (syncproto.SyncEntity, error) {
 	); err != nil {
 		return syncproto.SyncEntity{}, fmt.Errorf("scan sync_entity: %w", err)
 	}
-	if len(cipher) > 0 {
+	if len(dekWrap) > 0 {
+		combined := make([]byte, 0, len(dekWrap)+len(cipher))
+		combined = append(combined, dekWrap...)
+		combined = append(combined, cipher...)
+		ent.Ciphertext = combined
+	} else if len(cipher) > 0 {
 		ent.Ciphertext = bytes.Clone(cipher)
 	}
 	if len(blobIDs) > 0 {

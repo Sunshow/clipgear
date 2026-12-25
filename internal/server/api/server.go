@@ -165,10 +165,12 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PATCH /api/v1/devices/{deviceId}", s.requireAuth(s.handleRenameDevice))
 	s.mux.HandleFunc("DELETE /api/v1/devices/{deviceId}", s.requireAuth(s.handleRevokeDevice))
 
-	// 零知识保险库接口
+	// 零知识保险库与前向安全棘轮接口
 	s.mux.HandleFunc("GET /api/v1/vault", s.requireAuth(s.handleGetVault))
 	s.mux.HandleFunc("PUT /api/v1/vault", s.requireAuth(s.handlePutVault))
 	s.mux.HandleFunc("POST /api/v1/vault/reset", s.requireAuth(s.handleResetVault))
+	s.mux.HandleFunc("GET /api/v1/vault/ratchet-headers", s.requireAuth(s.handleGetRatchetHeaders))
+	s.mux.HandleFunc("POST /api/v1/vault/ratchet", s.requireAuth(s.handleRatchetVault))
 
 	// 两阶段加密 Blob 接口
 	s.mux.HandleFunc("POST /api/v1/blobs/presign-upload", s.requireAuth(s.handlePresignUpload))
@@ -363,6 +365,9 @@ func extractBearerToken(r *http.Request) string {
 }
 
 func extractClientIP(r *http.Request) string {
+	if cfIP := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cfIP != "" {
+		return cfIP
+	}
 	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
 		first, _, _ := strings.Cut(xff, ",")
 		if ip := strings.TrimSpace(first); ip != "" {
@@ -408,4 +413,12 @@ func writeError(w http.ResponseWriter, status int, code, message string, missing
 		resp.MissingBlobIDs = missingBlobIDs
 	}
 	writeJSON(w, status, resp)
+}
+
+func writeStaleKeyGenError(w http.ResponseWriter, message string, currentKeyGen int) {
+	writeJSON(w, http.StatusConflict, syncproto.ErrorResponse{
+		Code:          syncproto.ErrCodeVaultKeyGenStale,
+		Message:       message,
+		CurrentKeyGen: currentKeyGen,
+	})
 }

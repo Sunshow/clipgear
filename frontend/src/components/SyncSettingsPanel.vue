@@ -740,6 +740,26 @@ async function onTriggerSyncNow() {
   }
 }
 
+async function onRotateSyncKeys() {
+  if (busy.value || !props.api.syncRotateKeys) return
+  busy.value = true
+  errorMsg.value = ''
+  try {
+    const nextStatus = await props.api.syncRotateKeys()
+    if (unmounted) return
+    ++statusSeq
+    applySyncStatus(nextStatus)
+    showNotice(`已完成前向安全密钥棘轮演进（当前代数 #${nextStatus.keyGen ?? 1}）`)
+  } catch (err) {
+    showError(err)
+    void refreshSyncStatus().catch(() => {})
+  } finally {
+    if (!unmounted) {
+      busy.value = false
+    }
+  }
+}
+
 async function onChangePassphrase() {
   if (busy.value) return
   if (!oldPass.value || !newPass.value) {
@@ -1603,22 +1623,45 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <!-- 修改端到端同步主密码 -->
-      <div class="p-3 rounded-xl border border-black/10 dark:border-white/10 space-y-2">
-        <div class="flex items-center justify-between">
+      <!-- 前向安全密钥棘轮与同步主密码 -->
+      <div class="p-3 rounded-xl border border-black/10 dark:border-white/10 space-y-2.5">
+        <div class="flex items-center justify-between gap-2">
           <div>
-            <div class="font-medium">端到端同步主密码（Epoch #{{ syncStatus.vaultEpoch }}）</div>
-            <div class="text-[11px] text-neutral-500">修改同步主密码仅重新包裹密钥信封，无需重传云端历史数据</div>
+            <div class="flex items-center gap-1.5 flex-wrap">
+              <span class="font-medium">端到端同步主密码（Epoch #{{ syncStatus.vaultEpoch }}）</span>
+              <span
+                v-if="syncStatus.forwardSecrecy"
+                data-testid="sync-fs-badge"
+                class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+              >
+                前向安全 · 代数 #{{ syncStatus.keyGen || 1 }}
+              </span>
+            </div>
+            <div class="text-[11px] text-neutral-500">
+              修改同步主密码仅重新包裹密钥信封，无需重传云端历史数据；删除敏感记录后轮换棘轮密钥可永久擦除旧代数解密能力
+            </div>
           </div>
-          <button
-            v-if="!showChangePass"
-            type="button"
-            data-testid="sync-change-pass-toggle"
-            class="px-3 py-1.5 rounded-lg bg-neutral-200 dark:bg-neutral-700"
-            @click="showChangePass = true"
-          >
-            修改同步主密码
-          </button>
+          <div class="flex items-center gap-1.5 shrink-0">
+            <button
+              v-if="syncStatus.forwardSecrecy && props.api.syncRotateKeys"
+              type="button"
+              data-testid="sync-rotate-keys-btn"
+              :disabled="busy || syncStatus.state === 'syncing'"
+              class="px-2.5 py-1.5 rounded-lg bg-emerald-600/15 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-600/25 disabled:opacity-50"
+              @click="onRotateSyncKeys"
+            >
+              轮换棘轮密钥
+            </button>
+            <button
+              v-if="!showChangePass"
+              type="button"
+              data-testid="sync-change-pass-toggle"
+              class="px-3 py-1.5 rounded-lg bg-neutral-200 dark:bg-neutral-700"
+              @click="showChangePass = true"
+            >
+              修改同步主密码
+            </button>
+          </div>
         </div>
 
         <form

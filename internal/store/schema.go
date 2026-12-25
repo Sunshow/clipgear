@@ -96,6 +96,18 @@ CREATE TABLE IF NOT EXISTS synced_blobs (
     synced_at   INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS sync_blob_keys (
+    vault_epoch INTEGER NOT NULL,
+    kind        TEXT NOT NULL,
+    plain_sha   TEXT NOT NULL,
+    blob_id     TEXT NOT NULL,
+    blob_dek    BLOB NOT NULL,
+    PRIMARY KEY (vault_epoch, kind, plain_sha)
+);
+
+CREATE INDEX IF NOT EXISTS idx_sync_blob_keys_blob_id
+    ON sync_blob_keys(vault_epoch, blob_id);
+
 CREATE TABLE IF NOT EXISTS sync_collection_links (
     collection_id    TEXT NOT NULL,
     item_id          TEXT NOT NULL,

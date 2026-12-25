@@ -959,6 +959,18 @@ func (m *mockSyncController) TriggerSyncNow(_ context.Context) (*model.SyncStatu
 	return m.statusCopy(), nil
 }
 
+func (m *mockSyncController) RotateSyncKeys(_ context.Context) (*model.SyncStatus, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.record("RotateSyncKeys")
+	if m.status.KeyGen <= 0 {
+		m.status.KeyGen = 1
+	}
+	m.status.KeyGen++
+	m.status.ForwardSecrecy = true
+	return m.statusCopy(), nil
+}
+
 func (m *mockSyncController) ListDevices(_ context.Context) ([]model.DeviceInfo, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

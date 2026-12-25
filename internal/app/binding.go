@@ -1146,6 +1146,14 @@ func (b *ClipGearBinding) TriggerSyncNow() (*model.SyncStatus, error) {
 	return ctrl.TriggerSyncNow(context.Background())
 }
 
+func (b *ClipGearBinding) SyncRotateKeys() (*model.SyncStatus, error) {
+	ctrl, err := b.requireSyncController()
+	if err != nil {
+		return nil, err
+	}
+	return ctrl.RotateSyncKeys(context.Background())
+}
+
 func (b *ClipGearBinding) ListSyncDevices() ([]model.DeviceInfo, error) {
 	ctrl, err := b.requireSyncController()
 	if err != nil {

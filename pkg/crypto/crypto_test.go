@@ -424,3 +424,276 @@ func TestKeyRing_ConcurrentRaceSafety(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestHybridX25519_EphemeralKEMAndTamperChecks(t *testing.T) {
+	priv, pub, err := crypto.GenerateX25519KeyPair()
+	if err != nil {
+		t.Fatalf("GenerateX25519KeyPair() error = %v", err)
+	}
+	if err := crypto.ValidateX25519PublicKey(pub); err != nil {
+		t.Fatalf("ValidateX25519PublicKey() error = %v", err)
+	}
+	// 全零低阶公钥必须拒绝
+	if err := crypto.ValidateX25519PublicKey(make([]byte, 32)); !errors.Is(err, crypto.ErrInvalidPublicKey) {
+		t.Fatalf("expected ErrInvalidPublicKey for all-zero point, got %v", err)
+	}
+
+	msg := []byte("ephemeral-hybrid-secret-payload")
+	aad := []byte("clipgear:test-aad:v2")
+
+	ct1, err := crypto.SealHybridX25519(pub, msg, aad)
+	if err != nil {
+		t.Fatalf("SealHybridX25519 #1 error = %v", err)
+	}
+	ct2, err := crypto.SealHybridX25519(pub, msg, aad)
+	if err != nil {
+		t.Fatalf("SealHybridX25519 #2 error = %v", err)
+	}
+	if bytes.Equal(ct1[1:33], ct2[1:33]) {
+		t.Fatal("expected distinct one-time ephemeral X25519 public keys across seals")
+	}
+
+	got1, err := crypto.OpenHybridX25519(priv, ct1, aad)
+	if err != nil || !bytes.Equal(got1, msg) {
+		t.Fatalf("OpenHybridX25519 #1 mismatch: err=%v, got=%q", err, got1)
+	}
+	got2, err := crypto.OpenHybridX25519(priv, ct2, aad)
+	if err != nil || !bytes.Equal(got2, msg) {
+		t.Fatalf("OpenHybridX25519 #2 mismatch: err=%v, got=%q", err, got2)
+	}
+
+	// 错误私钥、错误 AAD 与任意字节篡改均拒绝
+	wrongPriv, _, _ := crypto.GenerateX25519KeyPair()
+	if _, err := crypto.OpenHybridX25519(wrongPriv, ct1, aad); !errors.Is(err, crypto.ErrDecryptionFailed) {
+		t.Fatalf("expected ErrDecryptionFailed with wrong private key, got %v", err)
+	}
+	if _, err := crypto.OpenHybridX25519(priv, ct1, []byte("wrong-aad")); !errors.Is(err, crypto.ErrDecryptionFailed) {
+		t.Fatalf("expected ErrDecryptionFailed with wrong AAD, got %v", err)
+	}
+	for i := range ct1 {
+		tampered := bytes.Clone(ct1)
+		tampered[i] ^= 0x01
+		if _, err := crypto.OpenHybridX25519(priv, tampered, aad); err == nil {
+			t.Fatalf("expected OpenHybridX25519 to fail when byte %d/%d is tampered", i, len(ct1))
+		}
+	}
+}
+
+func TestForwardSecrecy_VaultRatchetHeaderRewrapAndKeyErasure(t *testing.T) {
+	const (
+		userID     = "550e8400-e29b-41d4-a716-446655440099"
+		vaultEpoch = 1
+		pass1      = "fs-master-passphrase-alpha"
+		pass2      = "fs-master-passphrase-beta"
+	)
+
+	salt, err := crypto.GenerateRandomBytes(crypto.VaultSaltLen)
+	if err != nil {
+		t.Fatalf("GenerateRandomBytes(salt) error = %v", err)
+	}
+
+	// 1. 初始化 v2 前向安全保险库（KeyGen = 1）
+	bundle, err := crypto.InitForwardSecureVault(pass1, salt, crypto.FastTestKDFParams, userID, vaultEpoch)
+	if err != nil {
+		t.Fatalf("InitForwardSecureVault() error = %v", err)
+	}
+	krA := bundle.KeyRing
+	if !krA.IsForwardSecure() || krA.KeyGen() != 1 {
+		t.Fatalf("expected forward-secure KeyRing at gen=1, got fs=%v gen=%d", krA.IsForwardSecure(), krA.KeyGen())
+	}
+	if len(bundle.WrappedIdentityKey) != crypto.WrappedVaultKeyLen || bundle.WrappedIdentityKey[0] != crypto.CipherVersionV2 {
+		t.Fatalf("unexpected WrappedIdentityKey header/len: len=%d ver=0x%02x", len(bundle.WrappedIdentityKey), bundle.WrappedIdentityKey[0])
+	}
+	if len(bundle.WrappedChainKey) != crypto.WrappedChainKeyLen || bundle.WrappedChainKey[0] != crypto.CipherVersionV2 {
+		t.Fatalf("unexpected WrappedChainKey header/len: len=%d ver=0x%02x", len(bundle.WrappedChainKey), bundle.WrappedChainKey[0])
+	}
+
+	// 2. 设备 B 凭主密码解锁同一代数 1
+	krB, err := crypto.UnlockForwardSecureVault(
+		bundle.WrappedIdentityKey,
+		bundle.WrappedChainKey,
+		bundle.VaultPubKey,
+		pass1,
+		salt,
+		crypto.FastTestKDFParams,
+		userID,
+		vaultEpoch,
+		1,
+	)
+	if err != nil {
+		t.Fatalf("UnlockForwardSecureVault(B, gen=1) error = %v", err)
+	}
+
+	// 3. 在代数 1 加密一条随后将被删除的敏感记录（含 v2 随机 DEK 大对象）与一条长期存活记录
+	deletedJSON := []byte(`{"id":"item-secret-gen1","plainText":"sk-live-ephemeral-secret-token"}`)
+	deletedCTGen1, err := krA.SealEntity(userID, vaultEpoch, "clip_item", "item-secret-gen1", deletedJSON)
+	if err != nil {
+		t.Fatalf("SealEntity(deleted, gen=1) error = %v", err)
+	}
+	rawSecretBlob := []byte("sensitive-screenshot-bytes-gen1")
+	secretBlobSHA := sha256.Sum256(rawSecretBlob)
+	secretBlobSHAHex := hex.EncodeToString(secretBlobSHA[:])
+	secretBlobID, secretBlobDEK, err := crypto.GenerateBlobCredentials()
+	if err != nil {
+		t.Fatalf("GenerateBlobCredentials() error = %v", err)
+	}
+	secretBlobCT, err := crypto.EncryptBlobWithDEK(secretBlobDEK, userID, vaultEpoch, crypto.BlobKindBlob, secretBlobSHAHex, secretBlobID, rawSecretBlob)
+	if err != nil {
+		t.Fatalf("EncryptBlobWithDEK() error = %v", err)
+	}
+	// 确认 v2 Blob 具备随机 Nonce（同明文同 DEK 重复加密密文亦不同）且往返校验正常
+	secretBlobCT2, err := crypto.EncryptBlobWithDEK(secretBlobDEK, userID, vaultEpoch, crypto.BlobKindBlob, secretBlobSHAHex, secretBlobID, rawSecretBlob)
+	if err != nil {
+		t.Fatalf("EncryptBlobWithDEK() #2 error = %v", err)
+	}
+	if bytes.Equal(secretBlobCT, secretBlobCT2) {
+		t.Fatal("expected non-deterministic v2 blob ciphertext with random 24B nonce")
+	}
+	decBlob, err := crypto.DecryptBlobWithDEK(secretBlobDEK, userID, vaultEpoch, crypto.BlobKindBlob, secretBlobSHAHex, secretBlobID, secretBlobCT)
+	if err != nil || !bytes.Equal(decBlob, rawSecretBlob) {
+		t.Fatalf("DecryptBlobWithDEK() mismatch: err=%v", err)
+	}
+
+	survivingJSON := []byte(fmt.Sprintf(`{"id":"item-alive","plainText":%q}`, strings.Repeat("PinnedNote-", 80)))
+	survivingCTGen1, err := krA.SealEntity(userID, vaultEpoch, "clip_item", "item-alive", survivingJSON)
+	if err != nil {
+		t.Fatalf("SealEntity(surviving, gen=1) error = %v", err)
+	}
+
+	// 设备 B 在代数 1 可正常解密两者
+	if pt, err := krB.OpenEntity(userID, vaultEpoch, "clip_item", "item-secret-gen1", deletedCTGen1); err != nil || !bytes.Equal(pt, deletedJSON) {
+		t.Fatalf("krB OpenEntity(gen=1) failed: %v", err)
+	}
+
+	// 4. 拆分存活记录的 78B DEK 头部与不可变 Body，执行免主密码的零载荷拷贝棘轮演进 (Gen 1 -> Gen 2 -> Gen 3)
+	hdr1, bodyAlive, bodySHA, gotGen, err := crypto.SplitEntityEnvelopeV2(survivingCTGen1)
+	if err != nil || gotGen != 1 || len(hdr1) != crypto.EntityHeaderLenV2 {
+		t.Fatalf("SplitEntityEnvelopeV2 failed: err=%v gen=%d hdrLen=%d", err, gotGen, len(hdr1))
+	}
+
+	// 演进至代数 2（无需输入 SyncPassphrase！）
+	wrappedChainGen2, err := krA.PrepareRatchet(userID, vaultEpoch, 2)
+	if err != nil {
+		t.Fatalf("PrepareRatchet(gen=2) error = %v", err)
+	}
+	hdr2, err := krA.RewrapEntityHeaderV2(userID, vaultEpoch, "clip_item", "item-alive", hdr1, bodySHA, 2)
+	if err != nil {
+		t.Fatalf("RewrapEntityHeaderV2(1->2) error = %v", err)
+	}
+	// 篡改 Body 哈希时必须拒绝重包
+	badSHA := bytes.Clone(bodySHA)
+	badSHA[0] ^= 0xff
+	if _, err := krA.RewrapEntityHeaderV2(userID, vaultEpoch, "clip_item", "item-alive", hdr1, badSHA, 2); err == nil {
+		t.Fatal("expected RewrapEntityHeaderV2 to reject mismatched bodySHA256")
+	}
+
+	if err := krA.RatchetTo(2); err != nil {
+		t.Fatalf("krA.RatchetTo(2) error = %v", err)
+	}
+	_ = wrappedChainGen2
+
+	// 再演进至代数 3
+	wrappedChainGen3, err := krA.PrepareRatchet(userID, vaultEpoch, 3)
+	if err != nil {
+		t.Fatalf("PrepareRatchet(gen=3) error = %v", err)
+	}
+	hdr3, err := krA.RewrapEntityHeaderV2(userID, vaultEpoch, "clip_item", "item-alive", hdr2, bodySHA, 3)
+	if err != nil {
+		t.Fatalf("RewrapEntityHeaderV2(2->3) error = %v", err)
+	}
+	if err := krA.RatchetTo(3); err != nil {
+		t.Fatalf("krA.RatchetTo(3) error = %v", err)
+	}
+	survivingCTGen3 := append(bytes.Clone(hdr3), bodyAlive...)
+
+	// 5. 核心前向安全验证 A：设备 A 擦除旧代数密钥后，任何 Gen 1 / Gen 2 历史密文均永久拒绝（返回 ErrKeyGenExpired）
+	if _, err := krA.OpenEntity(userID, vaultEpoch, "clip_item", "item-secret-gen1", deletedCTGen1); !errors.Is(err, crypto.ErrKeyGenExpired) {
+		t.Fatalf("expected ErrKeyGenExpired on deleted gen=1 ciphertext after ratchet to 3, got %v", err)
+	}
+	if _, err := krA.OpenEntity(userID, vaultEpoch, "clip_item", "item-alive", survivingCTGen1); !errors.Is(err, crypto.ErrKeyGenExpired) {
+		t.Fatalf("expected ErrKeyGenExpired on stale gen=1 header after ratchet to 3, got %v", err)
+	}
+	// 而重包头部后的存活记录（Body 未曾重加密！）在代数 3 完整可读
+	gotAliveA, err := krA.OpenEntity(userID, vaultEpoch, "clip_item", "item-alive", survivingCTGen3)
+	if err != nil || !bytes.Equal(gotAliveA, survivingJSON) {
+		t.Fatalf("krA OpenEntity(gen=3) failed: err=%v", err)
+	}
+
+	// 6. 离线唤醒的设备 B（仍持有 Gen 1 ChainKey）无需用户输入主密码即可单向追赶解密 Gen 3 密文，并在 RatchetTo(3) 后同步擦除历史密钥
+	gotAliveBBeforeErase, err := krB.OpenEntity(userID, vaultEpoch, "clip_item", "item-alive", survivingCTGen3)
+	if err != nil || !bytes.Equal(gotAliveBBeforeErase, survivingJSON) {
+		t.Fatalf("krB forward-derive OpenEntity(1->3) failed: err=%v", err)
+	}
+	if err := krB.RatchetTo(3); err != nil {
+		t.Fatalf("krB.RatchetTo(3) error = %v", err)
+	}
+	if _, err := krB.OpenEntity(userID, vaultEpoch, "clip_item", "item-secret-gen1", deletedCTGen1); !errors.Is(err, crypto.ErrKeyGenExpired) {
+		t.Fatalf("expected krB ErrKeyGenExpired on gen=1 ciphertext after RatchetTo(3), got %v", err)
+	}
+
+	// 7. 修改同步主密码（pass1 -> pass2），并模拟新设备 C（或攻击者在 T3 同时窃取最新主密码 + 最新服务端数据库 user_vaults）解锁代数 3
+	salt2, err := crypto.GenerateRandomBytes(crypto.VaultSaltLen)
+	if err != nil {
+		t.Fatalf("GenerateRandomBytes(salt2) error = %v", err)
+	}
+	rewrappedID, err := crypto.RewrapForwardSecureVaultPassphrase(
+		bundle.WrappedIdentityKey,
+		bundle.VaultPubKey,
+		pass1, salt, crypto.FastTestKDFParams,
+		pass2, salt2, crypto.FastTestKDFParams,
+		userID, vaultEpoch,
+	)
+	if err != nil {
+		t.Fatalf("RewrapForwardSecureVaultPassphrase() error = %v", err)
+	}
+	// 旧主密码必须失效
+	if _, err := crypto.UnlockForwardSecureVault(rewrappedID, wrappedChainGen3, bundle.VaultPubKey, pass1, salt2, crypto.FastTestKDFParams, userID, vaultEpoch, 3); err == nil {
+		t.Fatal("expected old passphrase to fail after RewrapForwardSecureVaultPassphrase")
+	}
+
+	krC, err := crypto.UnlockForwardSecureVault(
+		rewrappedID,
+		wrappedChainGen3,
+		bundle.VaultPubKey,
+		pass2,
+		salt2,
+		crypto.FastTestKDFParams,
+		userID,
+		vaultEpoch,
+		3,
+	)
+	if err != nil {
+		t.Fatalf("UnlockForwardSecureVault(Device C, gen=3) error = %v", err)
+	}
+	if krC.KeyGen() != 3 {
+		t.Fatalf("expected Device C KeyGen == 3, got %d", krC.KeyGen())
+	}
+	// 新设备 C 能正常读取所有存活记录，但即使拥有主密码也绝无可能回退解密代数 1 的历史密文！
+	gotAliveC, err := krC.OpenEntity(userID, vaultEpoch, "clip_item", "item-alive", survivingCTGen3)
+	if err != nil || !bytes.Equal(gotAliveC, survivingJSON) {
+		t.Fatalf("krC OpenEntity(gen=3) failed: err=%v", err)
+	}
+	if _, err := krC.OpenEntity(userID, vaultEpoch, "clip_item", "item-secret-gen1", deletedCTGen1); !errors.Is(err, crypto.ErrKeyGenExpired) {
+		t.Fatalf("expected Device C to reject gen=1 ciphertext with ErrKeyGenExpired, got %v", err)
+	}
+	// v2 前向安全 KeyRing 必须拒绝降级喂入 v1 密文
+	v1VK, _ := crypto.GenerateVaultKey()
+	v1KR, _ := crypto.NewKeyRing(v1VK)
+	v1CT, _ := v1KR.SealEntity(userID, vaultEpoch, "clip_item", "item-v1", []byte(`{"id":"item-v1"}`))
+	if _, err := krC.OpenEntity(userID, vaultEpoch, "clip_item", "item-v1", v1CT); !errors.Is(err, crypto.ErrUnsupportedVersion) {
+		t.Fatalf("expected v2 KeyRing to reject v1 downgrade ciphertext, got %v", err)
+	}
+
+	// 8. Destroy 后彻底擦除内存密钥并拒绝后续调用
+	ckSnap := krC.ChainKey()
+	if len(ckSnap) != 32 {
+		t.Fatalf("expected 32B ChainKey before Destroy, got %d", len(ckSnap))
+	}
+	krC.Destroy()
+	if krC.ChainKey() != nil {
+		t.Fatal("expected nil ChainKey after Destroy()")
+	}
+	if _, err := krC.SealEntity(userID, vaultEpoch, "clip_item", "x", []byte(`{}`)); !errors.Is(err, crypto.ErrKeyRingDestroyed) {
+		t.Fatalf("expected ErrKeyRingDestroyed after Destroy(), got %v", err)
+	}
+}

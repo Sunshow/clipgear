@@ -1,0 +1,22 @@
+{
+  "name": "clipgear-cloudflare-worker",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Zero-knowledge forward-secure ClipGear sync server for Cloudflare Free Tier (Workers + D1 + Durable Objects Hibernation + R2 / D1 fallback)",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "db:migrate:local": "wrangler d1 migrations apply clipgear-sync --local",
+    "db:migrate:remote": "wrangler d1 migrations apply clipgear-sync --remote",
+    "admin": "node ./scripts/admin.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.spec.ts"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20250214.0",
+    "@types/node": "^22.13.4",
+    "typescript": "^5.7.3",
+    "wrangler": "^3.109.2"
+  }
+}

@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -933,5 +934,193 @@ func TestServer_Blobs_HexValidation_SizeMismatchCleanup_MissingBlobPush_And_Poke
 	status, errResp = env.doJSON(http.MethodGet, "/healthz", "", nil, &health)
 	if status != http.StatusOK || errResp != nil || health["status"] != "ok" {
 		t.Fatalf("healthz failed: status=%d err=%+v body=%+v", status, errResp, health)
+	}
+}
+
+func TestServer_ForwardSecrecyRatchet_ZeroCopyHeaderRewrap_StaleGuard_And_WSBroadcast(t *testing.T) {
+	env := newAPITestEnv(t, config.RegistrationModeOpen)
+
+	var authA syncproto.AuthResponse
+	status, errResp := env.doJSON(http.MethodPost, "/api/v1/auth/register", "", syncproto.RegisterRequest{
+		Username:   "fs-alice",
+		Password:   "login-pass-123",
+		DeviceID:   "dev-a",
+		DeviceName: "MacBook A",
+		Platform:   "darwin",
+	}, &authA)
+	if status != http.StatusOK || errResp != nil {
+		t.Fatalf("register A failed: status=%d err=%+v", status, errResp)
+	}
+
+	var authB syncproto.AuthResponse
+	status, errResp = env.doJSON(http.MethodPost, "/api/v1/auth/login", "", syncproto.LoginRequest{
+		Username:   "fs-alice",
+		Password:   "login-pass-123",
+		DeviceID:   "dev-b",
+		DeviceName: "Desktop B",
+		Platform:   "linux",
+	}, &authB)
+	if status != http.StatusOK || errResp != nil {
+		t.Fatalf("login B failed: status=%d err=%+v", status, errResp)
+	}
+
+	wsConnB := env.dialWS(context.Background(), authB.AccessToken)
+	defer wsConnB.CloseNow()
+
+	// 1. Initialize v2 Forward-Secure Vault (KeyGen = 1)
+	salt, _ := crypto.GenerateRandomBytes(crypto.VaultSaltLen)
+	bundle, err := crypto.InitForwardSecureVault("sync-pass-v2", salt, crypto.FastTestKDFParams, authA.UserID, 1)
+	if err != nil {
+		t.Fatalf("InitForwardSecureVault: %v", err)
+	}
+	var vaultMeta syncproto.VaultMetadata
+	status, errResp = env.doJSON(http.MethodPut, "/api/v1/vault", authA.AccessToken, syncproto.PutVaultRequest{
+		ExpectedEpoch:   0,
+		KeyGen:          1,
+		VaultPubKey:     bundle.VaultPubKey,
+		VaultSalt:       salt,
+		KDFTime:         crypto.FastTestKDFParams.Time,
+		KDFMemoryKB:     crypto.FastTestKDFParams.MemoryKB,
+		KDFThreads:      crypto.FastTestKDFParams.Threads,
+		WrappedVaultKey: bundle.WrappedIdentityKey,
+		WrappedChainKey: bundle.WrappedChainKey,
+	}, &vaultMeta)
+	if status != http.StatusOK || errResp != nil || vaultMeta.KeyGen != 1 {
+		t.Fatalf("put v2 vault failed: status=%d err=%+v meta=%+v", status, errResp, vaultMeta)
+	}
+
+	// 2. Push two entities at KeyGen = 1, then soft-delete item-del
+	krA := bundle.KeyRing
+	ctAlive1, err := krA.SealEntity(authA.UserID, 1, syncproto.EntityTypeClipItem, "item-alive", []byte(`{"id":"item-alive","plainText":"keep"}`))
+	if err != nil {
+		t.Fatalf("SealEntity alive: %v", err)
+	}
+	ctDel1, err := krA.SealEntity(authA.UserID, 1, syncproto.EntityTypeClipItem, "item-del", []byte(`{"id":"item-del","plainText":"secret"}`))
+	if err != nil {
+		t.Fatalf("SealEntity del: %v", err)
+	}
+
+	var push1 syncproto.PushResponse
+	status, errResp = env.doJSON(http.MethodPost, "/api/v1/sync/push", authA.AccessToken, syncproto.PushRequest{
+		VaultEpoch: 1,
+		Items: []syncproto.PushEntityItem{
+			{EntityType: syncproto.EntityTypeClipItem, EntityID: "item-alive", Ciphertext: ctAlive1, ClientUpdatedAt: 1000},
+			{EntityType: syncproto.EntityTypeClipItem, EntityID: "item-del", Ciphertext: ctDel1, ClientUpdatedAt: 1001},
+		},
+	}, &push1)
+	if status != http.StatusOK || errResp != nil {
+		t.Fatalf("push gen=1 failed: status=%d err=%+v", status, errResp)
+	}
+	_ = readWSFrame(t, wsConnB, 2*time.Second)
+
+	delAt := int64(1500)
+	status, errResp = env.doJSON(http.MethodPost, "/api/v1/sync/push", authA.AccessToken, syncproto.PushRequest{
+		VaultEpoch: 1,
+		Items: []syncproto.PushEntityItem{
+			{EntityType: syncproto.EntityTypeClipItem, EntityID: "item-del", ClientUpdatedAt: 1500, DeletedAt: &delAt},
+		},
+	}, nil)
+	if status != http.StatusOK || errResp != nil {
+		t.Fatalf("push tombstone failed: status=%d err=%+v", status, errResp)
+	}
+	_ = readWSFrame(t, wsConnB, 2*time.Second)
+
+	// 3. Fetch 78B ratchet headers (only alive entities returned)
+	var hdrResp syncproto.RatchetHeadersResponse
+	status, errResp = env.doJSON(http.MethodGet, "/api/v1/vault/ratchet-headers?vault_epoch=1", authA.AccessToken, nil, &hdrResp)
+	if status != http.StatusOK || errResp != nil || hdrResp.KeyGen != 1 || len(hdrResp.Items) != 1 || hdrResp.Items[0].EntityID != "item-alive" {
+		t.Fatalf("get ratchet-headers failed: status=%d err=%+v resp=%+v", status, errResp, hdrResp)
+	}
+
+	// 4. Ratchet to KeyGen = 2 and verify WS vault_ratchet broadcast to Device B
+	wrappedCK2, err := krA.PrepareRatchet(authA.UserID, 1, 2)
+	if err != nil {
+		t.Fatalf("PrepareRatchet(2): %v", err)
+	}
+	newHdr2, err := krA.RewrapEntityHeaderV2(authA.UserID, 1, syncproto.EntityTypeClipItem, "item-alive", hdrResp.Items[0].DekWrap, hdrResp.Items[0].BodySHA256, 2)
+	if err != nil {
+		t.Fatalf("RewrapEntityHeaderV2: %v", err)
+	}
+
+	// Wrong expectedSeq must trigger 409 ERR_RATCHET_CONFLICT
+	status, errResp = env.doJSON(http.MethodPost, "/api/v1/vault/ratchet", authA.AccessToken, syncproto.RatchetVaultRequest{
+		VaultEpoch:      1,
+		ExpectedKeyGen:  1,
+		NewKeyGen:       2,
+		WrappedChainKey: wrappedCK2,
+		Items: []syncproto.RatchetEntityUpdate{
+			{EntityType: syncproto.EntityTypeClipItem, EntityID: "item-alive", ExpectedSeq: hdrResp.Items[0].ServerSeq + 99, NewDekWrap: newHdr2},
+		},
+	}, nil)
+	if status != http.StatusConflict || errResp == nil || errResp.Code != syncproto.ErrCodeRatchetConflict {
+		t.Fatalf("expected 409 ERR_RATCHET_CONFLICT, got status=%d err=%+v", status, errResp)
+	}
+
+	var ratchetedMeta syncproto.VaultMetadata
+	status, errResp = env.doJSON(http.MethodPost, "/api/v1/vault/ratchet", authA.AccessToken, syncproto.RatchetVaultRequest{
+		VaultEpoch:      1,
+		ExpectedKeyGen:  1,
+		NewKeyGen:       2,
+		WrappedChainKey: wrappedCK2,
+		Items: []syncproto.RatchetEntityUpdate{
+			{EntityType: syncproto.EntityTypeClipItem, EntityID: "item-alive", ExpectedSeq: hdrResp.Items[0].ServerSeq, NewDekWrap: newHdr2},
+		},
+	}, &ratchetedMeta)
+	if status != http.StatusOK || errResp != nil || ratchetedMeta.KeyGen != 2 {
+		t.Fatalf("ratchet vault failed: status=%d err=%+v meta=%+v", status, errResp, ratchetedMeta)
+	}
+
+	ratchetFrame := readWSFrame(t, wsConnB, 2*time.Second)
+	if ratchetFrame.Type != syncproto.WSFrameVaultRatchet || ratchetFrame.VaultEpoch != 1 || ratchetFrame.KeyGen != 2 {
+		t.Fatalf("unexpected WS ratchet frame: %+v", ratchetFrame)
+	}
+
+	// 5. Pushing stale KeyGen=1 ciphertext after server advanced to KeyGen=2 must return 409 ERR_VAULT_KEY_GEN_STALE with CurrentKeyGen=2
+	staleCT, _ := krA.SealEntity(authA.UserID, 1, syncproto.EntityTypeClipItem, "item-stale", []byte(`{"id":"item-stale"}`))
+	status, errResp = env.doJSON(http.MethodPost, "/api/v1/sync/push", authB.AccessToken, syncproto.PushRequest{
+		VaultEpoch: 1,
+		Items: []syncproto.PushEntityItem{
+			{EntityType: syncproto.EntityTypeClipItem, EntityID: "item-stale", Ciphertext: staleCT, ClientUpdatedAt: 2000},
+		},
+	}, nil)
+	if status != http.StatusConflict || errResp == nil || errResp.Code != syncproto.ErrCodeVaultKeyGenStale || errResp.CurrentKeyGen != 2 {
+		t.Fatalf("expected 409 ERR_VAULT_KEY_GEN_STALE (currentKeyGen=2), got status=%d err=%+v", status, errResp)
+	}
+
+	// 6. New Device C unlocks at KeyGen=2 directly and decrypts item-alive without ever having KeyGen=1
+	krC, err := crypto.UnlockForwardSecureVault(
+		ratchetedMeta.WrappedVaultKey,
+		ratchetedMeta.WrappedChainKey,
+		ratchetedMeta.VaultPubKey,
+		"sync-pass-v2",
+		ratchetedMeta.VaultSalt,
+		crypto.FastTestKDFParams,
+		authA.UserID,
+		1,
+		ratchetedMeta.KeyGen,
+	)
+	if err != nil {
+		t.Fatalf("UnlockForwardSecureVault(Device C): %v", err)
+	}
+	var pullC syncproto.PullResponse
+	status, errResp = env.doJSON(http.MethodGet, "/api/v1/sync/changes?vault_epoch=1&after_seq=0&limit=50", authB.AccessToken, nil, &pullC)
+	if status != http.StatusOK || errResp != nil {
+		t.Fatalf("pullC failed: status=%d err=%+v", status, errResp)
+	}
+	foundAlive := false
+	for _, ent := range pullC.Items {
+		if ent.EntityID == "item-alive" {
+			foundAlive = true
+			plain, openErr := krC.OpenEntity(authA.UserID, 1, ent.EntityType, ent.EntityID, ent.Ciphertext)
+			if openErr != nil || !strings.Contains(string(plain), `"keep"`) {
+				t.Fatalf("krC failed to decrypt rewrapped item-alive: err=%v plain=%q", openErr, plain)
+			}
+		}
+	}
+	if !foundAlive {
+		t.Fatal("expected item-alive in pullC response")
+	}
+	if _, err := krC.OpenEntity(authA.UserID, 1, syncproto.EntityTypeClipItem, "item-del", ctDel1); !errors.Is(err, crypto.ErrKeyGenExpired) {
+		t.Fatalf("expected captured gen=1 deleted item ciphertext to be undecryptable (ErrKeyGenExpired), got %v", err)
 	}
 }

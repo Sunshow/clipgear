@@ -129,6 +129,7 @@ endif
 
 test: $(FRONTEND_STAMP)
 	pnpm --dir frontend test
+	node --test deploy/cloudflare/test/*.spec.ts
 	VITE_APP_VERSION="$(CLEAN_VERSION)" pnpm --dir frontend build
 	go test -count=1 ./...
 

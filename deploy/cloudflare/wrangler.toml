@@ -1,0 +1,43 @@
+name = "clipgear-sync"
+main = "src/index.ts"
+compatibility_date = "2025-02-14"
+workers_dev = true
+
+# Cloudflare Free Tier 配置说明：
+# 1. Workers Free: 100,000 次请求/天（WebSocket Hibernation 空闲连接 0 计费）
+# 2. D1 Free: 5 GB 存储，5,000,000 行读取/天，100,000 行写入/天
+# 3. Durable Objects (SQLite): Free 计划原生支持，承载每用户实时 WebSocket 广播中心
+# 4. R2 Free (可选): 10 GB 免费对象存储、零出网流量费；若未绑定信用卡未开通 R2，保持下方 [[r2_buckets]] 注释状态即可自动无感回退至 D1 分块加密对象存储！
+
+[vars]
+REGISTRATION_MODE = "invite_code"     # 可选: "invite_code" | "open" | "closed"
+DEFAULT_USER_QUOTA_MB = "1024"        # 默认单用户云端配额 (MB)
+MAX_SINGLE_BLOB_MB = "32"             # 单对象最大密文体积 (MB)
+TOMBSTONE_RETENTION_DAYS = "60"       # 软删除墓碑保留天数
+
+# 请先运行 `npx wrangler d1 create clipgear-sync` 并将输出的 database_id 填入下方：
+[[d1_databases]]
+binding = "DB"
+database_name = "clipgear-sync"
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations"
+
+# Cloudflare Free Tier 要求 Durable Objects 使用 new_sqlite_classes (SQLite 存储后端)
+[durable_objects]
+bindings = [
+  { name = "USER_HUB", class_name = "UserSyncHub" }
+]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["UserSyncHub"]
+
+# 【可选】如已开通 Cloudflare R2 Free Tier (10GB 免费)，取消下方注释并运行 `npx wrangler r2 bucket create clipgear-blobs`；
+# 如未开通 R2，保持注释即可自动使用内置的 D1 分块存储 (512 KiB/块) 存储图片与文件密文！
+# [[r2_buckets]]
+# binding = "BLOBS"
+# bucket_name = "clipgear-blobs"
+
+# 每 6 小时自动执行孤儿加密 Blob 空间归还、超时上传清理与超期墓碑回收
+[triggers]
+crons = ["0 */6 * * *"]

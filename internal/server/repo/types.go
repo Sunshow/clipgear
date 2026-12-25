@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 
 	"clipgear/internal/server/auth"
+	"clipgear/pkg/crypto"
 	"clipgear/pkg/syncproto"
 )
 
@@ -28,9 +29,24 @@ var (
 	ErrDeviceRevoked       = errors.New("device is revoked")
 	ErrInvalidRefreshToken = errors.New("invalid or expired refresh token")
 	ErrVaultEpochMismatch  = errors.New("vault epoch mismatch")
+	ErrVaultKeyGenStale    = errors.New("vault ratchet key generation is stale")
+	ErrRatchetConflict     = errors.New("vault ratchet entity snapshot conflict")
 	ErrQuotaExceeded       = errors.New("storage quota exceeded")
 	ErrMissingBlob         = errors.New("referenced blob missing or not ready")
 )
+
+// StaleKeyGenError 携带服务端当前活跃棘轮代数，并通过 Unwrap 兼容 errors.Is(err, ErrVaultKeyGenStale)。
+type StaleKeyGenError struct {
+	CurrentKeyGen int
+}
+
+func (e *StaleKeyGenError) Error() string {
+	return fmt.Sprintf("%s (current keyGen=%d)", ErrVaultKeyGenStale.Error(), e.CurrentKeyGen)
+}
+
+func (e *StaleKeyGenError) Unwrap() error {
+	return ErrVaultKeyGenStale
+}
 
 // MissingBlobsError 携带缺失或未就绪的 blob_id 列表，并通过 Unwrap 兼容 errors.Is(err, ErrMissingBlob)。
 type MissingBlobsError struct {
@@ -206,6 +222,7 @@ type PullResult struct {
 	ResetRequired  bool
 	MinRetainedSeq int64
 	HighSeq        int64
+	KeyGen         int
 	UsedBytes      int64
 	QuotaBytes     int64
 }
@@ -222,6 +239,7 @@ func (r *PullResult) ToProto() syncproto.PullResponse {
 		ResetRequired:  r.ResetRequired,
 		MinRetainedSeq: r.MinRetainedSeq,
 		HighSeq:        r.HighSeq,
+		KeyGen:         r.KeyGen,
 		UsedBytes:      r.UsedBytes,
 		QuotaBytes:     r.QuotaBytes,
 	}
@@ -273,10 +291,12 @@ type Repository interface {
 	RevokeDevice(ctx context.Context, userID, deviceID string, nowMs int64) error
 	GetDeviceAuthStatus(ctx context.Context, userID, deviceID string) (auth.DeviceStatus, error)
 
-	// 零知识保险库元数据
+	// 零知识保险库元数据与前向安全棘轮演进
 	GetVault(ctx context.Context, userID string) (syncproto.VaultMetadata, error)
 	PutVault(ctx context.Context, userID string, req syncproto.PutVaultRequest, nowMs int64) (syncproto.VaultMetadata, error)
 	ResetVault(ctx context.Context, userID string, req syncproto.ResetVaultRequest, nowMs int64) (*ResetVaultResult, error)
+	GetRatchetHeaders(ctx context.Context, userID string, vaultEpoch int) (*syncproto.RatchetHeadersResponse, error)
+	RatchetVault(ctx context.Context, userID string, req syncproto.RatchetVaultRequest, nowMs int64) (syncproto.VaultMetadata, error)
 
 	// 两阶段加密 Blob 生命周期与配额管理
 	PrepareBlobUploads(ctx context.Context, userID string, vaultEpoch int, items []syncproto.PresignUploadItem, nowMs int64) (*PrepareBlobsResult, error)
@@ -481,9 +501,36 @@ func cloneDevice(d Device) Device {
 }
 
 func cloneVaultMetadata(v syncproto.VaultMetadata) syncproto.VaultMetadata {
+	v.VaultPubKey = bytes.Clone(v.VaultPubKey)
 	v.VaultSalt = bytes.Clone(v.VaultSalt)
 	v.WrappedVaultKey = bytes.Clone(v.WrappedVaultKey)
+	v.WrappedChainKey = bytes.Clone(v.WrappedChainKey)
 	return v
+}
+
+func validateVaultWriteShape(keyGen int, pubKey, wrappedVK, wrappedCK []byte) error {
+	if keyGen < 0 {
+		return fmt.Errorf("%w: negative keyGen", ErrInvalidInput)
+	}
+	if len(wrappedVK) != crypto.WrappedVaultKeyLen {
+		return fmt.Errorf("%w: invalid wrappedVaultKey length", ErrInvalidInput)
+	}
+	if keyGen == 0 {
+		if len(pubKey) != 0 || len(wrappedCK) != 0 {
+			return fmt.Errorf("%w: invalid v1 vault fields", ErrInvalidInput)
+		}
+		return nil
+	}
+	if err := crypto.ValidateX25519PublicKey(pubKey); err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	if wrappedVK[0] != crypto.CipherVersionV2 {
+		return fmt.Errorf("%w: v2 vault wrappedVaultKey must have version 0x02", ErrInvalidInput)
+	}
+	if len(wrappedCK) != crypto.WrappedChainKeyLen || wrappedCK[0] != crypto.CipherVersionV2 {
+		return fmt.Errorf("%w: invalid v2 wrappedChainKey", ErrInvalidInput)
+	}
+	return nil
 }
 
 func cloneSyncBlob(b SyncBlob) SyncBlob {

@@ -314,6 +314,16 @@ function createSettingsMockAPI() {
       }
       return { ...currentSyncStatus }
     }),
+    syncRotateKeys: vi.fn(async () => {
+      currentSyncStatus = {
+        ...currentSyncStatus,
+        state: 'idle',
+        forwardSecrecy: true,
+        keyGen: (currentSyncStatus.keyGen || 1) + 1,
+        lastSyncAt: Date.now(),
+      }
+      return { ...currentSyncStatus }
+    }),
     listSyncDevices: vi.fn(async () => currentDevices.map((d) => ({ ...d }))),
     renameSyncDevice: vi.fn(async (deviceId: string, newName: string) => {
       currentDevices = currentDevices.map((d) =>
@@ -1670,6 +1680,50 @@ describe('SettingsView four tabs & interactions', () => {
       password: 'other-pw',
       clearLocalOnSwitch: true,
     })
+
+    wrapper.unmount()
+  })
+
+  it('displays forward secrecy generation badge and triggers ratchet key rotation', async () => {
+    const { api, setConfig, setSyncStatus, setPendingTab } = createSettingsMockAPI()
+    setPendingTab('sync')
+    setConfig({
+      syncEnabled: true,
+      syncServerUrl: 'https://sync.example.com',
+      syncUserId: 'user-fs',
+      syncUsername: 'alice_fs',
+    })
+    setSyncStatus({
+      state: 'idle',
+      enabled: true,
+      serverUrl: 'https://sync.example.com',
+      userId: 'user-fs',
+      username: 'alice_fs',
+      vaultInitialized: true,
+      vaultEpoch: 1,
+      forwardSecrecy: true,
+      keyGen: 2,
+      usedBytes: 1024,
+      quotaBytes: 64 * 1024 * 1024,
+      lastSyncAt: 1700000100000,
+      pendingOutboxCount: 0,
+    })
+
+    const wrapper = mount(SettingsView, { props: { api } })
+    await flushPromises()
+
+    const badge = wrapper.find('[data-testid="sync-fs-badge"]')
+    expect(badge.exists()).toBe(true)
+    expect(badge.text()).toContain('前向安全')
+    expect(badge.text()).toContain('#2')
+
+    const rotateBtn = wrapper.find('[data-testid="sync-rotate-keys-btn"]')
+    expect(rotateBtn.exists()).toBe(true)
+    await rotateBtn.trigger('click')
+    await flushPromises()
+
+    expect(api.syncRotateKeys).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-testid="sync-fs-badge"]').text()).toContain('#3')
 
     wrapper.unmount()
   })

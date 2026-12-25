@@ -37,6 +37,7 @@ type APIError struct {
 	Code           string
 	Message        string
 	MissingBlobIDs []string
+	CurrentKeyGen  int
 }
 
 func (e *APIError) Error() string {
@@ -95,7 +96,23 @@ func isVaultEpochMismatchError(err error) bool {
 	if !ok {
 		return false
 	}
+	if apiErr.Code == syncproto.ErrCodeVaultKeyGenStale || apiErr.Code == syncproto.ErrCodeRatchetConflict {
+		return false
+	}
 	return apiErr.StatusCode == http.StatusConflict || apiErr.Code == syncproto.ErrCodeVaultEpochMismatch
+}
+
+func extractStaleKeyGen(err error) (int, bool) {
+	apiErr, ok := asAPIError(err)
+	if !ok || apiErr.Code != syncproto.ErrCodeVaultKeyGenStale {
+		return 0, false
+	}
+	return apiErr.CurrentKeyGen, true
+}
+
+func isRatchetConflictError(err error) bool {
+	apiErr, ok := asAPIError(err)
+	return ok && apiErr.Code == syncproto.ErrCodeRatchetConflict
 }
 
 func extractMissingBlobIDs(err error) ([]string, bool) {
@@ -452,6 +469,7 @@ func (c *APIClient) doRawJSON(
 			Code:           errDto.Code,
 			Message:        msg,
 			MissingBlobIDs: errDto.MissingBlobIDs,
+			CurrentKeyGen:  errDto.CurrentKeyGen,
 		}
 	}
 
@@ -529,6 +547,24 @@ func (c *APIClient) PutVault(ctx context.Context, gen uint64, req syncproto.PutV
 func (c *APIClient) ResetVault(ctx context.Context, gen uint64, req syncproto.ResetVaultRequest) (*syncproto.VaultMetadata, error) {
 	var meta syncproto.VaultMetadata
 	if err := c.doAuthedJSON(ctx, gen, http.MethodPost, "/api/v1/vault/reset", req, &meta); err != nil {
+		return nil, err
+	}
+	return &meta, nil
+}
+
+func (c *APIClient) GetRatchetHeaders(ctx context.Context, gen uint64, vaultEpoch int) (*syncproto.RatchetHeadersResponse, error) {
+	q := url.Values{}
+	q.Set("vault_epoch", strconv.Itoa(vaultEpoch))
+	var resp syncproto.RatchetHeadersResponse
+	if err := c.doAuthedJSON(ctx, gen, http.MethodGet, "/api/v1/vault/ratchet-headers?"+q.Encode(), nil, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+func (c *APIClient) RatchetVault(ctx context.Context, gen uint64, req syncproto.RatchetVaultRequest) (*syncproto.VaultMetadata, error) {
+	var meta syncproto.VaultMetadata
+	if err := c.doAuthedJSON(ctx, gen, http.MethodPost, "/api/v1/vault/ratchet", req, &meta); err != nil {
 		return nil, err
 	}
 	return &meta, nil

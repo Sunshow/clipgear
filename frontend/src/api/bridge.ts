@@ -76,6 +76,7 @@ export interface BackendAPI {
   syncUnlockVault(syncPassphrase: string): Promise<SyncStatus>
   syncChangePassphrase(oldPassphrase: string, newPassphrase: string): Promise<void>
   syncResetVault(newPassphrase: string): Promise<SyncStatus>
+  syncRotateKeys?(): Promise<SyncStatus>
   triggerSyncNow(): Promise<SyncStatus>
   listSyncDevices(): Promise<DeviceInfo[]>
   renameSyncDevice(deviceId: string, newName: string): Promise<void>
@@ -197,6 +198,7 @@ export const defaultBackendAPI: BackendAPI = {
   syncChangePassphrase: (oldPassphrase, newPassphrase) =>
     Call.ByName(BINDING_PREFIX + 'SyncChangePassphrase', oldPassphrase, newPassphrase),
   syncResetVault: (newPassphrase) => Call.ByName(BINDING_PREFIX + 'SyncResetVault', newPassphrase),
+  syncRotateKeys: () => Call.ByName(BINDING_PREFIX + 'SyncRotateKeys'),
   triggerSyncNow: () => Call.ByName(BINDING_PREFIX + 'TriggerSyncNow'),
   listSyncDevices: () => Call.ByName(BINDING_PREFIX + 'ListSyncDevices'),
   renameSyncDevice: (deviceId, newName) =>

@@ -316,9 +316,12 @@ func (s *Server) handleSyncPush(w http.ResponseWriter, r *http.Request) {
 	res, err := s.repo.PushEntities(r.Context(), sess.userID, sess.deviceID, req.VaultEpoch, req.Items)
 	if err != nil {
 		var missingErr *repo.MissingBlobsError
+		var staleErr *repo.StaleKeyGenError
 		switch {
 		case errors.Is(err, repo.ErrVaultEpochMismatch):
 			writeError(w, http.StatusConflict, syncproto.ErrCodeVaultEpochMismatch, "vault epoch mismatch")
+		case errors.As(err, &staleErr):
+			writeStaleKeyGenError(w, "vault ratchet key generation is stale", staleErr.CurrentKeyGen)
 		case errors.As(err, &missingErr):
 			writeError(w, http.StatusBadRequest, syncproto.ErrCodeMissingBlob, "referenced blob is missing or unconfirmed", missingErr.MissingBlobIDs...)
 		case errors.Is(err, repo.ErrInvalidInput):

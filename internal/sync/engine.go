@@ -25,8 +25,9 @@ import (
 )
 
 const (
-	defaultDebounceWindow = 300 * time.Millisecond
-	defaultDebounceMax    = 1500 * time.Millisecond
+	defaultDebounceWindow   = 300 * time.Millisecond
+	defaultDebounceMax      = 1500 * time.Millisecond
+	defaultAutoRatchetDelay = 5 * time.Minute
 )
 
 var (
@@ -50,6 +51,7 @@ type Controller interface {
 	ResetVault(ctx context.Context, newPassphrase string) (*model.SyncStatus, error)
 
 	TriggerSyncNow(ctx context.Context) (*model.SyncStatus, error)
+	RotateSyncKeys(ctx context.Context) (*model.SyncStatus, error)
 	ListDevices(ctx context.Context) ([]model.DeviceInfo, error)
 	RenameDevice(ctx context.Context, deviceID, newName string) error
 	RevokeDevice(ctx context.Context, deviceID string) error
@@ -72,9 +74,62 @@ const (
 )
 
 type storedCredential struct {
-	RefreshToken   string `json:"refreshToken"`
-	VaultKeyBase64 string `json:"vaultKeyBase64,omitempty"`
-	VaultEpoch     int    `json:"vaultEpoch,omitempty"`
+	RefreshToken      string `json:"refreshToken"`
+	VaultKeyBase64    string `json:"vaultKeyBase64,omitempty"`
+	ChainKeyBase64    string `json:"chainKeyBase64,omitempty"`
+	KeyGen            int    `json:"keyGen,omitempty"`
+	VaultPubKeyBase64 string `json:"vaultPubKeyBase64,omitempty"`
+	VaultEpoch        int    `json:"vaultEpoch,omitempty"`
+}
+
+func (sc storedCredential) hasVaultSecret() bool {
+	return (sc.ChainKeyBase64 != "" && sc.VaultPubKeyBase64 != "" && sc.KeyGen >= 1) || sc.VaultKeyBase64 != ""
+}
+
+func restoreKeyRingFromCredential(sc storedCredential) (*crypto.KeyRing, int, []byte) {
+	if sc.ChainKeyBase64 != "" && sc.VaultPubKeyBase64 != "" && sc.KeyGen >= 1 {
+		rawCK, errCK := base64.StdEncoding.DecodeString(sc.ChainKeyBase64)
+		rawPub, errPub := base64.StdEncoding.DecodeString(sc.VaultPubKeyBase64)
+		defer crypto.ZeroBytes(rawCK)
+		if errCK == nil && errPub == nil {
+			if kr, err := crypto.NewForwardSecureKeyRing(rawCK, sc.KeyGen, rawPub); err == nil {
+				return kr, sc.KeyGen, rawPub
+			}
+		}
+	}
+	if sc.VaultKeyBase64 != "" {
+		rawVK, err := base64.StdEncoding.DecodeString(sc.VaultKeyBase64)
+		defer crypto.ZeroBytes(rawVK)
+		if err == nil {
+			if kr, err := crypto.NewKeyRing(rawVK); err == nil {
+				return kr, 0, nil
+			}
+		}
+	}
+	return nil, 0, nil
+}
+
+func encodeKeyRingCredential(refreshTok string, kr *crypto.KeyRing, vaultEpoch int) storedCredential {
+	sc := storedCredential{
+		RefreshToken: refreshTok,
+		VaultEpoch:   vaultEpoch,
+	}
+	if kr == nil {
+		return sc
+	}
+	if kr.IsForwardSecure() {
+		ck := kr.ChainKey()
+		defer crypto.ZeroBytes(ck)
+		pub := kr.VaultPubKey()
+		sc.ChainKeyBase64 = base64.StdEncoding.EncodeToString(ck)
+		sc.KeyGen = kr.KeyGen()
+		sc.VaultPubKeyBase64 = base64.StdEncoding.EncodeToString(pub)
+		return sc
+	}
+	vk := kr.VaultKey()
+	defer crypto.ZeroBytes(vk)
+	sc.VaultKeyBase64 = base64.StdEncoding.EncodeToString(vk)
+	return sc
 }
 
 type sessionSnapshot struct {
@@ -92,7 +147,8 @@ type sessionSnapshot struct {
 }
 
 type manualSyncRequest struct {
-	doneCh chan error
+	rotateKeys bool
+	doneCh     chan error
 }
 
 // EngineOption 配置桌面客户端同步引擎的可选参数。
@@ -147,6 +203,13 @@ func WithTargetOS(goos string) EngineOption {
 	}
 }
 
+// WithAutoRatchetDelay 自定义删除墓碑推送后自动触发前向安全棘轮演进的合并延迟（默认 5m，传 <=0 表示禁用后台自动定时仅允许手动轮换）。
+func WithAutoRatchetDelay(d time.Duration) EngineOption {
+	return func(e *Engine) {
+		e.autoRatchetDelay = d
+	}
+}
+
 // Engine 为桌面端零知识端到端加密同步引擎核心实例。
 type Engine struct {
 	cfgMgr    config.Manager
@@ -160,6 +223,7 @@ type Engine struct {
 	customHTTP        *http.Client
 	debounceWindow    time.Duration
 	debounceMax       time.Duration
+	autoRatchetDelay  time.Duration
 	wsBaseBackoff     time.Duration
 	wsMaxBackoff      time.Duration
 	targetOS          string
@@ -187,11 +251,13 @@ type Engine struct {
 	wsGen         uint64
 	wsCancel      context.CancelFunc
 
-	pokeMu         stdsync.Mutex
-	maxSeenPokeSeq int64
+	pokeMu            stdsync.Mutex
+	maxSeenPokeSeq    int64
+	maxSeenRatchetGen int
 
 	localChangeCh   chan struct{}
 	pokeWakeCh      chan struct{}
+	ratchetWakeCh   chan struct{}
 	wsEventCh       chan struct{}
 	wsWakeBackoffCh chan struct{}
 	cfgChangeCh     chan struct{}
@@ -225,16 +291,18 @@ func NewEngine(
 		clipboard:       clipboard,
 		events:          events,
 		kdfParams:       crypto.DefaultKDFParams,
-		debounceWindow:  defaultDebounceWindow,
-		debounceMax:     defaultDebounceMax,
-		wsBaseBackoff:   defaultWSBaseBackoff,
-		wsMaxBackoff:    defaultWSMaxBackoff,
-		targetOS:        runtime.GOOS,
-		gen:             1,
-		state:           model.SyncStateDisabled,
-		rootCtx:         context.Background(),
-		localChangeCh:   make(chan struct{}, 1),
-		pokeWakeCh:      make(chan struct{}, 1),
+		debounceWindow:   defaultDebounceWindow,
+		debounceMax:      defaultDebounceMax,
+		autoRatchetDelay: defaultAutoRatchetDelay,
+		wsBaseBackoff:    defaultWSBaseBackoff,
+		wsMaxBackoff:     defaultWSMaxBackoff,
+		targetOS:         runtime.GOOS,
+		gen:              1,
+		state:            model.SyncStateDisabled,
+		rootCtx:          context.Background(),
+		localChangeCh:    make(chan struct{}, 1),
+		pokeWakeCh:       make(chan struct{}, 1),
+		ratchetWakeCh:    make(chan struct{}, 1),
 		wsEventCh:       make(chan struct{}, 1),
 		wsWakeBackoffCh: make(chan struct{}, 1),
 		cfgChangeCh:     make(chan struct{}, 1),
@@ -391,7 +459,12 @@ func (e *Engine) Wait() {
 	wsCancel := e.wsCancel
 	e.wsCancel = nil
 	e.wsGen = 0
+	oldKR := e.keyRing
+	e.keyRing = nil
 	e.mu.Unlock()
+	if oldKR != nil {
+		oldKR.Destroy()
+	}
 
 	e.startMu.Lock()
 	cancel := e.rootCancel
@@ -496,13 +569,13 @@ func (e *Engine) restorePersistedSession(ctx context.Context) {
 	}
 
 	var kr *crypto.KeyRing
-	if cred.VaultKeyBase64 != "" && cred.VaultEpoch > 0 {
-		if rawVK, decErr := base64.StdEncoding.DecodeString(cred.VaultKeyBase64); decErr == nil {
-			if parsedKR, krErr := crypto.NewKeyRing(rawVK); krErr == nil {
-				kr = parsedKR
-				e.vaultMeta.Initialized = true
-				e.vaultMeta.VaultEpoch = cred.VaultEpoch
-			}
+	if cred.VaultEpoch > 0 && cred.hasVaultSecret() {
+		if parsedKR, parsedGen, parsedPub := restoreKeyRingFromCredential(cred); parsedKR != nil {
+			kr = parsedKR
+			e.vaultMeta.Initialized = true
+			e.vaultMeta.VaultEpoch = cred.VaultEpoch
+			e.vaultMeta.KeyGen = parsedGen
+			e.vaultMeta.VaultPubKey = parsedPub
 		}
 	}
 	e.keyRing = kr
@@ -540,7 +613,7 @@ func (e *Engine) loadStoredCredential(serverURL, userID string) (storedCredentia
 	return sc, nil
 }
 
-func (e *Engine) saveVaultCredential(serverURL, userID, fallbackRefresh, vaultKeyB64 string, vaultEpoch int) error {
+func (e *Engine) saveKeyRingCredential(serverURL, userID, fallbackRefresh string, kr *crypto.KeyRing, vaultEpoch int) error {
 	if e.creds == nil {
 		return nil
 	}
@@ -551,11 +624,16 @@ func (e *Engine) saveVaultCredential(serverURL, userID, fallbackRefresh, vaultKe
 	if refreshTok == "" {
 		refreshTok = fallbackRefresh
 	}
-	raw, err := json.Marshal(storedCredential{
-		RefreshToken:   refreshTok,
-		VaultKeyBase64: vaultKeyB64,
-		VaultEpoch:     vaultEpoch,
-	})
+	if refreshTok == "" {
+		if raw, err := e.creds.GetSecret(platform.FormatCredentialAccount(serverURL, userID)); err == nil {
+			var prev storedCredential
+			if json.Unmarshal(raw, &prev) == nil {
+				refreshTok = prev.RefreshToken
+			}
+		}
+	}
+	sc := encodeKeyRingCredential(refreshTok, kr, vaultEpoch)
+	raw, err := json.Marshal(sc)
 	if err != nil {
 		return err
 	}
@@ -728,10 +806,20 @@ func (e *Engine) GetStatus(ctx context.Context) (*model.SyncStatus, error) {
 	lastErr := e.lastError
 	vaultInit := e.vaultMeta.Initialized
 	vaultEpoch := e.vaultMeta.VaultEpoch
+	vaultKeyGen := e.vaultMeta.KeyGen
+	kr := e.keyRing
 	usedBytes := e.usedBytes
 	quotaBytes := e.quotaBytes
 	lastSyncAt := e.lastSyncAt
 	e.mu.RUnlock()
+
+	fsActive := vaultKeyGen >= 1
+	if kr != nil && kr.IsForwardSecure() {
+		fsActive = true
+		if g := kr.KeyGen(); g > vaultKeyGen {
+			vaultKeyGen = g
+		}
+	}
 
 	if binding != nil && binding.LastSyncAt > lastSyncAt {
 		lastSyncAt = binding.LastSyncAt
@@ -748,6 +836,8 @@ func (e *Engine) GetStatus(ctx context.Context) (*model.SyncStatus, error) {
 		Username:           cfg.SyncUsername,
 		VaultInitialized:   vaultInit,
 		VaultEpoch:         vaultEpoch,
+		ForwardSecrecy:     fsActive,
+		KeyGen:             vaultKeyGen,
 		UsedBytes:          usedBytes,
 		QuotaBytes:         quotaBytes,
 		LastSyncAt:         lastSyncAt,
@@ -895,8 +985,12 @@ func (e *Engine) authenticateSession(ctx context.Context, input model.SyncAuthIn
 	e.gen++
 	newGen := e.gen
 	prevVaultMeta := e.vaultMeta
+	prevKR := e.keyRing
 	e.keyRing = nil
 	e.mu.Unlock()
+	if prevKR != nil {
+		prevKR.Destroy()
+	}
 	e.blobTransfer.ClearSessionState()
 
 	oldCfg := e.cfgMgr.Get()
@@ -931,7 +1025,7 @@ func (e *Engine) authenticateSession(ctx context.Context, input model.SyncAuthIn
 				return storedCredential{}, false
 			}
 			c, cErr := e.loadStoredCredential(candidateServer, authResp.UserID)
-			if cErr != nil || c.VaultKeyBase64 == "" || c.VaultEpoch != authResp.Vault.VaultEpoch {
+			if cErr != nil || !c.hasVaultSecret() || c.VaultEpoch != authResp.Vault.VaultEpoch {
 				return storedCredential{}, false
 			}
 			return c, true
@@ -939,7 +1033,7 @@ func (e *Engine) authenticateSession(ctx context.Context, input model.SyncAuthIn
 
 		existingCred, foundCred := tryLoadCred(normServer)
 		if !foundCred && !differentUser {
-			// 同账号更换连接地址（如 auth_expired 状态下从公网域名改为局域网 IP 重登）时，自动从旧地址凭据槽迁移 VaultKey
+			// 同账号更换连接地址（如 auth_expired 状态下从公网域名改为局域网 IP 重登）时，自动从旧地址凭据槽迁移密钥环
 			vaultSaltCompatible := len(prevVaultMeta.VaultSalt) == 0 ||
 				len(authResp.Vault.VaultSalt) == 0 ||
 				prevVaultMeta.VaultEpoch != authResp.Vault.VaultEpoch ||
@@ -954,10 +1048,21 @@ func (e *Engine) authenticateSession(ctx context.Context, input model.SyncAuthIn
 			}
 		}
 		if foundCred {
-			if vkBytes, dErr := base64.StdEncoding.DecodeString(existingCred.VaultKeyBase64); dErr == nil {
-				if kr, kErr := crypto.NewKeyRing(vkBytes); kErr == nil {
+			if kr, _, parsedPub := restoreKeyRingFromCredential(existingCred); kr != nil {
+				pubMatches := true
+				if kr.IsForwardSecure() && len(authResp.Vault.VaultPubKey) > 0 && !bytes.Equal(parsedPub, authResp.Vault.VaultPubKey) {
+					pubMatches = false
+				}
+				if pubMatches && kr.IsForwardSecure() && authResp.Vault.KeyGen > kr.KeyGen() {
+					if rErr := kr.RatchetTo(authResp.Vault.KeyGen); rErr != nil {
+						pubMatches = false
+					}
+				}
+				if pubMatches {
 					restoredKR = kr
-					savedCred.VaultKeyBase64 = existingCred.VaultKeyBase64
+					savedCred = encodeKeyRingCredential(authResp.RefreshToken, kr, authResp.Vault.VaultEpoch)
+				} else {
+					kr.Destroy()
 				}
 			}
 		}
@@ -1014,6 +1119,7 @@ func (e *Engine) authenticateSession(ctx context.Context, input model.SyncAuthIn
 
 	e.pokeMu.Lock()
 	e.maxSeenPokeSeq = 0
+	e.maxSeenRatchetGen = 0
 	e.pokeMu.Unlock()
 
 	e.client.setSession(newGen, normServer, authResp.UserID, cfg.DeviceID, authResp.AccessToken, authResp.RefreshToken, authResp.ExpiresAt)
@@ -1091,11 +1197,8 @@ func (e *Engine) UpdateServerURL(ctx context.Context, newServerURL string) (*mod
 	e.stopWS()
 
 	e.cycleMu.Lock()
-	newCred := storedCredential{
-		RefreshToken:   refResp.RefreshToken,
-		VaultKeyBase64: oldCred.VaultKeyBase64,
-		VaultEpoch:     oldCred.VaultEpoch,
-	}
+	newCred := oldCred
+	newCred.RefreshToken = refResp.RefreshToken
 	if err := e.saveStoredCredential(normServer, userID, newCred); err != nil {
 		e.cycleMu.Unlock()
 		return nil, err
@@ -1180,16 +1283,21 @@ func (e *Engine) Logout(ctx context.Context) (*model.SyncStatus, error) {
 	e.usedBytes = 0
 	e.quotaBytes = 0
 	e.vaultMeta = syncproto.VaultMetadata{}
+	prevKR := e.keyRing
 	e.keyRing = nil
 	e.circuit = circuitNone
 	e.lastPulledSeq = 0
 	e.lastSyncAt = 0
 	e.mu.Unlock()
+	if prevKR != nil {
+		prevKR.Destroy()
+	}
 
 	e.blobTransfer.ClearSessionState()
 
 	e.pokeMu.Lock()
 	e.maxSeenPokeSeq = 0
+	e.maxSeenRatchetGen = 0
 	e.pokeMu.Unlock()
 
 	e.client.clearSession(newGen)
@@ -1232,32 +1340,29 @@ func (e *Engine) InitVault(ctx context.Context, syncPassphrase string) (*model.S
 		return nil, ErrNotAuthenticated
 	}
 
-	vaultKey, err := crypto.GenerateVaultKey()
-	if err != nil {
-		return nil, err
-	}
 	salt, err := crypto.GenerateRandomBytes(crypto.VaultSaltLen)
 	if err != nil {
 		return nil, err
 	}
-	wrapped, err := crypto.WrapVaultKey(vaultKey, syncPassphrase, salt, e.kdfParams, sess.userID, 1)
+	bundle, err := crypto.InitForwardSecureVault(syncPassphrase, salt, e.kdfParams, sess.userID, 1)
 	if err != nil {
 		return nil, err
 	}
-	kr, err := crypto.NewKeyRing(vaultKey)
-	if err != nil {
-		return nil, err
-	}
+	kr := bundle.KeyRing
 
 	meta, err := e.client.PutVault(ctx, sess.gen, syncproto.PutVaultRequest{
 		ExpectedEpoch:   0,
+		KeyGen:          bundle.KeyGen,
+		VaultPubKey:     bundle.VaultPubKey,
 		VaultSalt:       salt,
 		KDFTime:         e.kdfParams.Time,
 		KDFMemoryKB:     e.kdfParams.MemoryKB,
 		KDFThreads:      e.kdfParams.Threads,
-		WrappedVaultKey: wrapped,
+		WrappedVaultKey: bundle.WrappedIdentityKey,
+		WrappedChainKey: bundle.WrappedChainKey,
 	})
 	if err != nil {
+		kr.Destroy()
 		if isVaultEpochMismatchError(err) {
 			if latest, gErr := e.client.GetVault(ctx, sess.gen); gErr == nil {
 				e.mu.Lock()
@@ -1274,20 +1379,24 @@ func (e *Engine) InitVault(ctx context.Context, syncPassphrase string) (*model.S
 	initNowMs := time.Now().UnixMilli()
 	if err := e.store.BindSyncAccount(ctx, sess.serverURL, sess.userID, sess.username, sess.deviceID, meta.VaultEpoch, initNowMs); err != nil {
 		e.cycleMu.Unlock()
+		kr.Destroy()
 		return nil, err
 	}
+	_ = e.store.SetSyncKeyGen(ctx, meta.KeyGen, true)
 	if curCfg := e.cfgMgr.Get(); curCfg.SyncSettingsEnabled {
 		effOS := e.effectiveOS()
 		common, osPart := curCfg.ExtractSyncedSettings(effOS)
 		_ = e.store.SeedInitialSettingsIfUnset(ctx, config.NormalizeSettingsOSKey(effOS), common, osPart, true, 1)
 	}
 	authSnap := e.client.snapshotAuth()
-	if err := e.saveVaultCredential(sess.serverURL, sess.userID, authSnap.refreshToken, base64.StdEncoding.EncodeToString(vaultKey), meta.VaultEpoch); err != nil {
+	if err := e.saveKeyRingCredential(sess.serverURL, sess.userID, authSnap.refreshToken, kr, meta.VaultEpoch); err != nil {
 		e.cycleMu.Unlock()
+		kr.Destroy()
 		return nil, err
 	}
 
 	e.mu.Lock()
+	oldKR := e.keyRing
 	e.vaultMeta = *meta
 	e.keyRing = kr
 	e.circuit = circuitNone
@@ -1298,6 +1407,9 @@ func (e *Engine) InitVault(ctx context.Context, syncPassphrase string) (*model.S
 		e.state = model.SyncStateDisabled
 	}
 	e.mu.Unlock()
+	if oldKR != nil && oldKR != kr {
+		oldKR.Destroy()
+	}
 	e.cycleMu.Unlock()
 
 	e.reconcileWS()
@@ -1335,42 +1447,67 @@ func (e *Engine) UnlockVault(ctx context.Context, syncPassphrase string) (*model
 		MemoryKB: meta.KDFMemoryKB,
 		Threads:  meta.KDFThreads,
 	}
-	vaultKey, err := crypto.UnwrapVaultKey(meta.WrappedVaultKey, syncPassphrase, meta.VaultSalt, params, sess.userID, meta.VaultEpoch)
-	if err != nil {
-		return nil, err
-	}
-	kr, err := crypto.NewKeyRing(vaultKey)
-	if err != nil {
-		return nil, err
+	var kr *crypto.KeyRing
+	if meta.KeyGen >= 1 && len(meta.VaultPubKey) == crypto.X25519PublicKeyLen {
+		kr, err = crypto.UnlockForwardSecureVault(
+			meta.WrappedVaultKey,
+			meta.WrappedChainKey,
+			meta.VaultPubKey,
+			syncPassphrase,
+			meta.VaultSalt,
+			params,
+			sess.userID,
+			meta.VaultEpoch,
+			meta.KeyGen,
+		)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		vaultKey, unwrapErr := crypto.UnwrapVaultKey(meta.WrappedVaultKey, syncPassphrase, meta.VaultSalt, params, sess.userID, meta.VaultEpoch)
+		if unwrapErr != nil {
+			return nil, unwrapErr
+		}
+		kr, err = crypto.NewKeyRing(vaultKey)
+		crypto.ZeroBytes(vaultKey)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	e.cycleMu.Lock()
 	binding, err := e.store.GetSyncBinding(ctx)
 	if err != nil {
 		e.cycleMu.Unlock()
+		kr.Destroy()
 		return nil, err
 	}
 	nowMs := time.Now().UnixMilli()
 	if binding.VaultEpoch > 0 && binding.VaultEpoch != meta.VaultEpoch {
 		if err := e.store.ResetForNewVaultEpoch(ctx, meta.VaultEpoch, nowMs); err != nil {
 			e.cycleMu.Unlock()
+			kr.Destroy()
 			return nil, err
 		}
 	} else {
 		if err := e.store.BindSyncAccount(ctx, sess.serverURL, sess.userID, sess.username, sess.deviceID, meta.VaultEpoch, nowMs); err != nil {
 			e.cycleMu.Unlock()
+			kr.Destroy()
 			return nil, err
 		}
 	}
+	_ = e.store.SetSyncKeyGen(ctx, meta.KeyGen, true)
 	updatedBinding, _ := e.store.GetSyncBinding(ctx)
 
 	authSnap := e.client.snapshotAuth()
-	if err := e.saveVaultCredential(sess.serverURL, sess.userID, authSnap.refreshToken, base64.StdEncoding.EncodeToString(vaultKey), meta.VaultEpoch); err != nil {
+	if err := e.saveKeyRingCredential(sess.serverURL, sess.userID, authSnap.refreshToken, kr, meta.VaultEpoch); err != nil {
 		e.cycleMu.Unlock()
+		kr.Destroy()
 		return nil, err
 	}
 
 	e.mu.Lock()
+	oldKR := e.keyRing
 	e.vaultMeta = *meta
 	e.keyRing = kr
 	e.circuit = circuitNone
@@ -1385,6 +1522,9 @@ func (e *Engine) UnlockVault(ctx context.Context, syncPassphrase string) (*model
 		e.state = model.SyncStateDisabled
 	}
 	e.mu.Unlock()
+	if oldKR != nil && oldKR != kr {
+		oldKR.Destroy()
+	}
 	e.cycleMu.Unlock()
 
 	e.reconcileWS()
@@ -1422,28 +1562,55 @@ func (e *Engine) ChangePassphrase(ctx context.Context, oldPassphrase, newPassphr
 		MemoryKB: meta.KDFMemoryKB,
 		Threads:  meta.KDFThreads,
 	}
-	vaultKey, err := crypto.UnwrapVaultKey(meta.WrappedVaultKey, oldPassphrase, meta.VaultSalt, oldParams, sess.userID, meta.VaultEpoch)
-	if err != nil {
-		return err
-	}
-
 	newSalt, err := crypto.GenerateRandomBytes(crypto.VaultSaltLen)
 	if err != nil {
 		return err
 	}
-	reWrapped, err := crypto.WrapVaultKey(vaultKey, newPassphrase, newSalt, e.kdfParams, sess.userID, meta.VaultEpoch)
-	if err != nil {
-		return err
+
+	var putReq syncproto.PutVaultRequest
+	if meta.KeyGen >= 1 && len(meta.VaultPubKey) == crypto.X25519PublicKeyLen {
+		reWrapped, rwErr := crypto.RewrapForwardSecureVaultPassphrase(
+			meta.WrappedVaultKey,
+			meta.VaultPubKey,
+			oldPassphrase, oldParamsWithSalt(meta.VaultSalt), oldParams,
+			newPassphrase, newSalt, e.kdfParams,
+			sess.userID, meta.VaultEpoch,
+		)
+		if rwErr != nil {
+			return rwErr
+		}
+		putReq = syncproto.PutVaultRequest{
+			ExpectedEpoch:   meta.VaultEpoch,
+			KeyGen:          meta.KeyGen,
+			VaultPubKey:     meta.VaultPubKey,
+			VaultSalt:       newSalt,
+			KDFTime:         e.kdfParams.Time,
+			KDFMemoryKB:     e.kdfParams.MemoryKB,
+			KDFThreads:      e.kdfParams.Threads,
+			WrappedVaultKey: reWrapped,
+			WrappedChainKey: meta.WrappedChainKey,
+		}
+	} else {
+		vaultKey, uwErr := crypto.UnwrapVaultKey(meta.WrappedVaultKey, oldPassphrase, meta.VaultSalt, oldParams, sess.userID, meta.VaultEpoch)
+		if uwErr != nil {
+			return uwErr
+		}
+		reWrapped, rwErr := crypto.WrapVaultKey(vaultKey, newPassphrase, newSalt, e.kdfParams, sess.userID, meta.VaultEpoch)
+		crypto.ZeroBytes(vaultKey)
+		if rwErr != nil {
+			return rwErr
+		}
+		putReq = syncproto.PutVaultRequest{
+			ExpectedEpoch:   meta.VaultEpoch,
+			VaultSalt:       newSalt,
+			KDFTime:         e.kdfParams.Time,
+			KDFMemoryKB:     e.kdfParams.MemoryKB,
+			KDFThreads:      e.kdfParams.Threads,
+			WrappedVaultKey: reWrapped,
+		}
 	}
 
-	updatedMeta, err := e.client.PutVault(ctx, sess.gen, syncproto.PutVaultRequest{
-		ExpectedEpoch:   meta.VaultEpoch,
-		VaultSalt:       newSalt,
-		KDFTime:         e.kdfParams.Time,
-		KDFMemoryKB:     e.kdfParams.MemoryKB,
-		KDFThreads:      e.kdfParams.Threads,
-		WrappedVaultKey: reWrapped,
-	})
+	updatedMeta, err := e.client.PutVault(ctx, sess.gen, putReq)
 	if err != nil {
 		return err
 	}
@@ -1488,36 +1655,31 @@ func (e *Engine) ResetVault(ctx context.Context, newPassphrase string) (*model.S
 	}
 	targetEpoch := expectedEpoch + 1
 
-	newVaultKey, err := crypto.GenerateVaultKey()
-	if err != nil {
-		e.cycleMu.Unlock()
-		return nil, err
-	}
 	newSalt, err := crypto.GenerateRandomBytes(crypto.VaultSaltLen)
 	if err != nil {
 		e.cycleMu.Unlock()
 		return nil, err
 	}
-	wrapped, err := crypto.WrapVaultKey(newVaultKey, newPassphrase, newSalt, e.kdfParams, sess.userID, targetEpoch)
+	bundle, err := crypto.InitForwardSecureVault(newPassphrase, newSalt, e.kdfParams, sess.userID, targetEpoch)
 	if err != nil {
 		e.cycleMu.Unlock()
 		return nil, err
 	}
-	newKR, err := crypto.NewKeyRing(newVaultKey)
-	if err != nil {
-		e.cycleMu.Unlock()
-		return nil, err
-	}
+	newKR := bundle.KeyRing
 
 	resetMeta, err := e.client.ResetVault(ctx, sess.gen, syncproto.ResetVaultRequest{
 		ExpectedEpoch:   expectedEpoch,
+		KeyGen:          bundle.KeyGen,
+		VaultPubKey:     bundle.VaultPubKey,
 		VaultSalt:       newSalt,
 		KDFTime:         e.kdfParams.Time,
 		KDFMemoryKB:     e.kdfParams.MemoryKB,
 		KDFThreads:      e.kdfParams.Threads,
-		WrappedVaultKey: wrapped,
+		WrappedVaultKey: bundle.WrappedIdentityKey,
+		WrappedChainKey: bundle.WrappedChainKey,
 	})
 	if err != nil {
+		newKR.Destroy()
 		e.cycleMu.Unlock()
 		e.reconcileWS()
 		return nil, err
@@ -1525,9 +1687,11 @@ func (e *Engine) ResetVault(ctx context.Context, newPassphrase string) (*model.S
 
 	resetNowMs := time.Now().UnixMilli()
 	if err := e.store.ResetForNewVaultEpoch(ctx, resetMeta.VaultEpoch, resetNowMs); err != nil {
+		newKR.Destroy()
 		e.cycleMu.Unlock()
 		return nil, err
 	}
+	_ = e.store.SetSyncKeyGen(ctx, resetMeta.KeyGen, true)
 	if curCfg := e.cfgMgr.Get(); curCfg.SyncSettingsEnabled {
 		effOS := e.effectiveOS()
 		common, osPart := curCfg.ExtractSyncedSettings(effOS)
@@ -1535,7 +1699,8 @@ func (e *Engine) ResetVault(ctx context.Context, newPassphrase string) (*model.S
 	}
 
 	authSnap := e.client.snapshotAuth()
-	if err := e.saveVaultCredential(sess.serverURL, sess.userID, authSnap.refreshToken, base64.StdEncoding.EncodeToString(newVaultKey), resetMeta.VaultEpoch); err != nil {
+	if err := e.saveKeyRingCredential(sess.serverURL, sess.userID, authSnap.refreshToken, newKR, resetMeta.VaultEpoch); err != nil {
+		newKR.Destroy()
 		e.cycleMu.Unlock()
 		return nil, err
 	}
@@ -1543,6 +1708,7 @@ func (e *Engine) ResetVault(ctx context.Context, newPassphrase string) (*model.S
 	e.mu.Lock()
 	e.gen++
 	newGen := e.gen
+	oldKR := e.keyRing
 	e.vaultMeta = *resetMeta
 	e.keyRing = newKR
 	e.usedBytes = 0
@@ -1556,10 +1722,14 @@ func (e *Engine) ResetVault(ctx context.Context, newPassphrase string) (*model.S
 		e.state = model.SyncStateDisabled
 	}
 	e.mu.Unlock()
+	if oldKR != nil && oldKR != newKR {
+		oldKR.Destroy()
+	}
 	e.blobTransfer.ClearSessionState()
 
 	e.pokeMu.Lock()
 	e.maxSeenPokeSeq = 0
+	e.maxSeenRatchetGen = 0
 	e.pokeMu.Unlock()
 
 	e.client.setSession(newGen, sess.serverURL, sess.userID, sess.deviceID, authSnap.accessToken, authSnap.refreshToken, authSnap.expiresAtMs)
@@ -1571,7 +1741,20 @@ func (e *Engine) ResetVault(ctx context.Context, newPassphrase string) (*model.S
 	return e.GetStatus(ctx)
 }
 
+func oldParamsWithSalt(salt []byte) []byte {
+	return salt
+}
+
 func (e *Engine) TriggerSyncNow(ctx context.Context) (*model.SyncStatus, error) {
+	return e.triggerManualCycle(ctx, false)
+}
+
+// RotateSyncKeys 先冲刷本机同步出箱，再立即推进一次免主密码的前向安全密钥棘轮（重包云端存活实体 78B DEK 头部并永久擦除旧代数密钥与未引用本地 BlobDEK）。
+func (e *Engine) RotateSyncKeys(ctx context.Context) (*model.SyncStatus, error) {
+	return e.triggerManualCycle(ctx, true)
+}
+
+func (e *Engine) triggerManualCycle(ctx context.Context, rotateKeys bool) (*model.SyncStatus, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1582,12 +1765,12 @@ func (e *Engine) TriggerSyncNow(ctx context.Context) (*model.SyncStatus, error) 
 	e.startMu.Unlock()
 
 	if !started {
-		err := e.runManualSyncDirect(ctx)
+		err := e.runManualSyncDirect(ctx, rotateKeys)
 		st, _ := e.GetStatus(ctx)
 		return st, err
 	}
 
-	req := manualSyncRequest{doneCh: make(chan error, 1)}
+	req := manualSyncRequest{rotateKeys: rotateKeys, doneCh: make(chan error, 1)}
 	select {
 	case e.manualReqCh <- req:
 	case <-ctx.Done():

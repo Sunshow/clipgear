@@ -20,6 +20,8 @@ const (
 	syncMetaLastBoundUserID    = "last_bound_user_id"
 	syncMetaLastBoundUsername  = "last_bound_username"
 	syncMetaVaultEpoch         = "vault_epoch"
+	syncMetaKeyGen             = "key_gen"
+	syncMetaPendingFSRatchet   = "pending_fs_ratchet"
 	syncMetaLastPulledSeq      = "last_pulled_seq"
 	syncMetaLastSyncAt         = "last_sync_at"
 	syncMetaInitialSyncDone    = "initial_sync_done"
@@ -252,6 +254,12 @@ func scanSyncBindingRows(rows *sql.Rows) (*SyncBinding, error) {
 			if n, convErr := strconv.Atoi(v); convErr == nil {
 				b.VaultEpoch = n
 			}
+		case syncMetaKeyGen:
+			if n, convErr := strconv.Atoi(v); convErr == nil {
+				b.KeyGen = n
+			}
+		case syncMetaPendingFSRatchet:
+			b.PendingFSRatchet = v == "1" || strings.EqualFold(v, "true")
 		case syncMetaPhraseReplayAfter:
 			if n, err := strconv.ParseInt(v, 10, 64); err == nil {
 				b.PhraseReplayAfter = &n
@@ -423,7 +431,16 @@ func (s *SQLiteStore) BindSyncAccount(
 		if _, err := tx.ExecContext(ctx, `DELETE FROM synced_blobs`); err != nil {
 			return err
 		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM sync_blob_keys`); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM sync_collection_links`); err != nil {
+			return err
+		}
+		if err := putSyncMetaTx(ctx, tx, syncMetaKeyGen, "0"); err != nil {
+			return err
+		}
+		if err := putSyncMetaTx(ctx, tx, syncMetaPendingFSRatchet, "0"); err != nil {
 			return err
 		}
 	} else {
@@ -431,8 +448,14 @@ func (s *SQLiteStore) BindSyncAccount(
 			if _, err := tx.ExecContext(ctx, `DELETE FROM synced_blobs`); err != nil {
 				return err
 			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM sync_blob_keys`); err != nil {
+				return err
+			}
 		} else {
 			if _, err := tx.ExecContext(ctx, `DELETE FROM synced_blobs WHERE vault_epoch != ?`, epoch); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM sync_blob_keys WHERE vault_epoch != ?`, epoch); err != nil {
 				return err
 			}
 		}

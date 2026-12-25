@@ -3,6 +3,7 @@ package api
 import (
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"clipgear/internal/server/auth"
@@ -364,8 +365,8 @@ func (s *Server) handleGetVault(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, meta)
 }
 
-func validateVaultParams(expectedEpoch int, salt []byte, kdfTime, kdfMemoryKB, kdfThreads int, wrapped []byte) error {
-	if expectedEpoch < 0 {
+func validateVaultParams(expectedEpoch, keyGen int, pubKey, salt []byte, kdfTime, kdfMemoryKB, kdfThreads int, wrappedVK, wrappedCK []byte) error {
+	if expectedEpoch < 0 || keyGen < 0 {
 		return crypto.ErrInvalidVaultParams
 	}
 	if err := crypto.ValidateKDFParams(salt, crypto.KDFParams{
@@ -375,7 +376,22 @@ func validateVaultParams(expectedEpoch int, salt []byte, kdfTime, kdfMemoryKB, k
 	}); err != nil {
 		return err
 	}
-	if len(wrapped) != crypto.WrappedVaultKeyLen {
+	if len(wrappedVK) != crypto.WrappedVaultKeyLen {
+		return crypto.ErrInvalidVaultKey
+	}
+	if keyGen == 0 {
+		if len(pubKey) != 0 || len(wrappedCK) != 0 {
+			return crypto.ErrInvalidVaultParams
+		}
+		return nil
+	}
+	if err := crypto.ValidateX25519PublicKey(pubKey); err != nil {
+		return err
+	}
+	if wrappedVK[0] != crypto.CipherVersionV2 {
+		return crypto.ErrUnsupportedVersion
+	}
+	if len(wrappedCK) != 0 && (len(wrappedCK) != crypto.WrappedChainKeyLen || wrappedCK[0] != crypto.CipherVersionV2) {
 		return crypto.ErrInvalidVaultKey
 	}
 	return nil
@@ -387,18 +403,24 @@ func (s *Server) handlePutVault(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSONBody(w, r, defaultBodyLimitBytes, &req) {
 		return
 	}
-	if err := validateVaultParams(req.ExpectedEpoch, req.VaultSalt, req.KDFTime, req.KDFMemoryKB, req.KDFThreads, req.WrappedVaultKey); err != nil {
+	if err := validateVaultParams(req.ExpectedEpoch, req.KeyGen, req.VaultPubKey, req.VaultSalt, req.KDFTime, req.KDFMemoryKB, req.KDFThreads, req.WrappedVaultKey, req.WrappedChainKey); err != nil {
 		writeError(w, http.StatusBadRequest, syncproto.ErrCodeBadRequest, err.Error())
 		return
 	}
 
 	meta, err := s.repo.PutVault(r.Context(), sess.userID, req, s.now().UnixMilli())
 	if err != nil {
-		if errors.Is(err, repo.ErrVaultEpochMismatch) {
+		var staleErr *repo.StaleKeyGenError
+		switch {
+		case errors.Is(err, repo.ErrVaultEpochMismatch):
 			writeError(w, http.StatusConflict, syncproto.ErrCodeVaultEpochMismatch, "vault epoch mismatch")
-			return
+		case errors.As(err, &staleErr):
+			writeStaleKeyGenError(w, "vault ratchet key generation is stale", staleErr.CurrentKeyGen)
+		case errors.Is(err, repo.ErrInvalidInput):
+			writeError(w, http.StatusBadRequest, syncproto.ErrCodeBadRequest, err.Error())
+		default:
+			writeError(w, http.StatusInternalServerError, syncproto.ErrCodeInternal, "failed to save vault metadata")
 		}
-		writeError(w, http.StatusInternalServerError, syncproto.ErrCodeInternal, "failed to save vault metadata")
 		return
 	}
 	writeJSON(w, http.StatusOK, meta)
@@ -410,18 +432,21 @@ func (s *Server) handleResetVault(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSONBody(w, r, defaultBodyLimitBytes, &req) {
 		return
 	}
-	if err := validateVaultParams(req.ExpectedEpoch, req.VaultSalt, req.KDFTime, req.KDFMemoryKB, req.KDFThreads, req.WrappedVaultKey); err != nil {
+	if err := validateVaultParams(req.ExpectedEpoch, req.KeyGen, req.VaultPubKey, req.VaultSalt, req.KDFTime, req.KDFMemoryKB, req.KDFThreads, req.WrappedVaultKey, req.WrappedChainKey); err != nil {
 		writeError(w, http.StatusBadRequest, syncproto.ErrCodeBadRequest, err.Error())
 		return
 	}
 
 	res, err := s.repo.ResetVault(r.Context(), sess.userID, req, s.now().UnixMilli())
 	if err != nil {
-		if errors.Is(err, repo.ErrVaultEpochMismatch) {
+		switch {
+		case errors.Is(err, repo.ErrVaultEpochMismatch):
 			writeError(w, http.StatusConflict, syncproto.ErrCodeVaultEpochMismatch, "vault epoch mismatch")
-			return
+		case errors.Is(err, repo.ErrInvalidInput):
+			writeError(w, http.StatusBadRequest, syncproto.ErrCodeBadRequest, err.Error())
+		default:
+			writeError(w, http.StatusInternalServerError, syncproto.ErrCodeInternal, "failed to reset vault")
 		}
-		writeError(w, http.StatusInternalServerError, syncproto.ErrCodeInternal, "failed to reset vault")
 		return
 	}
 
@@ -430,4 +455,68 @@ func (s *Server) handleResetVault(w http.ResponseWriter, r *http.Request) {
 	}
 	s.hub.BroadcastVaultReset(sess.userID, res.Vault.VaultEpoch, sess.deviceID)
 	writeJSON(w, http.StatusOK, res.Vault)
+}
+
+func (s *Server) handleGetRatchetHeaders(w http.ResponseWriter, r *http.Request) {
+	sess := sessionFromContext(r.Context())
+	epochStr := strings.TrimSpace(r.URL.Query().Get("vault_epoch"))
+	vaultEpoch, err := strconv.Atoi(epochStr)
+	if epochStr == "" || err != nil || vaultEpoch <= 0 {
+		writeError(w, http.StatusBadRequest, syncproto.ErrCodeBadRequest, "valid vault_epoch query parameter is required")
+		return
+	}
+
+	resp, err := s.repo.GetRatchetHeaders(r.Context(), sess.userID, vaultEpoch)
+	if err != nil {
+		switch {
+		case errors.Is(err, repo.ErrVaultEpochMismatch):
+			writeError(w, http.StatusConflict, syncproto.ErrCodeVaultEpochMismatch, "vault epoch mismatch")
+		case errors.Is(err, repo.ErrInvalidInput):
+			writeError(w, http.StatusBadRequest, syncproto.ErrCodeBadRequest, err.Error())
+		default:
+			writeError(w, http.StatusInternalServerError, syncproto.ErrCodeInternal, "failed to load ratchet headers")
+		}
+		return
+	}
+	if resp.Items == nil {
+		resp.Items = []syncproto.RatchetEntityHeader{}
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleRatchetVault(w http.ResponseWriter, r *http.Request) {
+	sess := sessionFromContext(r.Context())
+	var req syncproto.RatchetVaultRequest
+	if !decodeJSONBody(w, r, pushBodyLimitBytes, &req) {
+		return
+	}
+	if req.VaultEpoch <= 0 || req.ExpectedKeyGen < 1 || req.NewKeyGen != req.ExpectedKeyGen+1 {
+		writeError(w, http.StatusBadRequest, syncproto.ErrCodeBadRequest, "invalid ratchet generation parameters")
+		return
+	}
+	if len(req.WrappedChainKey) != crypto.WrappedChainKeyLen || req.WrappedChainKey[0] != crypto.CipherVersionV2 {
+		writeError(w, http.StatusBadRequest, syncproto.ErrCodeBadRequest, "invalid wrappedChainKey")
+		return
+	}
+
+	meta, err := s.repo.RatchetVault(r.Context(), sess.userID, req, s.now().UnixMilli())
+	if err != nil {
+		var staleErr *repo.StaleKeyGenError
+		switch {
+		case errors.Is(err, repo.ErrVaultEpochMismatch):
+			writeError(w, http.StatusConflict, syncproto.ErrCodeVaultEpochMismatch, "vault epoch mismatch")
+		case errors.As(err, &staleErr):
+			writeStaleKeyGenError(w, "vault ratchet key generation is stale", staleErr.CurrentKeyGen)
+		case errors.Is(err, repo.ErrRatchetConflict):
+			writeError(w, http.StatusConflict, syncproto.ErrCodeRatchetConflict, "alive entity set changed concurrently during ratchet")
+		case errors.Is(err, repo.ErrInvalidInput):
+			writeError(w, http.StatusBadRequest, syncproto.ErrCodeBadRequest, err.Error())
+		default:
+			writeError(w, http.StatusInternalServerError, syncproto.ErrCodeInternal, "failed to ratchet vault")
+		}
+		return
+	}
+
+	s.hub.BroadcastVaultRatchet(sess.userID, meta.VaultEpoch, meta.KeyGen, sess.deviceID)
+	writeJSON(w, http.StatusOK, meta)
 }

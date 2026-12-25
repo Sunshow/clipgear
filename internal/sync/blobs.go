@@ -32,6 +32,7 @@ type blobUploadSpec struct {
 	Kind      string
 	PlainSHA  string
 	BlobID    string
+	BlobDEK   []byte
 	LoadPlain func(ctx context.Context) ([]byte, error)
 }
 
@@ -240,11 +241,28 @@ func (m *BlobTransferManager) DownloadBlob(
 		}
 	}
 
-	blobID := sess.keyRing.DeriveBlobID(kind, plainSHA)
+	var (
+		blobID     string
+		blobDEK    []byte
+		useV2DEK   bool
+	)
+	if cred, ok, credErr := m.store.GetBlobCredential(callerCtx, sess.vaultEpoch, kind, plainSHA); credErr == nil && ok {
+		blobID = cred.BlobID
+		blobDEK = cred.BlobDEK
+		useV2DEK = true
+	} else if !sess.keyRing.IsForwardSecure() {
+		blobID = sess.keyRing.DeriveBlobID(kind, plainSHA)
+	} else {
+		return nil, fmt.Errorf("%w: missing forward-secure blob key for %s/%s", crypto.ErrKeyGenExpired, kind, plainSHA)
+	}
+	defer crypto.ZeroBytes(blobDEK)
+
 	if hintedURL != "" {
 		m.putCachedPresignURLs(sess.vaultEpoch, map[string]string{blobID: hintedURL})
 	}
 	flightKey := makeFlightKey(sess.vaultEpoch, kind, plainSHA)
+	dekForFlight := make([]byte, len(blobDEK))
+	copy(dekForFlight, blobDEK)
 
 	ch := m.downloadFlight.DoChan(flightKey, func() (any, error) {
 		rootCtx, doneBG, ok := m.tryTrackBG()
@@ -252,6 +270,7 @@ func (m *BlobTransferManager) DownloadBlob(
 			return nil, context.Canceled
 		}
 		defer doneBG()
+		defer crypto.ZeroBytes(dekForFlight)
 
 		m.flightMu.Lock()
 		m.inFlightDl[flightKey] = struct{}{}
@@ -301,7 +320,12 @@ func (m *BlobTransferManager) DownloadBlob(
 			return nil, err
 		}
 
-		plainBytes, err := sess.keyRing.DecryptBlob(sess.userID, sess.vaultEpoch, kind, plainSHA, cipherBytes)
+		var plainBytes []byte
+		if useV2DEK {
+			plainBytes, err = crypto.DecryptBlobWithDEK(dekForFlight, sess.userID, sess.vaultEpoch, kind, plainSHA, blobID, cipherBytes)
+		} else {
+			plainBytes, err = sess.keyRing.DecryptBlob(sess.userID, sess.vaultEpoch, kind, plainSHA, cipherBytes)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -349,6 +373,7 @@ func fileExistsNonEmpty(path string) bool {
 
 func isPermanentThumbError(err error) bool {
 	if errors.Is(err, crypto.ErrDecryptionFailed) ||
+		errors.Is(err, crypto.ErrKeyGenExpired) ||
 		errors.Is(err, crypto.ErrBlobHashMismatch) ||
 		errors.Is(err, crypto.ErrCiphertextTooShort) ||
 		errors.Is(err, crypto.ErrUnsupportedVersion) {
@@ -437,8 +462,17 @@ func (m *BlobTransferManager) DownloadThumbnails(
 
 		blobID := t.ThumbBlobID
 		if blobID == "" {
-			blobID = sess.keyRing.DeriveBlobID(syncproto.BlobKindThumb, t.ThumbPlainSHA)
+			if cred, ok, _ := m.store.GetBlobCredential(ctx, sess.vaultEpoch, syncproto.BlobKindThumb, t.ThumbPlainSHA); ok {
+				blobID = cred.BlobID
+				crypto.ZeroBytes(cred.BlobDEK)
+			} else if !sess.keyRing.IsForwardSecure() {
+				blobID = sess.keyRing.DeriveBlobID(syncproto.BlobKindThumb, t.ThumbPlainSHA)
+			}
 			t.ThumbBlobID = blobID
+		}
+		if blobID == "" {
+			m.removePendingThumb(sess.gen, t.ItemID)
+			continue
 		}
 		toDownload = append(toDownload, t)
 
@@ -580,7 +614,15 @@ func (m *BlobTransferManager) EnsureBlobsUploaded(
 		if loadErr != nil {
 			return fmt.Errorf("load local %s %s for upload: %w", sp.Kind, sp.PlainSHA, loadErr)
 		}
-		cipherBytes, encErr := sess.keyRing.EncryptBlob(sess.userID, sess.vaultEpoch, sp.Kind, sp.PlainSHA, plainBytes)
+		var (
+			cipherBytes []byte
+			encErr      error
+		)
+		if sess.keyRing.IsForwardSecure() {
+			cipherBytes, encErr = crypto.EncryptBlobWithDEK(sp.BlobDEK, sess.userID, sess.vaultEpoch, sp.Kind, sp.PlainSHA, bid, plainBytes)
+		} else {
+			cipherBytes, encErr = sess.keyRing.EncryptBlob(sess.userID, sess.vaultEpoch, sp.Kind, sp.PlainSHA, plainBytes)
+		}
 		if encErr != nil {
 			return fmt.Errorf("encrypt %s %s: %w", sp.Kind, sp.PlainSHA, encErr)
 		}
@@ -862,7 +904,15 @@ func (m *BlobTransferManager) EnqueuePrefetches(sess sessionSnapshot, items []st
 		}
 		bid := p.RemoteBlobID
 		if bid == "" {
-			bid = sess.keyRing.DeriveBlobID(syncproto.BlobKindBlob, p.PlainBlobSHA)
+			if cred, ok, _ := m.store.GetBlobCredential(context.Background(), sess.vaultEpoch, syncproto.BlobKindBlob, p.PlainBlobSHA); ok {
+				bid = cred.BlobID
+				crypto.ZeroBytes(cred.BlobDEK)
+			} else if !sess.keyRing.IsForwardSecure() {
+				bid = sess.keyRing.DeriveBlobID(syncproto.BlobKindBlob, p.PlainBlobSHA)
+			}
+		}
+		if bid == "" {
+			continue
 		}
 		m.prefetchQueued[qKey] = struct{}{}
 		m.prefetchQueue = append(m.prefetchQueue, prefetchTask{

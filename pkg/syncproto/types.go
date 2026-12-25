@@ -21,6 +21,8 @@ const (
 	ErrCodeDeviceRevoked      = "ERR_DEVICE_REVOKED"
 	ErrCodeAuthBusy           = "ERR_AUTH_BUSY"
 	ErrCodeVaultEpochMismatch = "ERR_VAULT_EPOCH_MISMATCH"
+	ErrCodeVaultKeyGenStale   = "ERR_VAULT_KEY_GEN_STALE"
+	ErrCodeRatchetConflict    = "ERR_RATCHET_CONFLICT"
 	ErrCodeQuotaExceeded      = "ERR_QUOTA_EXCEEDED"
 	ErrCodeBlobSizeMismatch   = "ERR_BLOB_SIZE_MISMATCH"
 	ErrCodeMissingBlob        = "ERR_MISSING_BLOB"
@@ -66,6 +68,7 @@ const (
 const (
 	WSFramePoke          = "poke"
 	WSFrameVaultReset    = "vault_reset"
+	WSFrameVaultRatchet  = "vault_ratchet"
 	WSFrameDeviceRevoked = "device_revoked"
 )
 
@@ -129,6 +132,7 @@ type ClipItemPayload struct {
 	Formats       []FormatPayload   `json:"formats"`
 	ThumbPlainSHA string            `json:"thumbPlainSha,omitempty"`
 	ThumbBlobID   string            `json:"thumbBlobId,omitempty"`
+	ThumbBlobDEK  []byte            `json:"thumbBlobDek,omitempty"`
 }
 
 // FormatPayload 描述剪贴板条目的单个 UTI 格式载荷（<=16KB 内联，>16KB 外部内容寻址）。
@@ -138,6 +142,7 @@ type FormatPayload struct {
 	InlineData   []byte `json:"inlineData,omitempty"`
 	PlainBlobSHA string `json:"plainBlobSha,omitempty"`
 	RemoteBlobID string `json:"remoteBlobId,omitempty"`
+	BlobDEK      []byte `json:"blobDek,omitempty"`
 }
 
 // CollectionPayload 为 entity_type = "collection" 的加密前明文 JSON 载荷。
@@ -256,6 +261,7 @@ type ErrorResponse struct {
 	Code           string   `json:"code"`
 	Message        string   `json:"message"`
 	MissingBlobIDs []string `json:"missingBlobIds,omitempty"`
+	CurrentKeyGen  int      `json:"currentKeyGen,omitempty"`
 }
 
 // RegisterRequest 为 POST /api/v1/auth/register 请求体。
@@ -312,31 +318,73 @@ type RenameDeviceRequest struct {
 type VaultMetadata struct {
 	Initialized     bool   `json:"initialized"`
 	VaultEpoch      int    `json:"vaultEpoch"`
+	KeyGen          int    `json:"keyGen,omitempty"`
+	VaultPubKey     []byte `json:"vaultPubKey,omitempty"`
 	VaultSalt       []byte `json:"vaultSalt,omitempty"`
 	KDFTime         int    `json:"kdfTime,omitempty"`
 	KDFMemoryKB     int    `json:"kdfMemoryKB,omitempty"`
 	KDFThreads      int    `json:"kdfThreads,omitempty"`
 	WrappedVaultKey []byte `json:"wrappedVaultKey,omitempty"`
+	WrappedChainKey []byte `json:"wrappedChainKey,omitempty"`
 }
 
-// PutVaultRequest 为 PUT /api/v1/vault 请求体（初始化或修改同步主密码重包 VaultKey）。
+// PutVaultRequest 为 PUT /api/v1/vault 请求体（初始化或修改同步主密码重包保险库密钥）。
 type PutVaultRequest struct {
 	ExpectedEpoch   int    `json:"expectedEpoch"`
+	KeyGen          int    `json:"keyGen,omitempty"`
+	VaultPubKey     []byte `json:"vaultPubKey,omitempty"`
 	VaultSalt       []byte `json:"vaultSalt"`
 	KDFTime         int    `json:"kdfTime"`
 	KDFMemoryKB     int    `json:"kdfMemoryKB"`
 	KDFThreads      int    `json:"kdfThreads"`
 	WrappedVaultKey []byte `json:"wrappedVaultKey"`
+	WrappedChainKey []byte `json:"wrappedChainKey,omitempty"`
 }
 
 // ResetVaultRequest 为 POST /api/v1/vault/reset 请求体（重置云端保险库并递增 vault_epoch）。
 type ResetVaultRequest struct {
 	ExpectedEpoch   int    `json:"expectedEpoch"`
+	KeyGen          int    `json:"keyGen,omitempty"`
+	VaultPubKey     []byte `json:"vaultPubKey,omitempty"`
 	VaultSalt       []byte `json:"vaultSalt"`
 	KDFTime         int    `json:"kdfTime"`
 	KDFMemoryKB     int    `json:"kdfMemoryKB"`
 	KDFThreads      int    `json:"kdfThreads"`
 	WrappedVaultKey []byte `json:"wrappedVaultKey"`
+	WrappedChainKey []byte `json:"wrappedChainKey,omitempty"`
+}
+
+// RatchetEntityHeader 为 GET /api/v1/vault/ratchet-headers 返回的单条存活实体 78B DEK 头部快照（零载荷体下载）。
+type RatchetEntityHeader struct {
+	EntityType string `json:"entityType"`
+	EntityID   string `json:"entityId"`
+	ServerSeq  int64  `json:"serverSeq"`
+	DekWrap    []byte `json:"dekWrap"`
+	BodySHA256 []byte `json:"bodySha256"`
+}
+
+// RatchetHeadersResponse 为 GET /api/v1/vault/ratchet-headers 响应体。
+type RatchetHeadersResponse struct {
+	VaultEpoch int                   `json:"vaultEpoch"`
+	KeyGen     int                   `json:"keyGen"`
+	Items      []RatchetEntityHeader `json:"items"`
+}
+
+// RatchetEntityUpdate 为 POST /api/v1/vault/ratchet 提交的单条存活实体重包后的 78B DEK 头部。
+type RatchetEntityUpdate struct {
+	EntityType  string `json:"entityType"`
+	EntityID    string `json:"entityId"`
+	ExpectedSeq int64  `json:"expectedSeq"`
+	NewDekWrap  []byte `json:"newDekWrap"`
+}
+
+// RatchetVaultRequest 为 POST /api/v1/vault/ratchet 请求体（原子推进前向安全棘轮代数并重包存活实体 DEK 头部）。
+type RatchetVaultRequest struct {
+	VaultEpoch      int                   `json:"vaultEpoch"`
+	ExpectedKeyGen  int                   `json:"expectedKeyGen"`
+	NewKeyGen       int                   `json:"newKeyGen"`
+	WrappedChainKey []byte                `json:"wrappedChainKey"`
+	Items           []RatchetEntityUpdate `json:"items,omitempty"`
 }
 
 // PresignUploadItem 描述单个待上传加密 Blob 元信息。
@@ -446,6 +494,7 @@ type PullResponse struct {
 	ResetRequired  bool         `json:"resetRequired,omitempty"`
 	MinRetainedSeq int64        `json:"minRetainedSeq,omitempty"`
 	HighSeq        int64        `json:"highSeq,omitempty"`
+	KeyGen         int          `json:"keyGen,omitempty"`
 	UsedBytes      int64        `json:"usedBytes"`
 	QuotaBytes     int64        `json:"quotaBytes"`
 }
@@ -456,4 +505,5 @@ type WSControlFrame struct {
 	LatestSeq    int64  `json:"latestSeq,omitempty"`
 	FromDeviceID string `json:"fromDeviceId,omitempty"`
 	VaultEpoch   int    `json:"vaultEpoch,omitempty"`
+	KeyGen       int    `json:"keyGen,omitempty"`
 }

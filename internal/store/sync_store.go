@@ -50,6 +50,8 @@ func (s *SQLiteStore) ClearSyncBinding(ctx context.Context) error {
 		{syncMetaBoundUserID, ""},
 		{syncMetaBoundUsername, ""},
 		{syncMetaBoundDeviceID, ""},
+		{syncMetaKeyGen, "0"},
+		{syncMetaPendingFSRatchet, "0"},
 		{syncMetaLastPulledSeq, "0"},
 		{syncMetaInitialSyncDone, "0"},
 		{syncMetaPhraseReplayAfter, ""},
@@ -60,6 +62,9 @@ func (s *SQLiteStore) ClearSyncBinding(ctx context.Context) error {
 	}
 
 	if _, err := tx.ExecContext(ctx, `DELETE FROM sync_outbox`); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM sync_blob_keys`); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -83,6 +88,7 @@ func (s *SQLiteStore) ResetLocalDataForAccountSwitch(ctx context.Context) error 
 		`DELETE FROM scratch_notes`,
 		`DELETE FROM sync_outbox`,
 		`DELETE FROM synced_blobs`,
+		`DELETE FROM sync_blob_keys`,
 		`DELETE FROM sync_collection_links`,
 		`DELETE FROM sync_meta`,
 	} {
@@ -108,6 +114,15 @@ func (s *SQLiteStore) ResetForNewVaultEpoch(ctx context.Context, newEpoch int, n
 	if _, err := tx.ExecContext(ctx, `DELETE FROM synced_blobs`); err != nil {
 		return err
 	}
+	if prev.VaultEpoch != newEpoch {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM sync_blob_keys`); err != nil {
+			return err
+		}
+	} else {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM sync_blob_keys WHERE vault_epoch != ?`, newEpoch); err != nil {
+			return err
+		}
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM sync_outbox`); err != nil {
 		return err
 	}
@@ -115,8 +130,14 @@ func (s *SQLiteStore) ResetForNewVaultEpoch(ctx context.Context, newEpoch int, n
 		return err
 	}
 
+	nextKeyGen := "0"
+	if prev.VaultEpoch == newEpoch && prev.KeyGen > 0 {
+		nextKeyGen = strconv.Itoa(prev.KeyGen)
+	}
 	for _, kv := range [][2]string{
 		{syncMetaVaultEpoch, strconv.Itoa(newEpoch)},
+		{syncMetaKeyGen, nextKeyGen},
+		{syncMetaPendingFSRatchet, "0"},
 		{syncMetaLastPulledSeq, "0"},
 		{syncMetaLastSyncAt, "0"},
 		{syncMetaInitialSyncDone, "0"},
@@ -1360,6 +1381,9 @@ func (s *SQLiteStore) ApplyRemoteBatch(ctx context.Context, input RemoteBatchInp
 			}
 
 			knownRemoteBlobIDs = append(knownRemoteBlobIDs, collectPayloadRemoteBlobIDs(ent.Clip)...)
+			if err := savePayloadBlobKeysTx(ctx, tx, vaultEpoch, ent.Clip); err != nil {
+				return nil, err
+			}
 
 			remoteClip := *ent.Clip
 			if remoteClip.ID == "" {

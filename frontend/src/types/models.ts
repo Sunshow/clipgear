@@ -228,6 +228,8 @@ export interface SyncStatus {
   username: string
   vaultInitialized: boolean
   vaultEpoch: number
+  forwardSecrecy?: boolean
+  keyGen?: number
   usedBytes: number
   quotaBytes: number
   lastSyncAt: number

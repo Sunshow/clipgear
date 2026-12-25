@@ -96,6 +96,7 @@ type MinioConfig struct {
 type MinioStore struct {
 	bucket         string
 	region         string
+	isR2           bool
 	internalClient *minio.Client
 	publicClient   *minio.Client
 }
@@ -112,14 +113,19 @@ func NewMinioStore(cfg MinioConfig) (*MinioStore, error) {
 		return nil, errors.New("s3 access key and secret key are required")
 	}
 
-	region := strings.TrimSpace(cfg.Region)
-	if region == "" {
-		region = "us-east-1"
-	}
-
 	internalHost, internalSSL, err := ParseS3Endpoint(cfg.Endpoint, cfg.UseSSL)
 	if err != nil {
 		return nil, fmt.Errorf("parse S3_ENDPOINT: %w", err)
+	}
+	isR2 := strings.HasSuffix(strings.ToLower(strings.Split(internalHost, ":")[0]), ".r2.cloudflarestorage.com")
+
+	region := strings.TrimSpace(cfg.Region)
+	if region == "" {
+		if isR2 {
+			region = "auto"
+		} else {
+			region = "us-east-1"
+		}
 	}
 
 	publicRaw := strings.TrimSpace(cfg.PublicEndpoint)
@@ -163,15 +169,24 @@ func NewMinioStore(cfg MinioConfig) (*MinioStore, error) {
 	return &MinioStore{
 		bucket:         bucket,
 		region:         region,
+		isR2:           isR2,
 		internalClient: internalClient,
 		publicClient:   publicClient,
 	}, nil
 }
 
 // EnsureBucket 检查目标 Bucket 是否存在，不存在则尝试自动创建。
+// 针对 Cloudflare R2 Free Tier 最小权限（单桶 Object Read & Write）API Token，若桶级 HEAD/MakeBucket 返回 AccessDenied，
+// 自动降级通过无副作用的对象级 StatObject 探活，避免强制要求账号级 Admin 令牌。
 func (s *MinioStore) EnsureBucket(ctx context.Context) error {
 	exists, err := s.internalClient.BucketExists(ctx, s.bucket)
 	if err != nil {
+		errResp := minio.ToErrorResponse(err)
+		if s.isR2 && (errResp.StatusCode == http.StatusForbidden || errResp.Code == "AccessDenied") {
+			if _, statErr := s.StatObject(ctx, ".clipgear-r2-probe"); errors.Is(statErr, ErrObjectNotFound) || statErr == nil {
+				return nil
+			}
+		}
 		return fmt.Errorf("check s3 bucket %q: %w", s.bucket, err)
 	}
 	if exists {
@@ -181,6 +196,11 @@ func (s *MinioStore) EnsureBucket(ctx context.Context) error {
 		errResp := minio.ToErrorResponse(err)
 		if errResp.Code == "BucketAlreadyOwnedByYou" || errResp.Code == "BucketAlreadyExists" {
 			return nil
+		}
+		if s.isR2 && (errResp.StatusCode == http.StatusForbidden || errResp.Code == "AccessDenied") {
+			if _, statErr := s.StatObject(ctx, ".clipgear-r2-probe"); errors.Is(statErr, ErrObjectNotFound) || statErr == nil {
+				return nil
+			}
 		}
 		return fmt.Errorf("create s3 bucket %q: %w", s.bucket, err)
 	}

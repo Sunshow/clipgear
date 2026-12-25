@@ -47,10 +47,17 @@ type SyncBinding struct {
 	LastBoundUserID    string
 	LastBoundUsername  string
 	VaultEpoch         int
+	KeyGen             int
+	PendingFSRatchet   bool
 	LastPulledSeq      int64
 	LastSyncAt         int64
 	PhraseReplayAfter  *int64
 	InitialSyncDone    bool
+}
+
+type BlobCredential struct {
+	BlobID  string
+	BlobDEK []byte
 }
 
 type OutboxCandidate struct {
@@ -181,6 +188,11 @@ type Store interface {
 	FilterUnsyncedBlobs(ctx context.Context, vaultEpoch int, blobIDs []string) ([]string, error)
 	MarkBlobsSynced(ctx context.Context, vaultEpoch int, blobIDs []string, nowMs int64) error
 	UnmarkBlobsSynced(ctx context.Context, blobIDs []string) error
+	SetSyncKeyGen(ctx context.Context, keyGen int, clearPendingRatchet bool) error
+	MarkPendingFSRatchet(ctx context.Context) error
+	GetOrCreateBlobCredential(ctx context.Context, vaultEpoch int, kind, plainSHA string) (BlobCredential, error)
+	GetBlobCredential(ctx context.Context, vaultEpoch int, kind, plainSHA string) (BlobCredential, bool, error)
+	PurgeUnreferencedBlobKeys(ctx context.Context, vaultEpoch int) error
 	ApplyRemoteBatch(ctx context.Context, input RemoteBatchInput) (*ApplyRemoteResult, error)
 	FinalizeSnapshotReconciliation(ctx context.Context, prevLastSyncAt int64, aliveClipIDs, aliveColIDs, aliveLinkIDs map[string]struct{}, nowMs int64) (changed bool, err error)
 	FinalizePhraseSnapshotReconciliation(ctx context.Context, prevLastSyncAt int64, aliveGroupIDs, aliveSlotIDs map[string]struct{}, nowMs int64) (changed bool, err error)

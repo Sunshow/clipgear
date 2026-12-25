@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"clipgear/internal/server/auth"
+	"clipgear/pkg/crypto"
 	"clipgear/pkg/syncproto"
 )
 
@@ -725,14 +726,23 @@ func (r *MemoryRepo) PutVault(ctx context.Context, userID string, req syncproto.
 		if req.ExpectedEpoch != 0 {
 			return syncproto.VaultMetadata{}, ErrVaultEpochMismatch
 		}
+		if req.KeyGen > 1 {
+			return syncproto.VaultMetadata{}, fmt.Errorf("%w: initial vault keyGen must be 0 or 1", ErrInvalidInput)
+		}
+		if err := validateVaultWriteShape(req.KeyGen, req.VaultPubKey, req.WrappedVaultKey, req.WrappedChainKey); err != nil {
+			return syncproto.VaultMetadata{}, err
+		}
 		meta := syncproto.VaultMetadata{
 			Initialized:     true,
 			VaultEpoch:      1,
+			KeyGen:          req.KeyGen,
+			VaultPubKey:     bytes.Clone(req.VaultPubKey),
 			VaultSalt:       bytes.Clone(req.VaultSalt),
 			KDFTime:         req.KDFTime,
 			KDFMemoryKB:     req.KDFMemoryKB,
 			KDFThreads:      req.KDFThreads,
 			WrappedVaultKey: bytes.Clone(req.WrappedVaultKey),
+			WrappedChainKey: bytes.Clone(req.WrappedChainKey),
 		}
 		r.vaults[uid] = &memVaultRecord{meta: meta, updatedAt: nowMs}
 		return cloneVaultMetadata(meta), nil
@@ -741,14 +751,40 @@ func (r *MemoryRepo) PutVault(ctx context.Context, userID string, req syncproto.
 	if req.ExpectedEpoch != existing.meta.VaultEpoch {
 		return syncproto.VaultMetadata{}, ErrVaultEpochMismatch
 	}
+	effectiveKeyGen := existing.meta.KeyGen
+	effectivePubKey := existing.meta.VaultPubKey
+	effectiveWrappedCK := existing.meta.WrappedChainKey
+	if existing.meta.KeyGen > 0 {
+		// v2 前向安全保险库改密时保持当前公钥与当前棘轮封装 ChainKey 不变（禁止降级为 v1 或篡改公钥）
+		if req.KeyGen != 0 && req.KeyGen != existing.meta.KeyGen {
+			return syncproto.VaultMetadata{}, &StaleKeyGenError{CurrentKeyGen: existing.meta.KeyGen}
+		}
+		if len(req.VaultPubKey) > 0 && !bytes.Equal(req.VaultPubKey, existing.meta.VaultPubKey) {
+			return syncproto.VaultMetadata{}, fmt.Errorf("%w: vault public key cannot change without reset", ErrInvalidInput)
+		}
+		if len(req.WrappedChainKey) > 0 {
+			effectiveWrappedCK = req.WrappedChainKey
+		}
+	} else if req.KeyGen > 0 {
+		effectiveKeyGen = req.KeyGen
+		effectivePubKey = req.VaultPubKey
+		effectiveWrappedCK = req.WrappedChainKey
+	}
+	if err := validateVaultWriteShape(effectiveKeyGen, effectivePubKey, req.WrappedVaultKey, effectiveWrappedCK); err != nil {
+		return syncproto.VaultMetadata{}, err
+	}
+
 	meta := syncproto.VaultMetadata{
 		Initialized:     true,
 		VaultEpoch:      existing.meta.VaultEpoch,
+		KeyGen:          effectiveKeyGen,
+		VaultPubKey:     bytes.Clone(effectivePubKey),
 		VaultSalt:       bytes.Clone(req.VaultSalt),
 		KDFTime:         req.KDFTime,
 		KDFMemoryKB:     req.KDFMemoryKB,
 		KDFThreads:      req.KDFThreads,
 		WrappedVaultKey: bytes.Clone(req.WrappedVaultKey),
+		WrappedChainKey: bytes.Clone(effectiveWrappedCK),
 	}
 	existing.meta = meta
 	existing.updatedAt = nowMs
@@ -765,6 +801,12 @@ func (r *MemoryRepo) ResetVault(ctx context.Context, userID string, req syncprot
 	}
 	if len(req.VaultSalt) == 0 || len(req.WrappedVaultKey) == 0 || req.KDFTime <= 0 || req.KDFMemoryKB <= 0 || req.KDFThreads <= 0 {
 		return nil, fmt.Errorf("%w: invalid reset vault parameters", ErrInvalidInput)
+	}
+	if req.KeyGen > 1 {
+		return nil, fmt.Errorf("%w: reset vault initial keyGen must be 0 or 1", ErrInvalidInput)
+	}
+	if err := validateVaultWriteShape(req.KeyGen, req.VaultPubKey, req.WrappedVaultKey, req.WrappedChainKey); err != nil {
+		return nil, err
 	}
 	nowMs = resolveNowMs(nowMs)
 
@@ -805,11 +847,14 @@ func (r *MemoryRepo) ResetVault(ctx context.Context, userID string, req syncprot
 	meta := syncproto.VaultMetadata{
 		Initialized:     true,
 		VaultEpoch:      newEpoch,
+		KeyGen:          req.KeyGen,
+		VaultPubKey:     bytes.Clone(req.VaultPubKey),
 		VaultSalt:       bytes.Clone(req.VaultSalt),
 		KDFTime:         req.KDFTime,
 		KDFMemoryKB:     req.KDFMemoryKB,
 		KDFThreads:      req.KDFThreads,
 		WrappedVaultKey: bytes.Clone(req.WrappedVaultKey),
+		WrappedChainKey: bytes.Clone(req.WrappedChainKey),
 	}
 	r.vaults[uid] = &memVaultRecord{meta: meta, updatedAt: nowMs}
 
@@ -817,6 +862,149 @@ func (r *MemoryRepo) ResetVault(ctx context.Context, userID string, req syncprot
 		Vault:         cloneVaultMetadata(meta),
 		DeletedS3Keys: deletedS3Keys,
 	}, nil
+}
+
+func (r *MemoryRepo) GetRatchetHeaders(ctx context.Context, userID string, vaultEpoch int) (*syncproto.RatchetHeadersResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	uid, ok := parseLookupUserID(userID)
+	if !ok {
+		return nil, ErrUserNotFound
+	}
+
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	if _, exists := r.users[uid]; !exists {
+		return nil, ErrUserNotFound
+	}
+	v, initialized := r.vaults[uid]
+	if !initialized || v.meta.VaultEpoch != vaultEpoch {
+		return nil, ErrVaultEpochMismatch
+	}
+	if v.meta.KeyGen < 1 {
+		return nil, fmt.Errorf("%w: vault is not forward-secure v2", ErrInvalidInput)
+	}
+
+	entMap := r.entities[uid]
+	headers := make([]syncproto.RatchetEntityHeader, 0, len(entMap))
+	for _, ent := range entMap {
+		if ent.DeletedAt != nil {
+			continue
+		}
+		hdr, _, bodySHA, _, splitErr := crypto.SplitEntityEnvelopeV2(ent.Ciphertext)
+		if splitErr != nil {
+			return nil, fmt.Errorf("%w: corrupt v2 entity envelope (%s/%s)", ErrInvalidInput, ent.EntityType, ent.EntityID)
+		}
+		headers = append(headers, syncproto.RatchetEntityHeader{
+			EntityType: ent.EntityType,
+			EntityID:   ent.EntityID,
+			ServerSeq:  ent.ServerSeq,
+			DekWrap:    hdr,
+			BodySHA256: bodySHA,
+		})
+	}
+	sort.Slice(headers, func(i, j int) bool {
+		if headers[i].EntityType != headers[j].EntityType {
+			return headers[i].EntityType < headers[j].EntityType
+		}
+		return headers[i].EntityID < headers[j].EntityID
+	})
+
+	return &syncproto.RatchetHeadersResponse{
+		VaultEpoch: v.meta.VaultEpoch,
+		KeyGen:     v.meta.KeyGen,
+		Items:      headers,
+	}, nil
+}
+
+func (r *MemoryRepo) RatchetVault(ctx context.Context, userID string, req syncproto.RatchetVaultRequest, nowMs int64) (syncproto.VaultMetadata, error) {
+	if err := ctx.Err(); err != nil {
+		return syncproto.VaultMetadata{}, err
+	}
+	uid, ok := parseLookupUserID(userID)
+	if !ok {
+		return syncproto.VaultMetadata{}, ErrUserNotFound
+	}
+	if req.ExpectedKeyGen < 1 || req.NewKeyGen != req.ExpectedKeyGen+1 {
+		return syncproto.VaultMetadata{}, fmt.Errorf("%w: newKeyGen must equal expectedKeyGen + 1", ErrInvalidInput)
+	}
+	if len(req.WrappedChainKey) != crypto.WrappedChainKeyLen || req.WrappedChainKey[0] != crypto.CipherVersionV2 {
+		return syncproto.VaultMetadata{}, fmt.Errorf("%w: invalid wrappedChainKey", ErrInvalidInput)
+	}
+	nowMs = resolveNowMs(nowMs)
+
+	seenUpd := make(map[entityKey]syncproto.RatchetEntityUpdate, len(req.Items))
+	for _, upd := range req.Items {
+		if !isValidEntityType(upd.EntityType) || strings.TrimSpace(upd.EntityID) == "" || upd.ExpectedSeq <= 0 {
+			return syncproto.VaultMetadata{}, fmt.Errorf("%w: invalid ratchet entity update", ErrInvalidInput)
+		}
+		if len(upd.NewDekWrap) != crypto.EntityHeaderLenV2 {
+			return syncproto.VaultMetadata{}, fmt.Errorf("%w: newDekWrap must be %d bytes", ErrInvalidInput, crypto.EntityHeaderLenV2)
+		}
+		_, hdrGen, err := crypto.InspectEntityHeaderV2(upd.NewDekWrap)
+		if err != nil || hdrGen != req.NewKeyGen {
+			return syncproto.VaultMetadata{}, fmt.Errorf("%w: newDekWrap keyGen mismatch", ErrInvalidInput)
+		}
+		ek := entityKey{entityType: upd.EntityType, entityID: upd.EntityID}
+		if _, dup := seenUpd[ek]; dup {
+			return syncproto.VaultMetadata{}, fmt.Errorf("%w: duplicate ratchet entity update", ErrInvalidInput)
+		}
+		seenUpd[ek] = upd
+	}
+
+	unlock := r.lockUser(uid)
+	defer unlock()
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if _, exists := r.users[uid]; !exists {
+		return syncproto.VaultMetadata{}, ErrUserNotFound
+	}
+	v, initialized := r.vaults[uid]
+	if !initialized || v.meta.VaultEpoch != req.VaultEpoch {
+		return syncproto.VaultMetadata{}, ErrVaultEpochMismatch
+	}
+	if v.meta.KeyGen < 1 {
+		return syncproto.VaultMetadata{}, fmt.Errorf("%w: vault is not forward-secure v2", ErrInvalidInput)
+	}
+	if v.meta.KeyGen != req.ExpectedKeyGen {
+		return syncproto.VaultMetadata{}, &StaleKeyGenError{CurrentKeyGen: v.meta.KeyGen}
+	}
+
+	entMap := r.entities[uid]
+	aliveCount := 0
+	for ek, ent := range entMap {
+		if ent.DeletedAt != nil {
+			continue
+		}
+		aliveCount++
+		upd, ok := seenUpd[ek]
+		if !ok || upd.ExpectedSeq != ent.ServerSeq {
+			return syncproto.VaultMetadata{}, ErrRatchetConflict
+		}
+		if len(ent.Ciphertext) < crypto.EntityHeaderLenV2+crypto.EntityMinBodyLenV2 {
+			return syncproto.VaultMetadata{}, ErrRatchetConflict
+		}
+	}
+	if aliveCount != len(seenUpd) {
+		return syncproto.VaultMetadata{}, ErrRatchetConflict
+	}
+
+	for ek, upd := range seenUpd {
+		ent := entMap[ek]
+		newCT := make([]byte, len(ent.Ciphertext))
+		copy(newCT[:crypto.EntityHeaderLenV2], upd.NewDekWrap)
+		copy(newCT[crypto.EntityHeaderLenV2:], ent.Ciphertext[crypto.EntityHeaderLenV2:])
+		ent.Ciphertext = newCT
+	}
+
+	v.meta.KeyGen = req.NewKeyGen
+	v.meta.WrappedChainKey = bytes.Clone(req.WrappedChainKey)
+	v.updatedAt = nowMs
+	return cloneVaultMetadata(v.meta), nil
 }
 
 func (r *MemoryRepo) PrepareBlobUploads(
@@ -1230,6 +1418,20 @@ func (r *MemoryRepo) PushEntities(
 	if !initialized || v.meta.VaultEpoch != vaultEpoch {
 		return nil, ErrVaultEpochMismatch
 	}
+	if v.meta.KeyGen >= 1 {
+		for _, it := range items {
+			if it.DeletedAt != nil {
+				continue
+			}
+			_, _, _, itemGen, splitErr := crypto.SplitEntityEnvelopeV2(it.Ciphertext)
+			if splitErr != nil {
+				return nil, &StaleKeyGenError{CurrentKeyGen: v.meta.KeyGen}
+			}
+			if itemGen != v.meta.KeyGen {
+				return nil, &StaleKeyGenError{CurrentKeyGen: v.meta.KeyGen}
+			}
+		}
+	}
 
 	if len(requiredBlobs) > 0 {
 		blobMap := r.blobs[uid]
@@ -1350,6 +1552,7 @@ func (r *MemoryRepo) PullChanges(
 			ResetRequired:  true,
 			MinRetainedSeq: minRetained,
 			HighSeq:        highSeq,
+			KeyGen:         v.meta.KeyGen,
 			UsedBytes:      u.UsedBytes,
 			QuotaBytes:     u.QuotaBytes,
 		}, nil
@@ -1392,6 +1595,7 @@ func (r *MemoryRepo) PullChanges(
 		ResetRequired:  false,
 		MinRetainedSeq: minRetained,
 		HighSeq:        highSeq,
+		KeyGen:         v.meta.KeyGen,
 		UsedBytes:      u.UsedBytes,
 		QuotaBytes:     u.QuotaBytes,
 	}, nil
