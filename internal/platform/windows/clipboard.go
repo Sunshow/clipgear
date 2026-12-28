@@ -21,6 +21,7 @@ import (
 
 	"clipgear/internal/platform"
 	"clipgear/internal/platform/wincodec"
+	"clipgear/internal/shortcut"
 	"clipgear/pkg/model"
 )
 
@@ -51,23 +52,43 @@ type Adapter struct {
 	stubbornBatch  []uintptr
 	savedFrontHwnd uintptr
 	minimizedAt    time.Time
+
+	scMu            sync.Mutex
+	scOnce          sync.Once
+	tapTracker      *shortcut.TapTracker
+	sidedCombos     map[string]winComboBinding
+	hookThreadID    uint32
+	hookStopDone    chan struct{}
+	winPhysHeld     shortcut.PhysMod
+	swallowedVK     uint32
+	recordingActive atomic.Bool
 }
 
 var (
-	_ platform.ClipboardProvider  = (*Adapter)(nil)
-	_ platform.AppDetector        = (*Adapter)(nil)
-	_ platform.WindowIntegration  = (*Adapter)(nil)
-	_ platform.CredentialStore    = (*Adapter)(nil)
-	_ platform.ScreenCapturer     = (*Adapter)(nil)
-	_ platform.InputSourceManager = (*Adapter)(nil)
-	_ platform.SleepInhibitor     = (*Adapter)(nil)
+	_ platform.ClipboardProvider               = (*Adapter)(nil)
+	_ platform.AppDetector                     = (*Adapter)(nil)
+	_ platform.WindowIntegration               = (*Adapter)(nil)
+	_ platform.CredentialStore                 = (*Adapter)(nil)
+	_ platform.ScreenCapturer                  = (*Adapter)(nil)
+	_ platform.InputSourceManager              = (*Adapter)(nil)
+	_ platform.SleepInhibitor                  = (*Adapter)(nil)
+	_ platform.SelectiveGlobalShortcutProvider = (*Adapter)(nil)
+	_ platform.ShortcutRecordingNotifier       = (*Adapter)(nil)
 )
 
 func NewAdapter() *Adapter {
-	return &Adapter{
+	a := &Adapter{
 		appPaths: make(map[string]string),
 		appNames: make(map[string]string),
 	}
+	a.initSpecialShortcuts()
+	return a
+}
+
+func (a *Adapter) Close() error {
+	a.closeSpecialShortcuts()
+	_ = a.SetPreventSleep(false, false)
+	return nil
 }
 
 var (

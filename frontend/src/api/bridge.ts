@@ -65,6 +65,7 @@ export interface BackendAPI {
   openSettingsTab(tab: string): Promise<void>
   consumePendingSettingsTab(): Promise<string>
   setContextMenuOpen(open: boolean): Promise<void>
+  setShortcutRecording?(active: boolean): Promise<void>
   quitApp(): Promise<void>
   getSyncStatus(): Promise<SyncStatus>
   checkSyncAccountSwitch(serverUrl: string, username: string): Promise<SyncAccountSwitchCheck>
@@ -183,6 +184,7 @@ export const defaultBackendAPI: BackendAPI = {
   openSettingsTab: (tab) => Call.ByName(BINDING_PREFIX + 'OpenSettingsTab', tab),
   consumePendingSettingsTab: () => Call.ByName(BINDING_PREFIX + 'ConsumePendingSettingsTab'),
   setContextMenuOpen: (open) => Call.ByName(BINDING_PREFIX + 'SetContextMenuOpen', open),
+  setShortcutRecording: (active) => Call.ByName(BINDING_PREFIX + 'SetShortcutRecording', active),
   quitApp: () => Call.ByName(BINDING_PREFIX + 'QuitApp'),
   getSyncStatus: () => Call.ByName(BINDING_PREFIX + 'GetSyncStatus'),
   checkSyncAccountSwitch: (serverUrl, username) =>

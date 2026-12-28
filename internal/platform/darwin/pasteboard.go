@@ -23,27 +23,51 @@ import (
 	"unsafe"
 
 	"clipgear/internal/platform"
+	"clipgear/internal/shortcut"
 	"clipgear/pkg/model"
 )
+
+type darwinComboBinding struct {
+	id       int
+	keyCode  uint16
+	parsed   shortcut.Parsed
+	callback func()
+}
 
 type Adapter struct {
 	pollMu     sync.Mutex
 	pollNowCh  chan chan struct{}
 	stagingMu  sync.RWMutex
 	stagingDir string
+
+	scOpMu          sync.Mutex
+	scOnce          sync.Once
+	tapTracker      *shortcut.TapTracker
+	sidedCombos     map[string]darwinComboBinding
+	nextComboID     int
+	recordingActive bool
 }
 
 var (
-	_ platform.ClipboardProvider  = (*Adapter)(nil)
-	_ platform.AppDetector        = (*Adapter)(nil)
-	_ platform.WindowIntegration  = (*Adapter)(nil)
-	_ platform.ScreenCapturer     = (*Adapter)(nil)
-	_ platform.InputSourceManager = (*Adapter)(nil)
-	_ platform.SleepInhibitor     = (*Adapter)(nil)
+	_ platform.ClipboardProvider               = (*Adapter)(nil)
+	_ platform.AppDetector                     = (*Adapter)(nil)
+	_ platform.WindowIntegration               = (*Adapter)(nil)
+	_ platform.ScreenCapturer                  = (*Adapter)(nil)
+	_ platform.InputSourceManager              = (*Adapter)(nil)
+	_ platform.SleepInhibitor                  = (*Adapter)(nil)
+	_ platform.SelectiveGlobalShortcutProvider = (*Adapter)(nil)
+	_ platform.ShortcutRecordingNotifier       = (*Adapter)(nil)
 )
 
 func NewAdapter() *Adapter {
-	return &Adapter{}
+	a := &Adapter{}
+	a.initSpecialShortcuts()
+	return a
+}
+
+func (a *Adapter) Close() error {
+	a.closeSpecialShortcuts()
+	return nil
 }
 
 func (a *Adapter) SetCaptureStagingDir(dir string) {

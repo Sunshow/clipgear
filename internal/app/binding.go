@@ -15,6 +15,7 @@ import (
 	"clipgear/internal/config"
 	"clipgear/internal/history"
 	"clipgear/internal/platform"
+	"clipgear/internal/shortcut"
 	"clipgear/internal/sync"
 	"clipgear/internal/updater"
 	"clipgear/pkg/model"
@@ -55,6 +56,7 @@ type WindowController interface {
 	OpenSettingsTab(tab string)
 	ConsumePendingSettingsTab() string
 	SetContextMenuOpen(open bool)
+	SetShortcutRecording(active bool)
 	PromptSaveFile(defaultFilename string) (string, error)
 	PromptSelectDirectory(message string) (string, error)
 	RebindGlobalShortcut(oldShortcut, newShortcut string) error
@@ -588,143 +590,91 @@ func reservedShortcutsForOS(goos string) (sys map[string]string, popup map[strin
 }
 
 func canonicalizeShortcut(raw string) string {
+	return shortcut.Canonicalize(raw)
+}
+
+func normalizeOrKeepInvalidShortcut(raw string) (string, shortcut.Parsed, bool) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return ""
+		return "", shortcut.Parsed{}, true
 	}
-	parts := strings.Split(trimmed, "+")
-	var hasCtrl, hasAlt, hasShift, hasSuper bool
-	for i := 0; i < len(parts)-1; i++ {
-		switch strings.ToLower(strings.TrimSpace(parts[i])) {
-		case "ctrl", "control":
-			hasCtrl = true
-		case "alt", "option", "optionoralt":
-			hasAlt = true
-		case "shift":
-			hasShift = true
-		case "super", "cmd", "command", "cmdorctrl", "win":
-			hasSuper = true
-		}
+	p, ok := shortcut.Parse(trimmed)
+	if !ok {
+		return trimmed, shortcut.Parsed{}, false
 	}
-	key := strings.TrimSpace(parts[len(parts)-1])
-	switch strings.ToLower(key) {
-	case "return", "enter":
-		key = "Enter"
-	case "space":
-		key = "Space"
-	case "tab":
-		key = "Tab"
-	case "backspace":
-		key = "Backspace"
-	case "delete":
-		key = "Delete"
-	case "home":
-		key = "Home"
-	case "end":
-		key = "End"
-	case "up", "arrowup":
-		key = "ArrowUp"
-	case "down", "arrowdown":
-		key = "ArrowDown"
-	case "left", "arrowleft":
-		key = "ArrowLeft"
-	case "right", "arrowright":
-		key = "ArrowRight"
-	case "pageup", "page up":
-		key = "PageUp"
-	case "pagedown", "page down":
-		key = "PageDown"
-	default:
-		if len(key) == 1 {
-			key = strings.ToUpper(key)
-		} else if len(key) >= 2 && (key[0] == 'f' || key[0] == 'F') {
-			key = strings.ToUpper(key)
-		}
-	}
-	out := make([]string, 0, 5)
-	if hasCtrl {
-		out = append(out, "Ctrl")
-	}
-	if hasAlt {
-		out = append(out, "Alt")
-	}
-	if hasShift {
-		out = append(out, "Shift")
-	}
-	if hasSuper {
-		out = append(out, "Super")
-	}
-	out = append(out, key)
-	return strings.Join(out, "+")
+	return p.Canonical(), p, true
 }
 
 func validateAndNormalizeShortcutsForOS(goos string, c *config.AppConfig) error {
-	c.GlobalShortcut = canonicalizeShortcut(c.GlobalShortcut)
-	c.QuickPhraseShortcut = canonicalizeShortcut(c.QuickPhraseShortcut)
-	c.ScratchpadShortcut = canonicalizeShortcut(c.ScratchpadShortcut)
-	c.ScreenshotShortcut = canonicalizeShortcut(c.ScreenshotShortcut)
-	c.ColorPickerShortcut = canonicalizeShortcut(c.ColorPickerShortcut)
-	c.KeepAwakeShortcut = canonicalizeShortcut(c.KeepAwakeShortcut)
-	c.WinMinimizeAllShortcut = canonicalizeShortcut(c.WinMinimizeAllShortcut)
-	c.WinMaximizeShortcut = canonicalizeShortcut(c.WinMaximizeShortcut)
-	c.WinCenterShortcut = canonicalizeShortcut(c.WinCenterShortcut)
-	c.WinPrevMonitorShortcut = canonicalizeShortcut(c.WinPrevMonitorShortcut)
-	c.WinNextMonitorShortcut = canonicalizeShortcut(c.WinNextMonitorShortcut)
-	c.WinLeftHalfShortcut = canonicalizeShortcut(c.WinLeftHalfShortcut)
-	c.WinRightHalfShortcut = canonicalizeShortcut(c.WinRightHalfShortcut)
-	c.WinTopHalfShortcut = canonicalizeShortcut(c.WinTopHalfShortcut)
-	c.WinBottomHalfShortcut = canonicalizeShortcut(c.WinBottomHalfShortcut)
-	c.WinTopLeftShortcut = canonicalizeShortcut(c.WinTopLeftShortcut)
-	c.WinTopRightShortcut = canonicalizeShortcut(c.WinTopRightShortcut)
-	c.WinBottomLeftShortcut = canonicalizeShortcut(c.WinBottomLeftShortcut)
-	c.WinBottomRightShortcut = canonicalizeShortcut(c.WinBottomRightShortcut)
-	c.PlainPasteShortcut = canonicalizeShortcut(c.PlainPasteShortcut)
-	c.PrevTabShortcut = canonicalizeShortcut(c.PrevTabShortcut)
-	c.NextTabShortcut = canonicalizeShortcut(c.NextTabShortcut)
-
 	sysReserved, popupReserved := reservedShortcutsForOS(goos)
 
 	type entry struct {
 		label string
-		val   string
+		field *string
 		popup bool
 	}
 	entries := []entry{
-		{label: "全局唤起弹窗", val: c.GlobalShortcut, popup: false},
-		{label: "快捷短语面板", val: c.QuickPhraseShortcut, popup: false},
-		{label: "随手记面板", val: c.ScratchpadShortcut, popup: false},
-		{label: "全局截图", val: c.ScreenshotShortcut, popup: false},
-		{label: "屏幕取色", val: c.ColorPickerShortcut, popup: false},
-		{label: "切换阻止休眠", val: c.KeepAwakeShortcut, popup: false},
-		{label: "纯文本粘贴", val: c.PlainPasteShortcut, popup: true},
-		{label: "切换到左侧标签", val: c.PrevTabShortcut, popup: true},
-		{label: "切换到右侧标签", val: c.NextTabShortcut, popup: true},
-	}
-	for _, spec := range windowShortcutSpecs {
-		entries = append(entries, entry{
-			label: spec.Label,
-			val:   spec.GetRaw(*c),
-			popup: false,
-		})
+		{label: "全局唤起弹窗", field: &c.GlobalShortcut, popup: false},
+		{label: "快捷短语面板", field: &c.QuickPhraseShortcut, popup: false},
+		{label: "随手记面板", field: &c.ScratchpadShortcut, popup: false},
+		{label: "全局截图", field: &c.ScreenshotShortcut, popup: false},
+		{label: "屏幕取色", field: &c.ColorPickerShortcut, popup: false},
+		{label: "切换阻止休眠", field: &c.KeepAwakeShortcut, popup: false},
+		{label: "纯文本粘贴", field: &c.PlainPasteShortcut, popup: true},
+		{label: "切换到左侧标签", field: &c.PrevTabShortcut, popup: true},
+		{label: "切换到右侧标签", field: &c.NextTabShortcut, popup: true},
+		{label: "最小化全部窗口 / 恢复", field: &c.WinMinimizeAllShortcut, popup: false},
+		{label: "最大化当前窗口", field: &c.WinMaximizeShortcut, popup: false},
+		{label: "居中当前窗口", field: &c.WinCenterShortcut, popup: false},
+		{label: "移至上一屏幕", field: &c.WinPrevMonitorShortcut, popup: false},
+		{label: "移至下一屏幕", field: &c.WinNextMonitorShortcut, popup: false},
+		{label: "窗口左半屏", field: &c.WinLeftHalfShortcut, popup: false},
+		{label: "窗口右半屏", field: &c.WinRightHalfShortcut, popup: false},
+		{label: "窗口上半屏", field: &c.WinTopHalfShortcut, popup: false},
+		{label: "窗口下半屏", field: &c.WinBottomHalfShortcut, popup: false},
+		{label: "窗口左上角", field: &c.WinTopLeftShortcut, popup: false},
+		{label: "窗口右上角", field: &c.WinTopRightShortcut, popup: false},
+		{label: "窗口左下角", field: &c.WinBottomLeftShortcut, popup: false},
+		{label: "窗口右下角", field: &c.WinBottomRightShortcut, popup: false},
 	}
 
-	seen := make(map[string]string, len(entries))
+	type boundItem struct {
+		label  string
+		val    string
+		parsed shortcut.Parsed
+	}
+	bound := make([]boundItem, 0, len(entries))
+
 	for _, e := range entries {
-		if e.val == "" {
+		norm, parsed, ok := normalizeOrKeepInvalidShortcut(*e.field)
+		if !ok {
+			return fmt.Errorf("「%s」快捷键格式无效: %s", e.label, norm)
+		}
+		*e.field = norm
+		if norm == "" {
 			continue
 		}
-		if reservedLabel, exists := sysReserved[e.val]; exists {
-			return fmt.Errorf("快捷键 %s 已被系统功能「%s」保留", formatShortcutForOS(goos, e.val), reservedLabel)
+		if err := shortcut.ValidateForOS(goos, e.popup, parsed); err != nil {
+			return fmt.Errorf("「%s」%v", e.label, err)
 		}
-		if e.popup {
-			if reservedLabel, exists := popupReserved[e.val]; exists {
-				return fmt.Errorf("快捷键 %s 已被弹窗内置功能「%s」占用", formatShortcutForOS(goos, e.val), reservedLabel)
+		for sysKey, reservedLabel := range sysReserved {
+			if shortcut.RawOverlap(norm, sysKey) {
+				return fmt.Errorf("快捷键 %s 已被系统功能「%s」保留", formatShortcutForOS(goos, norm), reservedLabel)
 			}
 		}
-		if prevLabel, dup := seen[e.val]; dup {
-			return fmt.Errorf("快捷键冲突：「%s」与「%s」不能绑定相同的组合键 (%s)", prevLabel, e.label, formatShortcutForOS(goos, e.val))
+		if e.popup {
+			for popKey, reservedLabel := range popupReserved {
+				if shortcut.RawOverlap(norm, popKey) {
+					return fmt.Errorf("快捷键 %s 已被弹窗内置功能「%s」占用", formatShortcutForOS(goos, norm), reservedLabel)
+				}
+			}
 		}
-		seen[e.val] = e.label
+		for _, prev := range bound {
+			if shortcut.Overlap(parsed, prev.parsed) {
+				return fmt.Errorf("快捷键冲突：「%s」与「%s」不能绑定相同或重叠的快捷键 (%s)", prev.label, e.label, formatShortcutForOS(goos, norm))
+			}
+		}
+		bound = append(bound, boundItem{label: e.label, val: norm, parsed: parsed})
 	}
 	return nil
 }
@@ -897,6 +847,12 @@ func (b *ClipGearBinding) ConsumePendingSettingsTab() (string, error) {
 func (b *ClipGearBinding) SetContextMenuOpen(open bool) {
 	if b.winCtrl != nil {
 		b.winCtrl.SetContextMenuOpen(open)
+	}
+}
+
+func (b *ClipGearBinding) SetShortcutRecording(active bool) {
+	if b.winCtrl != nil {
+		b.winCtrl.SetShortcutRecording(active)
 	}
 }
 

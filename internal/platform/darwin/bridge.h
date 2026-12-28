@@ -225,4 +225,24 @@ int cg_is_settings_window_miniaturized(void);
 void cg_set_settings_window_miniaturized(int miniaturize);
 int cg_previous_external_app_pid(void);
 
+#define CG_SYNTHETIC_EVENT_TAG ((int64_t)0x434753594E5448LL)
+
+typedef struct {
+    int id;
+    uint16_t key_code;
+    uint8_t ctrl_side;
+    uint8_t alt_side;
+    uint8_t shift_side;
+    uint8_t super_side;
+} CGSidedComboSpec;
+
+int cg_keycode_for_ascii_letter(unsigned short lower_ascii);
+void cg_sync_special_shortcut_monitors(
+    int need_tap_monitor,
+    int recording_active,
+    const CGSidedComboSpec *combos,
+    size_t combo_count
+);
+void cg_shutdown_special_shortcut_monitors(void);
+
 #endif

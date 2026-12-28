@@ -22,9 +22,13 @@ import { BUILTIN_TABS, useClipboardPopup } from '../composables/useClipboardPopu
 import {
   DEFAULT_SHORTCUTS,
   canonicalizeShortcut,
+  createShortcutRecorder,
   formatShortcutDisplay,
   matchesShortcut,
   recordShortcutFromEvent,
+  resetGlobalHeldModifiersForTest,
+  shortcutsOverlap,
+  toGenericShortcut,
   validateShortcutCandidate,
 } from '../utils/shortcuts'
 import SearchBar from '../components/SearchBar.vue'
@@ -930,5 +934,77 @@ describe('shortcuts utility', () => {
     expect(
       validateShortcutCandidate('plainPasteShortcut', 'Alt+Enter', DEFAULT_SHORTCUTS),
     ).toBeNull()
+  })
+
+  it('supports double-tap modifiers, Fn single/double tap, and left/right modifier distinction', () => {
+    resetGlobalHeldModifiersForTest()
+    expect(canonicalizeShortcut('doubletap+leftoption')).toBe('DoubleTap+LeftAlt')
+    expect(canonicalizeShortcut('DoubleTap+RightCmd')).toBe('DoubleTap+RightSuper')
+    expect(canonicalizeShortcut('fn')).toBe('Fn')
+    expect(canonicalizeShortcut('DoubleTap+Fn')).toBe('DoubleTap+Fn')
+    expect(canonicalizeShortcut('rightoption+v')).toBe('RightAlt+V')
+
+    expect(formatShortcutDisplay('DoubleTap+LeftAlt', 'darwin')).toBe('双击 左⌥')
+    expect(formatShortcutDisplay('DoubleTap+RightSuper', 'darwin')).toBe('双击 右⌘')
+    expect(formatShortcutDisplay('DoubleTap+Alt', 'darwin')).toBe('双击 ⌥')
+    expect(formatShortcutDisplay('Fn', 'darwin')).toBe('Fn')
+    expect(formatShortcutDisplay('DoubleTap+Fn', 'darwin')).toBe('双击 Fn')
+    expect(formatShortcutDisplay('RightAlt+V', 'darwin')).toBe('右⌥V')
+    expect(formatShortcutDisplay('DoubleTap+LeftSuper', 'windows')).toBe('双击 左Win')
+    expect(formatShortcutDisplay('RightAlt+V', 'windows')).toBe('右Alt+V')
+
+    expect(shortcutsOverlap('LeftAlt+V', 'RightAlt+V')).toBe(false)
+    expect(shortcutsOverlap('DoubleTap+LeftAlt', 'DoubleTap+RightAlt')).toBe(false)
+    expect(shortcutsOverlap('Fn', 'DoubleTap+Fn')).toBe(false)
+    expect(shortcutsOverlap('LeftAlt+V', 'Alt+V')).toBe(true)
+    expect(shortcutsOverlap('DoubleTap+RightSuper', 'DoubleTap+Super')).toBe(true)
+    expect(toGenericShortcut('LeftShift+RightSuper+V')).toBe('Shift+Super+V')
+    expect(toGenericShortcut('DoubleTap+LeftAlt')).toBe('DoubleTap+Alt')
+
+    // System reserved Super+Q blocks RightSuper+Q; Windows rejects Fn
+    expect(
+      validateShortcutCandidate('globalShortcut', 'RightSuper+Q', DEFAULT_SHORTCUTS, 'darwin'),
+    ).toContain('退出应用')
+    expect(
+      validateShortcutCandidate('globalShortcut', 'Fn', DEFAULT_SHORTCUTS, 'windows'),
+    ).toContain('仅支持 macOS')
+    expect(
+      validateShortcutCandidate('plainPasteShortcut', 'DoubleTap+Alt', DEFAULT_SHORTCUTS, 'darwin'),
+    ).toContain('弹窗内快捷键')
+
+    // Sided matchesShortcut distinguishes LeftAlt+Enter vs RightAlt+Enter
+    const enterWithAlt = new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', altKey: true })
+    expect(matchesShortcut(enterWithAlt, 'LeftAlt+Enter', { leftAlt: true })).toBe(true)
+    expect(matchesShortcut(enterWithAlt, 'LeftAlt+Enter', { rightAlt: true })).toBe(false)
+    expect(matchesShortcut(enterWithAlt, 'RightAlt+Enter', { rightAlt: true })).toBe(true)
+
+    // Stateful recorder: double-tap LeftAlt, RightSuper+V combo, and native Fn double-tap
+    const recorded: string[] = []
+    const hints: string[] = []
+    const rec = createShortcutRecorder(
+      {
+        onRecorded: (sc) => recorded.push(sc),
+        onCancel: () => {},
+        onPendingHintChange: (h) => hints.push(h),
+      },
+      'darwin',
+    )
+
+    rec.handleKeyDown(new KeyboardEvent('keydown', { key: 'Alt', code: 'AltLeft', altKey: true }), 100)
+    rec.handleKeyUp(new KeyboardEvent('keyup', { key: 'Alt', code: 'AltLeft', altKey: false }), 150)
+    expect(hints[hints.length - 1]).toContain('左⌥')
+    rec.handleKeyDown(new KeyboardEvent('keydown', { key: 'Alt', code: 'AltLeft', altKey: true }), 240)
+    rec.handleKeyUp(new KeyboardEvent('keyup', { key: 'Alt', code: 'AltLeft', altKey: false }), 290)
+    expect(recorded).toEqual(['DoubleTap+LeftAlt'])
+
+    rec.handleKeyDown(new KeyboardEvent('keydown', { key: 'Meta', code: 'MetaRight', metaKey: true }), 500)
+    rec.handleKeyDown(new KeyboardEvent('keydown', { key: 'v', code: 'KeyV', metaKey: true }), 540)
+    expect(recorded).toEqual(['DoubleTap+LeftAlt', 'RightSuper+V'])
+
+    rec.handleNativeFnTransition(true, 1000)
+    rec.handleNativeFnTransition(false, 1045)
+    rec.handleNativeFnTransition(true, 1140)
+    rec.handleNativeFnTransition(false, 1185)
+    expect(recorded).toEqual(['DoubleTap+LeftAlt', 'RightSuper+V', 'DoubleTap+Fn'])
   })
 })

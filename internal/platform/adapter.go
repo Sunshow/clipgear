@@ -165,6 +165,21 @@ type GlobalShortcutProvider interface {
 	UnregisterGlobalShortcut(shortcut string, actionID string) error
 }
 
+// SelectiveGlobalShortcutProvider allows a platform adapter to take over specialized global shortcuts
+// (such as double-tap modifiers, Fn, or left/right-specific modifier combinations) while delegating
+// standard combinations to Wails's native global shortcut manager.
+type SelectiveGlobalShortcutProvider interface {
+	CanHandleGlobalShortcut(shortcut string) bool
+	RegisterSpecialGlobalShortcut(shortcut string, actionID string, callback func()) error
+	UnregisterSpecialGlobalShortcut(shortcut string, actionID string) error
+}
+
+// ShortcutRecordingNotifier informs the platform adapter when Preferences is actively recording a shortcut
+// so native hooks do not swallow or trigger bindings mid-recording, and forwards physical Fn transitions.
+type ShortcutRecordingNotifier interface {
+	SetShortcutRecordingMode(active bool, onFnTransition func(down bool))
+}
+
 type PortalShortcutSpec struct {
 	PortalID         string
 	Description      string

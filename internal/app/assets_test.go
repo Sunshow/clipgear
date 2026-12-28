@@ -378,6 +378,8 @@ func (m *mockWinCtrl) SetContextMenuOpen(open bool) {
 	m.ctxMenuOpen = open
 }
 
+func (m *mockWinCtrl) SetShortcutRecording(_ bool) {}
+
 func (m *mockWinCtrl) PromptSaveFile(defaultFilename string) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

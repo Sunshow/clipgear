@@ -13,18 +13,20 @@ import {
   MIN_PANEL_OPACITY,
 } from '../composables/usePanelAppearance'
 import PhrasesSettingsPanel from '../components/PhrasesSettingsPanel.vue'
+import ShortcutRecorderControl from '../components/ShortcutRecorderControl.vue'
 import SyncSettingsPanel from '../components/SyncSettingsPanel.vue'
 import WindowMgmtSettingsPanel from '../components/WindowMgmtSettingsPanel.vue'
 import {
   CORE_SHORTCUT_FIELDS,
+  createShortcutRecorder,
   detectHostPlatform,
-  formatShortcutDisplay,
   getDefaultShortcuts,
   isDesktopCtrlPlatform,
+  isFnRelatedShortcut,
   isPopupScopedShortcutField,
   isPrimaryModifierOnly,
+  isSidedComboShortcut,
   PORTAL_SHORTCUT_IDS,
-  recordShortcutFromEvent,
   SIZEUP_PRESET_SHORTCUTS,
   validateShortcutCandidate,
   WINDOW_SHORTCUT_FIELDS,
@@ -178,6 +180,7 @@ const axTrusted = ref(true)
 const scTrusted = ref(true)
 const shortcutError = ref('')
 const recordingField = ref<ShortcutField | null>(null)
+const recordingPendingHint = ref('')
 const customBundleInput = ref('')
 const benchRunning = ref(false)
 const benchReport = ref<BenchmarkReport | null>(null)
@@ -281,6 +284,18 @@ const hasCustomShortcutChanges = computed(() => {
     )
   }
   return CORE_SHORTCUT_FIELDS.some((k) => cfg.value![k] !== defaultShortcuts[k])
+})
+
+const hasCoreFnShortcut = computed(() => {
+  if (!cfg.value || !isMac) return false
+  return CORE_SHORTCUT_FIELDS.some((k) => isFnRelatedShortcut(cfg.value![k]))
+})
+
+const hasCoreSidedComboWithoutAx = computed(() => {
+  if (!cfg.value || !isMac || axTrusted.value) return false
+  return CORE_SHORTCUT_FIELDS.some(
+    (k) => !isPopupScopedShortcutField(k) && isSidedComboShortcut(cfg.value![k]),
+  )
 })
 
 const APPEARANCE_PANELS: Array<{
@@ -449,7 +464,7 @@ function reportError(err: unknown) {
 
 function selectTab(tab: SettingsTab) {
   tabExplicitlySet = true
-  recordingField.value = null
+  setRecordingField(null)
   activeTab.value = tab
 }
 
@@ -597,21 +612,62 @@ async function saveConfig(): Promise<boolean> {
   }
 }
 
+const shortcutRecorder = createShortcutRecorder(
+  {
+    onRecorded(combo: string) {
+      const field = recordingField.value
+      if (!field) return
+      applyShortcutValue(field, combo)
+    },
+    onCancel() {
+      setRecordingField(null)
+    },
+    onPendingHintChange(hint: string) {
+      recordingPendingHint.value = hint
+    },
+  },
+  hostPlatform,
+)
+
+function setRecordingField(next: ShortcutField | null) {
+  const prev = recordingField.value
+  shortcutRecorder.reset()
+  recordingPendingHint.value = ''
+  recordingField.value = next
+  if (prev !== next && props.api.setShortcutRecording) {
+    void props.api.setShortcutRecording(next !== null).catch(() => {})
+  }
+}
+
+function applyShortcutValue(field: ShortcutField, candidate: string) {
+  if (!cfg.value) return
+  shortcutError.value = ''
+  const conflictMsg = validateShortcutCandidate(field, candidate, cfg.value, hostPlatform)
+  if (conflictMsg) {
+    shortcutError.value = conflictMsg
+    setRecordingField(null)
+    return
+  }
+  cfg.value[field] = candidate
+  setRecordingField(null)
+  void saveConfig()
+}
+
 function toggleRecordShortcut(field: ShortcutField) {
   shortcutError.value = ''
-  recordingField.value = recordingField.value === field ? null : field
+  setRecordingField(recordingField.value === field ? null : field)
 }
 
 function clearShortcut(field: ShortcutField) {
   if (!cfg.value) return
-  recordingField.value = null
+  setRecordingField(null)
   cfg.value[field] = ''
   void saveConfig()
 }
 
 function resetDefaultShortcuts() {
   if (!cfg.value) return
-  recordingField.value = null
+  setRecordingField(null)
   if (isPortalShortcutsManaged.value) {
     for (const item of POPUP_CUSTOMIZABLE_SHORTCUTS) {
       cfg.value[item.field] = defaultShortcuts[item.field]
@@ -655,7 +711,7 @@ function onUpdateWindowCenterSize(widthPct: number, heightPct: number) {
 
 function onApplySizeUpPreset() {
   if (!cfg.value) return
-  recordingField.value = null
+  setRecordingField(null)
   shortcutError.value = ''
 
   const draft: AppConfig = { ...cfg.value }
@@ -680,7 +736,7 @@ function onApplySizeUpPreset() {
 
 function onClearAllWindowShortcuts() {
   if (!cfg.value) return
-  recordingField.value = null
+  setRecordingField(null)
   shortcutError.value = ''
   for (const field of WINDOW_SHORTCUT_FIELDS) {
     cfg.value[field] = ''
@@ -700,24 +756,12 @@ function onRecordKey(e: KeyboardEvent) {
     return
   }
   if (!cfg.value) return
-  e.preventDefault()
-  if (e.key === 'Escape') {
-    recordingField.value = null
-    return
-  }
-  const combo = recordShortcutFromEvent(e)
-  if (!combo) return
+  shortcutRecorder.handleKeyDown(e)
+}
 
-  const conflictMsg = validateShortcutCandidate(field, combo, cfg.value, hostPlatform)
-  if (conflictMsg) {
-    shortcutError.value = conflictMsg
-    recordingField.value = null
-    return
-  }
-
-  cfg.value[field] = combo
-  recordingField.value = null
-  void saveConfig()
+function onRecordKeyUp(e: KeyboardEvent) {
+  if (!recordingField.value || !cfg.value) return
+  shortcutRecorder.handleKeyUp(e)
 }
 
 async function addIgnoredApp(bundleId: string) {
@@ -1047,13 +1091,14 @@ const unsubs: Array<() => void> = []
 
 onMounted(async () => {
   window.addEventListener('keydown', onRecordKey)
+  window.addEventListener('keyup', onRecordKeyUp)
   window.addEventListener('focus', onWindowFocus)
   document.addEventListener('visibilitychange', onVisibilityChange)
   unsubs.push(
     props.api.onEvent('settings:shown', (payload: any) => {
       if (unmounted) return
       windowHiddenByHost = false
-      recordingField.value = null
+      setRecordingField(null)
       if (isValidSettingsTab(payload?.tab)) {
         selectTab(payload.tab)
       }
@@ -1066,8 +1111,12 @@ onMounted(async () => {
     props.api.onEvent('settings:hidden', () => {
       if (unmounted) return
       windowHiddenByHost = true
-      recordingField.value = null
+      setRecordingField(null)
       clearClipRefreshTimer()
+    }),
+    props.api.onEvent('shortcut:fn-key', (payload: any) => {
+      if (unmounted || !recordingField.value) return
+      shortcutRecorder.handleNativeFnTransition(Boolean(payload?.down))
     }),
     props.api.onEvent('clip:changed', () => {
       if (unmounted || !isViewVisible()) return
@@ -1130,8 +1179,10 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  setRecordingField(null)
   unmounted = true
   window.removeEventListener('keydown', onRecordKey)
+  window.removeEventListener('keyup', onRecordKeyUp)
   window.removeEventListener('focus', onWindowFocus)
   document.removeEventListener('visibilitychange', onVisibilityChange)
   if (noticeTimer) {
@@ -1717,11 +1768,13 @@ onUnmounted(() => {
         :platform="hostPlatform"
         :ax-trusted="axTrusted"
         :recording-field="recordingField"
+        :recording-hint="recordingPendingHint"
         :shortcut-error="shortcutError"
         :portal-status="portalStatus"
         @toggle-enabled="onToggleWindowMgmtEnabled"
         @update-center-size="onUpdateWindowCenterSize"
         @toggle-record="toggleRecordShortcut"
+        @select-shortcut="applyShortcutValue"
         @clear-shortcut="clearShortcut"
         @apply-sizeup-preset="onApplySizeUpPreset"
         @clear-all-shortcuts="onClearAllWindowShortcuts"
@@ -1884,52 +1937,40 @@ onUnmounted(() => {
                 <div class="text-[11px] text-neutral-500 truncate">{{ item.desc }}</div>
               </div>
 
-              <div class="flex items-center gap-1.5 shrink-0">
-                <button
-                  type="button"
-                  :data-testid="`shortcut-record-${item.field}`"
-                  :title="cfg[item.field] || '未设置'"
-                  class="min-w-[84px] px-2.5 py-1 rounded-lg border font-mono text-center transition-colors"
-                  :class="
-                    recordingField === item.field
-                      ? 'border-blue-500 bg-blue-500/10 text-blue-600 dark:text-blue-400'
-                      : 'border-black/15 dark:border-white/15 bg-white dark:bg-neutral-800 hover:border-black/30 dark:hover:border-white/30'
-                  "
-                  @click="toggleRecordShortcut(item.field)"
-                >
-                  {{
-                    recordingField === item.field
-                      ? '请按下组合键...'
-                      : formatShortcutDisplay(cfg[item.field], hostPlatform) || '未设置'
-                  }}
-                </button>
-                <button
-                  v-if="cfg[item.field] && recordingField !== item.field"
-                  type="button"
-                  :data-testid="`shortcut-clear-${item.field}`"
-                  title="清除快捷键"
-                  class="px-1.5 py-1 rounded-md text-neutral-400 hover:text-red-500 hover:bg-black/5 dark:hover:bg-white/10 transition-colors"
-                  @click="clearShortcut(item.field)"
-                >
-                  ✕
-                </button>
-              </div>
+              <ShortcutRecorderControl
+                :field="item.field"
+                :value="cfg[item.field] || ''"
+                :platform="hostPlatform"
+                :is-recording="recordingField === item.field"
+                :recording-hint="recordingField === item.field ? recordingPendingHint : ''"
+                @toggle-record="toggleRecordShortcut"
+                @select-shortcut="applyShortcutValue"
+                @clear-shortcut="clearShortcut"
+              />
             </div>
           </div>
         </template>
 
         <!-- macOS / Windows / X11 应用内直绑模式 -->
         <template v-else>
-          <div class="flex items-center justify-between">
+          <div class="flex items-center justify-between gap-3">
             <div>
               <div class="font-medium">自定义快捷键</div>
-              <div class="text-[11px] text-neutral-500">点击右侧按钮后按下组合键即可录制，按 Esc 取消</div>
+              <div class="text-[11px] text-neutral-500">
+                {{
+                  isMac
+                    ? '点击按钮可录制组合键（自动区分左右修饰键）、双击修饰键或单/双击 Fn，也可点 ▾ 选择特殊键预设'
+                    : hostPlatform === 'windows'
+                      ? '点击按钮可录制组合键（自动区分左右修饰键）或双击修饰键，也可点 ▾ 选择特殊键预设'
+                      : '点击右侧按钮后按下组合键即可录制，按 Esc 取消'
+                }}
+              </div>
             </div>
             <button
               type="button"
               data-testid="shortcuts-reset-defaults"
               :disabled="!hasCustomShortcutChanges"
-              class="px-2.5 py-1 rounded-lg border border-black/12 dark:border-white/15 bg-white dark:bg-neutral-800 hover:bg-black/5 dark:hover:bg-white/10 disabled:opacity-45 disabled:pointer-events-none transition-opacity"
+              class="px-2.5 py-1 rounded-lg border border-black/12 dark:border-white/15 bg-white dark:bg-neutral-800 hover:bg-black/5 dark:hover:bg-white/10 disabled:opacity-45 disabled:pointer-events-none shrink-0 transition-opacity"
               @click="resetDefaultShortcuts"
             >
               恢复默认
@@ -1944,6 +1985,37 @@ onUnmounted(() => {
             {{ shortcutError }}
           </p>
 
+          <div
+            v-if="hasCoreSidedComboWithoutAx"
+            data-testid="shortcuts-sided-ax-warning"
+            class="p-3 rounded-xl border border-amber-500/30 bg-amber-500/10 flex items-center justify-between gap-3"
+          >
+            <div class="min-w-0">
+              <div class="font-medium text-amber-700 dark:text-amber-300">
+                左右区分组合键需要辅助功能权限
+              </div>
+              <div class="text-[11px] text-neutral-600 dark:text-neutral-300 mt-0.5">
+                macOS 拦截区分左/右修饰键的组合热键（如 右⌥V）需开启「辅助功能」权限；双击修饰键与 Fn 无需此权限即可生效。
+              </div>
+            </div>
+            <button
+              type="button"
+              data-testid="shortcuts-request-ax-btn"
+              class="px-2.5 py-1.5 rounded-lg bg-blue-600 text-white shrink-0"
+              @click="onRequestAccessibility"
+            >
+              前往授权
+            </button>
+          </div>
+
+          <div
+            v-if="hasCoreFnShortcut"
+            data-testid="shortcuts-fn-system-tip"
+            class="px-3 py-2 rounded-xl border border-blue-500/20 bg-blue-500/[0.05] dark:bg-blue-500/[0.08] text-[11px] text-neutral-600 dark:text-neutral-300"
+          >
+            已绑定 Fn 键触发：若按 Fn 同时唤起系统输入法切换、表情面板或听写，可在 macOS「系统设置 → 键盘」中将「按下 🌐 键以」或听写快捷键设为「不执行任何操作」。
+          </div>
+
           <div class="rounded-xl border border-black/10 dark:border-white/10 divide-y divide-black/8 dark:divide-white/10 bg-white/70 dark:bg-neutral-800/50">
             <div
               v-for="item in CUSTOMIZABLE_SHORTCUTS"
@@ -1955,36 +2027,16 @@ onUnmounted(() => {
                 <div class="text-[11px] text-neutral-500 truncate">{{ item.desc }}</div>
               </div>
 
-              <div class="flex items-center gap-1.5 shrink-0">
-                <button
-                  type="button"
-                  :data-testid="`shortcut-record-${item.field}`"
-                  :title="cfg[item.field] || '未设置'"
-                  class="min-w-[84px] px-2.5 py-1 rounded-lg border font-mono text-center transition-colors"
-                  :class="
-                    recordingField === item.field
-                      ? 'border-blue-500 bg-blue-500/10 text-blue-600 dark:text-blue-400'
-                      : 'border-black/15 dark:border-white/15 bg-white dark:bg-neutral-800 hover:border-black/30 dark:hover:border-white/30'
-                  "
-                  @click="toggleRecordShortcut(item.field)"
-                >
-                  {{
-                    recordingField === item.field
-                      ? '请按下组合键...'
-                      : formatShortcutDisplay(cfg[item.field], hostPlatform) || '未设置'
-                  }}
-                </button>
-                <button
-                  v-if="cfg[item.field] && recordingField !== item.field"
-                  type="button"
-                  :data-testid="`shortcut-clear-${item.field}`"
-                  title="清除快捷键"
-                  class="px-1.5 py-1 rounded-md text-neutral-400 hover:text-red-500 hover:bg-black/5 dark:hover:bg-white/10 transition-colors"
-                  @click="clearShortcut(item.field)"
-                >
-                  ✕
-                </button>
-              </div>
+              <ShortcutRecorderControl
+                :field="item.field"
+                :value="cfg[item.field] || ''"
+                :platform="hostPlatform"
+                :is-recording="recordingField === item.field"
+                :recording-hint="recordingField === item.field ? recordingPendingHint : ''"
+                @toggle-record="toggleRecordShortcut"
+                @select-shortcut="applyShortcutValue"
+                @clear-shortcut="clearShortcut"
+              />
             </div>
           </div>
         </template>

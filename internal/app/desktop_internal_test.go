@@ -1292,3 +1292,141 @@ func TestDesktopApp_KeepAwakeTrayIconsAndVisualStateSync(t *testing.T) {
 			callsBeforeShutdown, mockPlat.SetTrayKeepAwakeCalls)
 	}
 }
+
+func TestSpecialShortcuts_ValidationOverlapRoutingAndRecordingMode(t *testing.T) {
+	// 1. macOS supports simultaneous Left vs Right double-tap modifiers, Single/Double Fn, and Left vs Right combinations
+	macCfg := config.DefaultConfigForOS("darwin")
+	macCfg.GlobalShortcut = "doubletap+leftoption"
+	macCfg.QuickPhraseShortcut = "DoubleTap+RightOption"
+	macCfg.ScratchpadShortcut = "fn"
+	macCfg.ScreenshotShortcut = "DoubleTap+Fn"
+	macCfg.ColorPickerShortcut = "LeftAlt+C"
+	macCfg.KeepAwakeShortcut = "RightAlt+C"
+	macCfg.PlainPasteShortcut = "RightAlt+Enter"
+	if err := validateAndNormalizeShortcutsForOS("darwin", &macCfg); err != nil {
+		t.Fatalf("expected non-overlapping sided & Fn shortcuts to pass on macOS, got %v", err)
+	}
+	if macCfg.GlobalShortcut != "DoubleTap+LeftAlt" ||
+		macCfg.QuickPhraseShortcut != "DoubleTap+RightAlt" ||
+		macCfg.ScratchpadShortcut != "Fn" {
+		t.Fatalf("unexpected normalized shortcuts: global=%q phrase=%q scratch=%q",
+			macCfg.GlobalShortcut, macCfg.QuickPhraseShortcut, macCfg.ScratchpadShortcut)
+	}
+
+	// Menu label formatting for special triggers
+	if got := formatShowMenuLabelForOS("darwin", "DoubleTap+LeftAlt"); got != "显示 ClipGear (双击 左⌥)" {
+		t.Fatalf("formatShowMenuLabelForOS(darwin, DoubleTap+LeftAlt) = %q", got)
+	}
+	if got := formatShowMenuLabelForOS("darwin", "RightSuper+V"); got != "显示 ClipGear (右⌘V)" {
+		t.Fatalf("formatShowMenuLabelForOS(darwin, RightSuper+V) = %q", got)
+	}
+	if got := formatShowMenuLabelForOS("windows", "DoubleTap+RightSuper"); got != "显示 ClipGear (双击 右Win)" {
+		t.Fatalf("formatShowMenuLabelForOS(windows, DoubleTap+RightSuper) = %q", got)
+	}
+
+	// 2. Overlap detection: generic DoubleTap+Alt overlaps with DoubleTap+LeftAlt; generic Alt+C overlaps with LeftAlt+C
+	overlapTap := macCfg
+	overlapTap.QuickPhraseShortcut = "DoubleTap+Alt"
+	if err := validateAndNormalizeShortcutsForOS("darwin", &overlapTap); err == nil {
+		t.Fatal("expected DoubleTap+Alt and DoubleTap+LeftAlt to be rejected as overlapping")
+	}
+	overlapCombo := macCfg
+	overlapCombo.KeepAwakeShortcut = "Alt+C"
+	if err := validateAndNormalizeShortcutsForOS("darwin", &overlapCombo); err == nil {
+		t.Fatal("expected Alt+C and LeftAlt+C to be rejected as overlapping")
+	}
+
+	// 3. System & popup reserved overlap detection for sided modifiers
+	sidedSysReserved := config.DefaultConfigForOS("darwin")
+	sidedSysReserved.GlobalShortcut = "RightSuper+Q"
+	if err := validateAndNormalizeShortcutsForOS("darwin", &sidedSysReserved); err == nil {
+		t.Fatal("expected RightSuper+Q to be rejected by reserved Super+Q")
+	}
+	sidedPopupReserved := config.DefaultConfigForOS("darwin")
+	sidedPopupReserved.PlainPasteShortcut = "LeftSuper+F"
+	if err := validateAndNormalizeShortcutsForOS("darwin", &sidedPopupReserved); err == nil {
+		t.Fatal("expected LeftSuper+F on popup-scoped shortcut to be rejected by reserved Super+F")
+	}
+
+	// 4. Popup-scoped shortcuts reject Fn and DoubleTap+*, and Windows rejects Fn
+	popupFn := config.DefaultConfigForOS("darwin")
+	popupFn.PlainPasteShortcut = "Fn"
+	if err := validateAndNormalizeShortcutsForOS("darwin", &popupFn); err == nil {
+		t.Fatal("expected popup-scoped shortcut to reject Fn")
+	}
+	winFn := config.DefaultConfigForOS("windows")
+	winFn.GlobalShortcut = "Fn"
+	if err := validateAndNormalizeShortcutsForOS("windows", &winFn); err == nil {
+		t.Fatal("expected Windows to reject Fn shortcut")
+	}
+	winSided := config.DefaultConfigForOS("windows")
+	winSided.GlobalShortcut = "DoubleTap+LeftAlt"
+	winSided.QuickPhraseShortcut = "RightCtrl+K"
+	if err := validateAndNormalizeShortcutsForOS("windows", &winSided); err != nil {
+		t.Fatalf("expected Windows to accept DoubleTap+LeftAlt and RightCtrl+K, got %v", err)
+	}
+
+	// 5. DesktopApp SelectiveGlobalShortcutProvider routing & recording suppression + Fn observer forwarding
+	cfgMgr, err := config.NewFileManager(t.TempDir() + "/config.json")
+	if err != nil {
+		t.Fatalf("NewFileManager error = %v", err)
+	}
+	mockPlat := platform.NewMockPlatform()
+	var fnEvents []bool
+	var popupToggles int
+	d := &DesktopApp{
+		cfgMgr: cfgMgr,
+		winInt: mockPlat,
+		emitFn: func(eventName string, payload any) {
+			if eventName == "shortcut:fn-key" {
+				if m, ok := payload.(map[string]any); ok {
+					if down, ok := m["down"].(bool); ok {
+						fnEvents = append(fnEvents, down)
+					}
+				}
+			}
+			if eventName == "popup:shown" {
+				popupToggles++
+			}
+		},
+	}
+
+	if err := d.RebindGlobalShortcut("", "DoubleTap+LeftAlt"); err != nil {
+		t.Fatalf("RebindGlobalShortcut(DoubleTap+LeftAlt) error = %v", err)
+	}
+	if mockPlat.SpecialShortcuts["global"] != "DoubleTap+LeftAlt" {
+		t.Fatalf("expected MockPlatform SpecialShortcuts[global] = DoubleTap+LeftAlt, got %q", mockPlat.SpecialShortcuts["global"])
+	}
+
+	// While shortcut recording is active, global shortcut triggers are suppressed and physical Fn transitions emit events
+	d.SetShortcutRecording(true)
+	if !mockPlat.ShortcutRecordingActive || mockPlat.FnRecordingObserver == nil {
+		t.Fatal("expected ShortcutRecordingActive=true and FnRecordingObserver installed")
+	}
+	mockPlat.SpecialShortcutCallbacks["global"]()
+	if popupToggles != 0 {
+		t.Fatalf("expected global shortcut callback to be suppressed during recording, got %d toggles", popupToggles)
+	}
+	mockPlat.FnRecordingObserver(true)
+	mockPlat.FnRecordingObserver(false)
+	if len(fnEvents) != 2 || !fnEvents[0] || fnEvents[1] {
+		t.Fatalf("expected shortcut:fn-key [true, false], got %+v", fnEvents)
+	}
+
+	// Closing Settings automatically exits shortcut recording mode and restores triggering
+	d.closeSettingsWindow()
+	if mockPlat.ShortcutRecordingActive {
+		t.Fatal("expected closeSettingsWindow to reset ShortcutRecordingActive=false")
+	}
+	mockPlat.SpecialShortcutCallbacks["global"]()
+	if popupToggles != 1 {
+		t.Fatalf("expected global shortcut callback to fire after recording ended, got %d", popupToggles)
+	}
+
+	if err := d.RebindGlobalShortcut("DoubleTap+LeftAlt", ""); err != nil {
+		t.Fatalf("RebindGlobalShortcut(clear) error = %v", err)
+	}
+	if _, exists := mockPlat.SpecialShortcuts["global"]; exists {
+		t.Fatal("expected clearing global shortcut to unregister from SelectiveGlobalShortcutProvider")
+	}
+}

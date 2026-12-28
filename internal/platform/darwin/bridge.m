@@ -1788,6 +1788,8 @@ static BOOL post_key_pair(pid_t pid, CGEventSourceRef source, CGKeyCode key, CGE
     CGEventRef down = CGEventCreateKeyboardEvent(source, key, true);
     CGEventRef up = CGEventCreateKeyboardEvent(source, key, false);
     if (down && up) {
+        CGEventSetIntegerValueField(down, kCGEventSourceUserData, CG_SYNTHETIC_EVENT_TAG);
+        CGEventSetIntegerValueField(up, kCGEventSourceUserData, CG_SYNTHETIC_EVENT_TAG);
         CGEventSetFlags(down, flags);
         CGEventSetFlags(up, flags);
         if (length > 0) {

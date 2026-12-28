@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"clipgear/internal/shortcut"
 	"clipgear/pkg/model"
 )
 
@@ -62,6 +63,10 @@ type MockPlatform struct {
 	LastDraggedWindowPtr       uintptr
 	PollClipboardNowCalls      int
 	OnPollClipboardNow         func()
+	SpecialShortcuts           map[string]string
+	SpecialShortcutCallbacks   map[string]func()
+	ShortcutRecordingActive    bool
+	FnRecordingObserver        func(down bool)
 }
 
 var (
@@ -71,9 +76,11 @@ var (
 	_ PasteSubmitter     = (*MockPlatform)(nil)
 	_ CredentialStore    = (*MockPlatform)(nil)
 	_ ScreenCapturer     = (*MockPlatform)(nil)
-	_ InputSourceManager     = (*MockPlatform)(nil)
-	_ SleepInhibitor         = (*MockPlatform)(nil)
-	_ WindowLayoutController = (*MockPlatform)(nil)
+	_ InputSourceManager              = (*MockPlatform)(nil)
+	_ SleepInhibitor                  = (*MockPlatform)(nil)
+	_ WindowLayoutController          = (*MockPlatform)(nil)
+	_ SelectiveGlobalShortcutProvider = (*MockPlatform)(nil)
+	_ ShortcutRecordingNotifier       = (*MockPlatform)(nil)
 )
 
 func NewMockPlatform() *MockPlatform {
@@ -469,4 +476,50 @@ func (m *MockPlatform) PerformWindowAction(action model.WindowAction, opts model
 		}
 	}
 	return res, nil
+}
+
+func (m *MockPlatform) CanHandleGlobalShortcut(raw string) bool {
+	p, ok := shortcut.Parse(raw)
+	return ok && p.IsSpecial()
+}
+
+func (m *MockPlatform) RegisterSpecialGlobalShortcut(raw string, actionID string, callback func()) error {
+	p, ok := shortcut.Parse(raw)
+	if !ok || !p.IsSpecial() {
+		return errors.New("unsupported special shortcut")
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.SpecialShortcuts == nil {
+		m.SpecialShortcuts = make(map[string]string)
+	}
+	if m.SpecialShortcutCallbacks == nil {
+		m.SpecialShortcutCallbacks = make(map[string]func())
+	}
+	m.SpecialShortcuts[actionID] = p.Canonical()
+	m.SpecialShortcutCallbacks[actionID] = callback
+	return nil
+}
+
+func (m *MockPlatform) UnregisterSpecialGlobalShortcut(_ string, actionID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.SpecialShortcuts != nil {
+		delete(m.SpecialShortcuts, actionID)
+	}
+	if m.SpecialShortcutCallbacks != nil {
+		delete(m.SpecialShortcutCallbacks, actionID)
+	}
+	return nil
+}
+
+func (m *MockPlatform) SetShortcutRecordingMode(active bool, onFnTransition func(down bool)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.ShortcutRecordingActive = active
+	if active {
+		m.FnRecordingObserver = onFnTransition
+	} else {
+		m.FnRecordingObserver = nil
+	}
 }

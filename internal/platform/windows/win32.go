@@ -79,6 +79,13 @@ var (
 	procGetKeyboardLayout        = modUser32.NewProc("GetKeyboardLayout")
 	procActivateKeyboardLayout   = modUser32.NewProc("ActivateKeyboardLayout")
 	procPostMessageW             = modUser32.NewProc("PostMessageW")
+	procPostThreadMessageW       = modUser32.NewProc("PostThreadMessageW")
+	procGetMessageW              = modUser32.NewProc("GetMessageW")
+	procTranslateMessage         = modUser32.NewProc("TranslateMessage")
+	procDispatchMessageW         = modUser32.NewProc("DispatchMessageW")
+	procSetWindowsHookExW        = modUser32.NewProc("SetWindowsHookExW")
+	procUnhookWindowsHookEx      = modUser32.NewProc("UnhookWindowsHookEx")
+	procCallNextHookEx           = modUser32.NewProc("CallNextHookEx")
 	procReleaseCapture           = modUser32.NewProc("ReleaseCapture")
 	procSendMessageTimeoutW      = modUser32.NewProc("SendMessageTimeoutW")
 
@@ -208,6 +215,13 @@ const (
 	vkRMenu    = 0xA5
 
 	wmNCLButtonDown = 0x00A1
+	wmQuit          = 0x0012
+	wmKeyDown       = 0x0100
+	wmKeyUp         = 0x0101
+	wmSysKeyDown    = 0x0104
+	wmSysKeyUp      = 0x0105
+	whKeyboardLL    = 13
+	llkhfInjected   = 0x00000010
 	htCaption       = 2
 
 	credTypeGeneric         = 1

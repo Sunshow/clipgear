@@ -190,6 +190,7 @@ function createSettingsMockAPI() {
       return t
     }),
     setContextMenuOpen: vi.fn(async () => {}),
+    setShortcutRecording: vi.fn(async () => {}),
     quitApp: vi.fn(async () => {}),
     getSyncStatus: vi.fn(async () => ({ ...currentSyncStatus })),
     checkSyncAccountSwitch: vi.fn(async () => ({ needsConfirm: false })),
@@ -1726,6 +1727,112 @@ describe('SettingsView four tabs & interactions', () => {
     expect(wrapper.find('[data-testid="sync-fs-badge"]').text()).toContain('#3')
 
     wrapper.unmount()
+  })
+
+  it('supports recording double-tap left/right modifiers, sided combos, native Fn, preset menu, and side relaxation', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+    try {
+      const { api, eventHandlers } = createSettingsMockAPI()
+      const wrapper = mount(SettingsView, { props: { api } })
+      await flushPromises()
+
+      await wrapper
+        .findAll('aside nav button')
+        .find((b) => b.text().includes('快捷键'))!
+        .trigger('click')
+      await flushPromises()
+
+      // 1. 物理双击左 Option -> 录为 DoubleTap+LeftAlt (显示 双击 左⌥)，且通知后端开启/关闭录制态
+      const globalBtn = wrapper.find('[data-testid="shortcut-record-globalShortcut"]')
+      await globalBtn.trigger('click')
+      expect(api.setShortcutRecording).toHaveBeenLastCalledWith(true)
+
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Alt', code: 'AltLeft', altKey: true }),
+      )
+      vi.advanceTimersByTime(50)
+      window.dispatchEvent(
+        new KeyboardEvent('keyup', { key: 'Alt', code: 'AltLeft', altKey: false }),
+      )
+      await flushPromises()
+      expect(globalBtn.text()).toContain('左⌥')
+
+      vi.advanceTimersByTime(110)
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Alt', code: 'AltLeft', altKey: true }),
+      )
+      vi.advanceTimersByTime(50)
+      window.dispatchEvent(
+        new KeyboardEvent('keyup', { key: 'Alt', code: 'AltLeft', altKey: false }),
+      )
+      await flushPromises()
+
+      expect(api.setShortcutRecording).toHaveBeenLastCalledWith(false)
+      expect(api.updateConfig).toHaveBeenLastCalledWith(
+        expect.objectContaining({ globalShortcut: 'DoubleTap+LeftAlt' }),
+      )
+      expect(globalBtn.text()).toBe('双击 左⌥')
+
+      // 2. 点击旁侧 ▾ 预设菜单可一键「切换为不区分左右」-> DoubleTap+Alt (双击 ⌥)
+      const presetBtn = wrapper.find('[data-testid="shortcut-preset-btn-globalShortcut"]')
+      expect(presetBtn.exists()).toBe(true)
+      await presetBtn.trigger('click')
+      expect(wrapper.find('[data-testid="shortcut-preset-menu-globalShortcut"]').exists()).toBe(true)
+      const relaxBtn = wrapper.find('[data-testid="shortcut-relax-side-globalShortcut"]')
+      expect(relaxBtn.exists()).toBe(true)
+      await relaxBtn.trigger('click')
+      await flushPromises()
+      expect(api.updateConfig).toHaveBeenLastCalledWith(
+        expect.objectContaining({ globalShortcut: 'DoubleTap+Alt' }),
+      )
+      expect(globalBtn.text()).toBe('双击 ⌥')
+
+      // 3. 分别将快捷短语绑为 右⌥+K、随手记绑为 左⌥+K（互不冲突），并在未授予辅助功能权限时提示授权引导
+      const phraseBtn = wrapper.find('[data-testid="shortcut-record-quickPhraseShortcut"]')
+      await phraseBtn.trigger('click')
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Alt', code: 'AltRight', altKey: true }),
+      )
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: '˚', code: 'KeyK', altKey: true }),
+      )
+      window.dispatchEvent(
+        new KeyboardEvent('keyup', { key: 'Alt', code: 'AltRight', altKey: false }),
+      )
+      await flushPromises()
+      expect(phraseBtn.text()).toBe('右⌥K')
+      expect(wrapper.find('[data-testid="shortcuts-sided-ax-warning"]').exists()).toBe(true)
+
+      const scratchBtn = wrapper.find('[data-testid="shortcut-record-scratchpadShortcut"]')
+      await scratchBtn.trigger('click')
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Alt', code: 'AltLeft', altKey: true }),
+      )
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: '˚', code: 'KeyK', altKey: true }),
+      )
+      window.dispatchEvent(
+        new KeyboardEvent('keyup', { key: 'Alt', code: 'AltLeft', altKey: false }),
+      )
+      await flushPromises()
+      expect(scratchBtn.text()).toBe('左⌥K')
+
+      // 4. 通过原生 shortcut:fn-key 事件录制单击 Fn，并展示 macOS 系统 Fn 冲突提示
+      await scratchBtn.trigger('click')
+      vi.advanceTimersByTime(100)
+      eventHandlers.get('shortcut:fn-key')?.({ down: true })
+      vi.advanceTimersByTime(50)
+      eventHandlers.get('shortcut:fn-key')?.({ down: false })
+      vi.advanceTimersByTime(350)
+      await flushPromises()
+
+      expect(scratchBtn.text()).toBe('Fn')
+      expect(wrapper.find('[data-testid="shortcuts-fn-system-tip"]').exists()).toBe(true)
+
+      wrapper.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
 

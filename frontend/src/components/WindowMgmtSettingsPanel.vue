@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed } from 'vue'
+import ShortcutRecorderControl from './ShortcutRecorderControl.vue'
 import {
-  formatShortcutDisplay,
+  isFnRelatedShortcut,
   PORTAL_SHORTCUT_IDS,
   SIZEUP_PRESET_SHORTCUTS,
   WINDOW_SHORTCUT_FIELDS,
@@ -17,6 +18,7 @@ const props = defineProps<{
   platform?: HostPlatform
   axTrusted: boolean
   recordingField: ShortcutField | null
+  recordingHint?: string
   shortcutError: string
   portalStatus?: GlobalShortcutsPortalStatus | null
 }>()
@@ -47,6 +49,7 @@ const emit = defineEmits<{
   (e: 'toggle-enabled'): void
   (e: 'update-center-size', widthPct: number, heightPct: number): void
   (e: 'toggle-record', field: WindowShortcutField): void
+  (e: 'select-shortcut', field: WindowShortcutField, value: string): void
   (e: 'clear-shortcut', field: WindowShortcutField): void
   (e: 'apply-sizeup-preset'): void
   (e: 'clear-all-shortcuts'): void
@@ -80,6 +83,12 @@ const centerAreaPct = computed(() => Math.round((centerWidth.value * centerHeigh
 
 const hasAnyWindowShortcut = computed(() =>
   WINDOW_SHORTCUT_FIELDS.some((field) => Boolean((props.cfg[field] ?? '').trim())),
+)
+
+const hasWindowFnShortcut = computed(
+  () =>
+    effectivePlatform.value === 'darwin' &&
+    WINDOW_SHORTCUT_FIELDS.some((field) => isFnRelatedShortcut(props.cfg[field])),
 )
 
 const isMatchingSizeUpPreset = computed(() =>
@@ -381,7 +390,7 @@ function applyCenterPreset(w: number, h: number) {
             }}
           </template>
           <template v-else>
-            点击右侧按钮按下组合键录制（Esc 取消），也可一键载入 SizeUp 经典键位
+            点击右侧按钮可录制组合键（区分左右修饰键）、双击修饰键或 Fn，也可点 ▾ 选择预设或一键载入 SizeUp 经典键位
           </template>
         </div>
       </div>
@@ -424,6 +433,14 @@ function applyCenterPreset(w: number, h: number) {
     >
       {{ shortcutError }}
     </p>
+
+    <div
+      v-if="hasWindowFnShortcut && !isPortalManaged"
+      data-testid="winmgmt-fn-system-tip"
+      class="px-3 py-2 rounded-xl border border-blue-500/20 bg-blue-500/[0.05] dark:bg-blue-500/[0.08] text-[11px] text-neutral-600 dark:text-neutral-300"
+    >
+      已绑定 Fn 键触发：若按 Fn 同时唤起系统输入法切换、表情面板或听写，可在 macOS「系统设置 → 键盘」中将「按下 🌐 键以」或听写快捷键设为「不执行任何操作」。
+    </div>
 
     <div
       v-for="group in groups"
@@ -487,36 +504,17 @@ function applyCenterPreset(w: number, h: number) {
             </span>
           </div>
 
-          <div v-else class="flex items-center gap-1.5 shrink-0">
-            <button
-              type="button"
-              :data-testid="`shortcut-record-${item.field}`"
-              :title="cfg[item.field] || '未设置'"
-              class="min-w-[84px] px-2.5 py-1 rounded-lg border font-mono text-center transition-colors"
-              :class="
-                recordingField === item.field
-                  ? 'border-blue-500 bg-blue-500/10 text-blue-600 dark:text-blue-400'
-                  : 'border-black/15 dark:border-white/15 bg-white dark:bg-neutral-800 hover:border-black/30 dark:hover:border-white/30'
-              "
-              @click="emit('toggle-record', item.field)"
-            >
-              {{
-                recordingField === item.field
-                  ? '请按下组合键...'
-                  : formatShortcutDisplay(cfg[item.field], effectivePlatform) || '未设置'
-              }}
-            </button>
-            <button
-              v-if="cfg[item.field] && recordingField !== item.field"
-              type="button"
-              :data-testid="`shortcut-clear-${item.field}`"
-              title="清除快捷键"
-              class="px-1.5 py-1 rounded-md text-neutral-400 hover:text-red-500 hover:bg-black/5 dark:hover:bg-white/10 transition-colors"
-              @click="emit('clear-shortcut', item.field)"
-            >
-              ✕
-            </button>
-          </div>
+          <ShortcutRecorderControl
+            v-else
+            :field="item.field"
+            :value="cfg[item.field] || ''"
+            :platform="effectivePlatform"
+            :is-recording="recordingField === item.field"
+            :recording-hint="recordingField === item.field ? recordingHint : ''"
+            @toggle-record="(f) => emit('toggle-record', f as WindowShortcutField)"
+            @select-shortcut="(f, val) => emit('select-shortcut', f as WindowShortcutField, val)"
+            @clear-shortcut="(f) => emit('clear-shortcut', f as WindowShortcutField)"
+          />
         </div>
       </div>
     </div>

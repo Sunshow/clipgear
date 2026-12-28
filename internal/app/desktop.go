@@ -26,6 +26,7 @@ import (
 	"clipgear/internal/config"
 	"clipgear/internal/history"
 	"clipgear/internal/platform"
+	"clipgear/internal/shortcut"
 	"clipgear/internal/sync"
 	"clipgear/internal/updater"
 	"clipgear/pkg/model"
@@ -141,8 +142,9 @@ type DesktopApp struct {
 	suppressScratchpadBlurUntil  atomic.Int64
 	suppressScreenshotBlurUntil  atomic.Int64
 	suppressColorPickerBlurUntil atomic.Int64
-	suppressShortcutsUntil      atomic.Int64
-	lastBlurHideAt              atomic.Int64
+	suppressShortcutsUntil       atomic.Int64
+	lastBlurHideAt               atomic.Int64
+	shortcutRecording            atomic.Bool
 }
 
 var (
@@ -255,6 +257,7 @@ func (d *DesktopApp) Emit(eventName string, payload any) {
 func (d *DesktopApp) runShutdown() {
 	d.shuttingDown.Store(true)
 	d.shutdownOnce.Do(func() {
+		d.SetShortcutRecording(false)
 		if d.keepAwakeMgr != nil {
 			d.keepAwakeMgr.Shutdown()
 		}
@@ -309,147 +312,16 @@ func normalizeWailsAccelerator(sc string) string {
 	return normalizeWailsAcceleratorForOS(runtime.GOOS, sc)
 }
 
-func formatShortcutDesktop(sc string, superLabel string) string {
-	trimmed := strings.TrimSpace(sc)
-	if trimmed == "" {
-		return ""
-	}
-	parts := strings.Split(trimmed, "+")
-	var hasCtrl, hasAlt, hasShift, hasSuper bool
-	for i := 0; i < len(parts)-1; i++ {
-		switch strings.ToLower(strings.TrimSpace(parts[i])) {
-		case "ctrl", "control":
-			hasCtrl = true
-		case "alt", "option", "optionoralt":
-			hasAlt = true
-		case "shift":
-			hasShift = true
-		case "super", "cmd", "command", "cmdorctrl", "win":
-			hasSuper = true
-		}
-	}
-	var tokens []string
-	if hasCtrl {
-		tokens = append(tokens, "Ctrl")
-	}
-	if hasAlt {
-		tokens = append(tokens, "Alt")
-	}
-	if hasShift {
-		tokens = append(tokens, "Shift")
-	}
-	if hasSuper {
-		tokens = append(tokens, superLabel)
-	}
-	key := strings.TrimSpace(parts[len(parts)-1])
-	switch strings.ToLower(key) {
-	case "enter", "return":
-		tokens = append(tokens, "Enter")
-	case "backspace":
-		tokens = append(tokens, "Backspace")
-	case "delete":
-		tokens = append(tokens, "Del")
-	case "tab":
-		tokens = append(tokens, "Tab")
-	case "escape", "esc":
-		tokens = append(tokens, "Esc")
-	case "arrowup", "up":
-		tokens = append(tokens, "↑")
-	case "arrowdown", "down":
-		tokens = append(tokens, "↓")
-	case "arrowleft", "left":
-		tokens = append(tokens, "←")
-	case "arrowright", "right":
-		tokens = append(tokens, "→")
-	case "space":
-		tokens = append(tokens, "Space")
-	default:
-		if len(key) == 1 {
-			tokens = append(tokens, strings.ToUpper(key))
-		} else {
-			tokens = append(tokens, key)
-		}
-	}
-	return strings.Join(tokens, "+")
-}
-
 func formatShortcutWin(sc string) string {
-	return formatShortcutDesktop(sc, "Win")
+	return shortcut.FormatForOS("windows", sc)
 }
 
 func formatShortcutForOS(goos, sc string) string {
-	switch goos {
-	case "darwin":
-		return formatShortcutMac(sc)
-	case "linux":
-		return formatShortcutDesktop(sc, "Super")
-	default:
-		return formatShortcutWin(sc)
-	}
+	return shortcut.FormatForOS(goos, sc)
 }
 
 func formatShortcutMac(sc string) string {
-	trimmed := strings.TrimSpace(sc)
-	if trimmed == "" {
-		return ""
-	}
-	parts := strings.Split(trimmed, "+")
-	var hasCtrl, hasAlt, hasShift, hasSuper bool
-	for i := 0; i < len(parts)-1; i++ {
-		switch strings.ToLower(strings.TrimSpace(parts[i])) {
-		case "ctrl", "control":
-			hasCtrl = true
-		case "alt", "option", "optionoralt":
-			hasAlt = true
-		case "shift":
-			hasShift = true
-		case "super", "cmd", "command", "cmdorctrl":
-			hasSuper = true
-		}
-	}
-	var b strings.Builder
-	if hasCtrl {
-		b.WriteString("⌃")
-	}
-	if hasAlt {
-		b.WriteString("⌥")
-	}
-	if hasShift {
-		b.WriteString("⇧")
-	}
-	if hasSuper {
-		b.WriteString("⌘")
-	}
-	key := strings.TrimSpace(parts[len(parts)-1])
-	switch strings.ToLower(key) {
-	case "enter", "return":
-		b.WriteString("↩")
-	case "backspace":
-		b.WriteString("⌫")
-	case "delete":
-		b.WriteString("⌦")
-	case "tab":
-		b.WriteString("⇥")
-	case "escape", "esc":
-		b.WriteString("⎋")
-	case "arrowup", "up":
-		b.WriteString("↑")
-	case "arrowdown", "down":
-		b.WriteString("↓")
-	case "arrowleft", "left":
-		b.WriteString("←")
-	case "arrowright", "right":
-		b.WriteString("→")
-	case "space":
-		b.WriteString("Space")
-	default:
-		if len(key) == 1 {
-			b.WriteString(strings.ToUpper(key))
-		} else {
-			b.WriteString(key)
-		}
-	}
-	return b.String()
+	return shortcut.FormatForOS("darwin", sc)
 }
 
 func makeFallbackTrayIconPNG() []byte {
@@ -1034,6 +906,7 @@ func (d *DesktopApp) setupWindows() {
 }
 
 func (d *DesktopApp) closeSettingsWindow() {
+	d.SetShortcutRecording(false)
 	if d.settingsWin != nil {
 		d.settingsWin.Hide()
 	}
@@ -1673,25 +1546,56 @@ func (d *DesktopApp) ToggleKeepAwakeFromShortcut() {
 	}
 }
 
+func (d *DesktopApp) SetShortcutRecording(active bool) {
+	d.shortcutRecording.Store(active)
+	if notifier, ok := d.winInt.(platform.ShortcutRecordingNotifier); ok {
+		if active {
+			notifier.SetShortcutRecordingMode(true, func(down bool) {
+				d.Emit("shortcut:fn-key", map[string]any{"down": down})
+			})
+		} else {
+			notifier.SetShortcutRecordingMode(false, nil)
+		}
+	}
+}
+
 func (d *DesktopApp) registerGlobalShortcut(rawSc string, actionID string, fn func()) error {
 	if _, ok := d.portalShortcutManager(); ok {
 		return nil
 	}
-	if gsp, ok := d.winInt.(platform.GlobalShortcutProvider); ok && gsp.HandlesGlobalShortcuts() {
-		return gsp.RegisterGlobalShortcut(rawSc, actionID, fn)
+	wrapped := func() {
+		if d.shortcutRecording.Load() {
+			return
+		}
+		fn()
 	}
-	return d.wailsApp.GlobalShortcut.Register(normalizeWailsAccelerator(rawSc), fn)
+	if sgsp, ok := d.winInt.(platform.SelectiveGlobalShortcutProvider); ok && sgsp.CanHandleGlobalShortcut(rawSc) {
+		return sgsp.RegisterSpecialGlobalShortcut(rawSc, actionID, wrapped)
+	}
+	if gsp, ok := d.winInt.(platform.GlobalShortcutProvider); ok && gsp.HandlesGlobalShortcuts() {
+		return gsp.RegisterGlobalShortcut(rawSc, actionID, wrapped)
+	}
+	if d.wailsApp == nil || d.wailsApp.GlobalShortcut == nil {
+		return errors.New("global shortcut manager is unavailable")
+	}
+	return d.wailsApp.GlobalShortcut.Register(normalizeWailsAccelerator(rawSc), wrapped)
 }
 
 func (d *DesktopApp) unregisterGlobalShortcut(rawSc string, actionID string) {
 	if _, ok := d.portalShortcutManager(); ok {
 		return
 	}
+	if sgsp, ok := d.winInt.(platform.SelectiveGlobalShortcutProvider); ok && sgsp.CanHandleGlobalShortcut(rawSc) {
+		_ = sgsp.UnregisterSpecialGlobalShortcut(rawSc, actionID)
+		return
+	}
 	if gsp, ok := d.winInt.(platform.GlobalShortcutProvider); ok && gsp.HandlesGlobalShortcuts() {
 		_ = gsp.UnregisterGlobalShortcut(rawSc, actionID)
 		return
 	}
-	_ = d.wailsApp.GlobalShortcut.Unregister(normalizeWailsAccelerator(rawSc))
+	if d.wailsApp != nil && d.wailsApp.GlobalShortcut != nil {
+		_ = d.wailsApp.GlobalShortcut.Unregister(normalizeWailsAccelerator(rawSc))
+	}
 }
 
 func (d *DesktopApp) RebindKeepAwakeShortcut(oldSc, newSc string) error {
