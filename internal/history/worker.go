@@ -97,7 +97,14 @@ func (s *DefaultService) runMaintenanceLoop(ctx context.Context) {
 	}
 }
 
+type staleCaptureStagingCleaner interface {
+	CleanStaleCaptureStaging(maxAge time.Duration)
+}
+
 func (s *DefaultService) RunMaintenanceNow(ctx context.Context) error {
+	if cleaner, ok := any(s.clipboard).(staleCaptureStagingCleaner); ok {
+		cleaner.CleanStaleCaptureStaging(10 * time.Minute)
+	}
 	cfg := s.cfgMgr.Get()
 	var purgeCommitted bool
 	err := func() error {

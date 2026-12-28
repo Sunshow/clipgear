@@ -120,6 +120,14 @@ type SyncedFileMeta struct {
 	ModTimeMs int64  `json:"modTimeMs,omitempty"`
 }
 
+type LocalStagedFileMeta struct {
+	Index     int    `json:"index"`
+	Name      string `json:"name"`
+	ByteSize  int64  `json:"byteSize"`
+	SHA256    string `json:"sha256,omitempty"`
+	ModTimeMs int64  `json:"modTimeMs,omitempty"`
+}
+
 type FileEntryStatus struct {
 	Path     string `json:"path"`
 	Name     string `json:"name"`

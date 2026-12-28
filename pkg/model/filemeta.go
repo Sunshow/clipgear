@@ -136,6 +136,41 @@ func IsTransientGeneratedFileName(p string) bool {
 	return false
 }
 
+// IsExternalAppContainerPath 判断文件路径是否位于其他 macOS 沙盒应用的私有容器目录
+//（~/Library/Containers/<bundle-id>/... 或 ~/Library/Group Containers/<group-id>/...）。
+// 此类路径受 macOS App Sandbox 与 App Data TCC 隔离保护：一旦脱离原应用写入 NSPasteboard 时的临时安全作用域令牌，
+// ClipGear 或接收粘贴的外部目标应用将因无沙盒扩展令牌而无法直接读取原路径。
+func IsExternalAppContainerPath(p string) bool {
+	trimmed := strings.TrimSpace(p)
+	if trimmed == "" {
+		return false
+	}
+	norm := strings.ToLower(strings.ReplaceAll(trimmed, `\`, `/`))
+	selfID := strings.ToLower(AppBundleID)
+	for _, marker := range []string{"/library/containers/", "/library/group containers/"} {
+		idx := strings.Index(norm, marker)
+		if idx < 0 {
+			continue
+		}
+		rest := norm[idx+len(marker):]
+		slash := strings.IndexByte(rest, '/')
+		var containerID string
+		if slash >= 0 {
+			containerID = strings.TrimSpace(rest[:slash])
+		} else {
+			containerID = strings.TrimSpace(rest)
+		}
+		if containerID == "" {
+			continue
+		}
+		if containerID == selfID || strings.HasSuffix(containerID, "."+selfID) {
+			return false
+		}
+		return true
+	}
+	return false
+}
+
 // IsTemporaryClipboardFilePath 判断文件路径是否属于系统临时目录、IM/远控软件剪贴板中转缓存目录，或自动生成的临时中转文件名。
 func IsTemporaryClipboardFilePath(p string) bool {
 	trimmed := strings.TrimSpace(p)
@@ -166,7 +201,6 @@ func IsTemporaryClipboardFilePath(p string) bool {
 	for _, seg := range []string{
 		"/appdata/local/temp/",
 		"/windows/temp/",
-		"/messagetemp/",
 		"/imagetemp/",
 		"/nt_temp/",
 		"/nt_data/pic/",
@@ -176,6 +210,13 @@ func IsTemporaryClipboardFilePath(p string) bool {
 		"/clipgear/staged_files/",
 	} {
 		if strings.Contains(norm, seg) {
+			return true
+		}
+	}
+	// 兼容微信 3.x / Windows 微信的 MessageTemp 目录，但严格排除 macOS 微信 3.x 真实接收文件子目录 (/Message/MessageTemp/<id>/File/...)
+	if idx := strings.Index(norm, "/messagetemp/"); idx >= 0 {
+		after := norm[idx+len("/messagetemp/"):]
+		if !strings.Contains(after, "/file/") && !strings.HasPrefix(after, "file/") {
 			return true
 		}
 	}
@@ -339,6 +380,34 @@ func ParseSyncedFilesMeta(previewMetaJSON string) (files []SyncedFileMeta, total
 func HasSyncedFilesMeta(previewMetaJSON string) bool {
 	_, _, ok := ParseSyncedFilesMeta(previewMetaJSON)
 	return ok
+}
+
+type localStagedFilePreviewEnvelope struct {
+	ContainerStaged  bool                  `json:"containerStaged"`
+	LocalStagedFiles []LocalStagedFileMeta `json:"localStagedFiles"`
+}
+
+func ParseLocalStagedFilesMeta(previewMetaJSON string) (byIndex map[int]LocalStagedFileMeta, containerStaged bool) {
+	if previewMetaJSON == "" ||
+		(!strings.Contains(previewMetaJSON, `"localStagedFiles"`) && !strings.Contains(previewMetaJSON, `"containerStaged"`)) {
+		return nil, false
+	}
+	var env localStagedFilePreviewEnvelope
+	if err := json.Unmarshal([]byte(previewMetaJSON), &env); err != nil {
+		return nil, false
+	}
+	if len(env.LocalStagedFiles) == 0 {
+		return nil, env.ContainerStaged
+	}
+	out := make(map[int]LocalStagedFileMeta, len(env.LocalStagedFiles))
+	for _, item := range env.LocalStagedFiles {
+		if item.Index < 0 {
+			continue
+		}
+		item.Name = SanitizeFileName(item.Name)
+		out[item.Index] = item
+	}
+	return out, env.ContainerStaged || len(out) > 0
 }
 
 // HashSyncedFiles 基于文件名、字节大小与内容 SHA-256 生成跨平台一致的内容去重哈希。

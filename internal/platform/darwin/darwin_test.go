@@ -24,9 +24,13 @@ func preservePasteboard(t *testing.T, adapter *darwin.Adapter) {
 	t.Helper()
 	orig, err := adapter.ReadCurrent()
 	if err != nil || orig == nil || (len(orig.Formats) == 0 && len(orig.FileURLs) == 0) {
+		if orig != nil {
+			platform.CleanupStagedFiles(orig.StagedFiles)
+		}
 		return
 	}
 	t.Cleanup(func() {
+		platform.CleanupStagedFiles(orig.StagedFiles)
 		_ = adapter.WriteFormats(orig.Formats, orig.FileURLs, orig.IsSelfWrite)
 	})
 }
@@ -700,4 +704,66 @@ func TestDarwinAdapter_KeepAwakeAmberTrayImageAdaptsToLightAndDarkMenuBar(t *tes
 	adapter := darwin.NewAdapter()
 	adapter.SetTrayKeepAwakeState(true, "ClipGear - 正在阻止休眠与息屏")
 	adapter.SetTrayKeepAwakeState(false, "ClipGear")
+}
+
+func TestDarwinAdapter_StagesExternalContainerFilesOnReadAndCleansStale(t *testing.T) {
+	adapter := darwin.NewAdapter()
+	stagingDir := filepath.Join(t.TempDir(), "capture_staging")
+	adapter.SetCaptureStagingDir(stagingDir)
+	preservePasteboard(t, adapter)
+
+	// 1. 模拟微信沙盒容器内的聊天文件写入 NSPasteboard（非自写 markSelfWrite=false）：
+	//    ReadCurrent 应在读取 NSPasteboard NSURL 期间自动克隆/流式暂存一份 0644 可读副本
+	wxDir := filepath.Join(t.TempDir(), "Library", "Containers", "com.tencent.xinWeChat", "Data", "Documents", "xwechat_files", "u1", "msg", "file", "2026-12")
+	if err := os.MkdirAll(wxDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll(wxDir) error = %v", err)
+	}
+	wxFile := filepath.Join(wxDir, "微信测试附件.pdf")
+	wantPayload := bytes.Repeat([]byte("%PDF-wechat-darwin-pasteboard-stage-"), 512)
+	if err := os.WriteFile(wxFile, wantPayload, 0o600); err != nil {
+		t.Fatalf("WriteFile(wxFile) error = %v", err)
+	}
+
+	if err := adapter.WriteFormats(nil, []string{wxFile}, false); err != nil {
+		t.Fatalf("WriteFormats(wxFile, selfWrite=false) error = %v", err)
+	}
+	snap, err := adapter.ReadCurrent()
+	if err != nil {
+		t.Fatalf("ReadCurrent() error = %v", err)
+	}
+	defer platform.CleanupStagedFiles(snap.StagedFiles)
+
+	stagedPath := snap.StagedFiles[filepath.Clean(wxFile)]
+	if stagedPath == "" {
+		t.Fatalf("expected external container file %q staged during ReadCurrent, got StagedFiles=%+v", wxFile, snap.StagedFiles)
+	}
+	st, err := os.Stat(stagedPath)
+	if err != nil {
+		t.Fatalf("Stat(stagedPath) error = %v", err)
+	}
+	if st.Mode().Perm() != 0o644 {
+		t.Fatalf("expected staged file mode 0644 so any target app can read, got %o", st.Mode().Perm())
+	}
+	gotBytes, err := os.ReadFile(stagedPath)
+	if err != nil || !bytes.Equal(gotBytes, wantPayload) {
+		t.Fatalf("staged file bytes mismatch: err=%v len=%d", err, len(gotBytes))
+	}
+
+	// 2. ClipGear 自身写回剪贴板（markSelfWrite=true）时不产生冗余暂存文件
+	if err := adapter.WriteFormats(nil, []string{wxFile}, true); err != nil {
+		t.Fatalf("WriteFormats(wxFile, selfWrite=true) error = %v", err)
+	}
+	selfSnap, err := adapter.ReadCurrent()
+	if err != nil {
+		t.Fatalf("ReadCurrent(selfWrite) error = %v", err)
+	}
+	if !selfSnap.IsSelfWrite || len(selfSnap.StagedFiles) != 0 {
+		t.Fatalf("expected self-write snapshot to skip staging, got IsSelfWrite=%v StagedFiles=%+v", selfSnap.IsSelfWrite, selfSnap.StagedFiles)
+	}
+
+	// 3. CleanStaleCaptureStaging(0) 可安全清理遗留的 stage_*.tmp 临时文件
+	adapter.CleanStaleCaptureStaging(0)
+	if _, statErr := os.Stat(stagedPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected CleanStaleCaptureStaging(0) to remove %q, statErr=%v", stagedPath, statErr)
+	}
 }

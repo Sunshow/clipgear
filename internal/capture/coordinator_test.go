@@ -465,6 +465,29 @@ func TestClassifySnapshotWithSource_DistinguishesImageCopyWithTempFileFromFinder
 	if !ok || resQQMixed.PrimaryType != model.TypeFile {
 		t.Fatalf("expected QQ snapshot with real user text not blindly promoted to TypeImage, got ok=%v %+v", ok, resQQMixed)
 	}
+
+	// 7. 微信 3.x / 4.x 或系统临时目录下复制非图片文档（如 PDF / XLSX）并附带文件图标 TIFF 与文件名文本时：
+	//    绝不能误识别为文件图标 TypeImage，必须保留为 TypeFile 并透传 StagedFiles
+	wxApp := platform.AppInfo{BundleID: "com.tencent.xinWeChat", Name: "微信"}
+	for _, docPath := range []string{
+		"/Users/demo/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/u1/msg/file/2026-12/合同终版.pdf",
+		"/Users/demo/Library/Containers/com.tencent.xinWeChat/Data/Library/Application Support/com.tencent.xinWeChat/2.0b4.0.9/a1/Message/MessageTemp/b2/File/合同终版.pdf",
+		"/private/var/folders/xx/T/合同终版.pdf",
+	} {
+		stagedTmp := "/tmp/stage_mock_contract.tmp"
+		wxFileSnap := platform.RawSnapshot{
+			FileURLs:    []string{docPath},
+			StagedFiles: map[string]string{filepath.Clean(docPath): stagedTmp},
+			Formats: []platform.FormatData{
+				{UTI: "public.utf8-plain-text", Bytes: []byte("合同终版.pdf")},
+				{UTI: "public.tiff", Bytes: []byte("generic-pdf-icon-tiff")},
+			},
+		}
+		resWX, ok, _ := capture.ClassifySnapshotWithSource(wxFileSnap, wxApp, 50*1024*1024, 5*1024*1024)
+		if !ok || resWX.PrimaryType != model.TypeFile || resWX.StagedFiles[filepath.Clean(docPath)] != stagedTmp {
+			t.Fatalf("expected WeChat document %q preserved as TypeFile with StagedFiles, got ok=%v %+v", docPath, ok, resWX)
+		}
+	}
 }
 
 func TestCoordinator_FlushNowTriggersImmediatePollAndDrainsSnapshot(t *testing.T) {

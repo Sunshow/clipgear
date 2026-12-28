@@ -20,11 +20,12 @@ typedef struct {
     CGFormatEntry *formats;
     size_t format_count;
     char **file_paths;
+    char **staged_file_paths;
     size_t file_count;
 } CGPasteboardSnapshot;
 
 long cg_pasteboard_change_count(void);
-CGPasteboardSnapshot cg_read_pasteboard(const char *self_marker_uti);
+CGPasteboardSnapshot cg_read_pasteboard(const char *self_marker_uti, const char *staging_dir);
 void cg_free_snapshot(CGPasteboardSnapshot snap);
 
 long cg_write_pasteboard(

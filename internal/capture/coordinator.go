@@ -109,6 +109,7 @@ func (c *Coordinator) ProcessedCount() int64 {
 }
 
 func (c *Coordinator) handleSnapshot(ctx context.Context, snap platform.RawSnapshot) {
+	defer platform.CleanupStagedFiles(snap.StagedFiles)
 	defer c.processed.Add(1)
 
 	cfg := c.cfgMgr.Get()

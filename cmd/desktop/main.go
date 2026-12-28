@@ -30,6 +30,11 @@ type ipcSingleInstanceAcquirer interface {
 	AcquireSingleInstanceWithIPC(dataRoot string, initialForwardCmd string, onCommand func(cmd string)) (release func(), alreadyRunning bool)
 }
 
+type captureStagingConfigurer interface {
+	SetCaptureStagingDir(dir string)
+	CleanStaleCaptureStaging(maxAge time.Duration)
+}
+
 func parseDesktopCLIArgs(args []string) (ipcCmd string, isTransientIPC bool, handledExit bool) {
 	if len(args) == 0 {
 		return "", false, false
@@ -247,6 +252,10 @@ func main() {
 	}
 
 	plat.PrepareRuntime()
+	if stagingCfg, ok := any(plat).(captureStagingConfigurer); ok {
+		stagingCfg.SetCaptureStagingDir(paths.CaptureStagingDir)
+		stagingCfg.CleanStaleCaptureStaging(0)
+	}
 
 	var histSvc *history.DefaultService
 	var syncEngine *sync.Engine

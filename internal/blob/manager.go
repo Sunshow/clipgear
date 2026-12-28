@@ -85,6 +85,7 @@ type Manager interface {
 	StagedFilePath(itemID, fileName string) string
 	StageFileBytes(itemID, fileName string, data []byte, modTimeMs int64) (stagedPath string, err error)
 	StageFileFromBlob(ctx context.Context, itemID, fileName, sha256Hex string, modTimeMs int64) (stagedPath string, err error)
+	StageFileFromLocalPath(itemID, fileName, srcPath string, consumeSource bool, modTimeMs int64) (stagedPath string, err error)
 	PruneStagedFiles(referencedItemIDs map[string]struct{}) (deletedCount int, err error)
 	SaveNormalizedImage(rawBytes []byte) (*ImageMeta, error)
 	GenerateThumbnail(blobHash string, maxHeightPx int) (thumbPath string, err error)
@@ -259,6 +260,100 @@ func (m *FSManager) StageFileFromBlob(ctx context.Context, itemID, fileName, sha
 		if st, statErr := os.Stat(target); statErr == nil && !st.IsDir() && st.Size() == srcInfo.Size() {
 			_ = os.Remove(tmpName)
 			return target, nil
+		}
+		if i+1 < attempts && isTransientWindowsFileLockErr(lastErr) {
+			time.Sleep(time.Duration(i+1) * 10 * time.Millisecond)
+		} else {
+			break
+		}
+	}
+	_ = os.Remove(tmpName)
+	return "", lastErr
+}
+
+func (m *FSManager) StageFileFromLocalPath(itemID, fileName, srcPath string, consumeSource bool, modTimeMs int64) (string, error) {
+	target := m.StagedFilePath(itemID, fileName)
+	if target == "" {
+		return "", ErrInvalidBundleID
+	}
+	srcInfo, err := os.Stat(srcPath)
+	if err != nil {
+		return "", err
+	}
+	if srcInfo.IsDir() {
+		return "", errors.New("cannot stage directory as regular file")
+	}
+	if !consumeSource {
+		if st, statErr := os.Stat(target); statErr == nil && !st.IsDir() && st.Size() == srcInfo.Size() {
+			return target, nil
+		}
+	}
+
+	dir := filepath.Dir(target)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+
+	if consumeSource {
+		m.writeMu.Lock()
+		renameErr := os.Rename(srcPath, target)
+		m.writeMu.Unlock()
+		if renameErr == nil {
+			_ = os.Chmod(target, 0o644)
+			if modTimeMs > 0 {
+				mt := time.UnixMilli(modTimeMs)
+				_ = os.Chtimes(target, mt, mt)
+			}
+			return target, nil
+		}
+	}
+
+	srcFile, err := os.Open(srcPath)
+	if err != nil {
+		return "", err
+	}
+	tmpFile, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		_ = srcFile.Close()
+		return "", err
+	}
+	tmpName := tmpFile.Name()
+	_, copyErr := io.Copy(tmpFile, srcFile)
+	_ = srcFile.Close()
+	closeErr := tmpFile.Close()
+	if copyErr != nil {
+		_ = os.Remove(tmpName)
+		return "", copyErr
+	}
+	if closeErr != nil {
+		_ = os.Remove(tmpName)
+		return "", closeErr
+	}
+	if err := os.Chmod(tmpName, 0o644); err != nil {
+		_ = os.Remove(tmpName)
+		return "", err
+	}
+	if modTimeMs > 0 {
+		mt := time.UnixMilli(modTimeMs)
+		_ = os.Chtimes(tmpName, mt, mt)
+	}
+
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
+
+	var lastErr error
+	attempts := 1
+	if runtime.GOOS == "windows" {
+		attempts = 8
+	}
+	for i := 0; i < attempts; i++ {
+		if rnErr := os.Rename(tmpName, target); rnErr == nil {
+			if consumeSource {
+				_ = os.Remove(srcPath)
+			}
+			return target, nil
+		} else {
+			lastErr = rnErr
 		}
 		if i+1 < attempts && isTransientWindowsFileLockErr(lastErr) {
 			time.Sleep(time.Duration(i+1) * 10 * time.Millisecond)

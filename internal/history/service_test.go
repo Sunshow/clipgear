@@ -1337,3 +1337,213 @@ func TestHistoryService_LocateItem_PasteItems_AndDeleteItems(t *testing.T) {
 		t.Fatalf("expected 0 file items after DeleteItems, got %d", len(remFiles.Items))
 	}
 }
+
+func TestHistoryService_WeChatSandboxedContainerFileCaptureAndPaste(t *testing.T) {
+	tmp := t.TempDir()
+	cfgMgr, err := config.NewFileManager(filepath.Join(tmp, "config.json"))
+	if err != nil {
+		t.Fatalf("NewFileManager() error = %v", err)
+	}
+	blobMgr, err := blob.NewFSManager(
+		filepath.Join(tmp, "blobs"),
+		filepath.Join(tmp, "thumbs"),
+		filepath.Join(tmp, "icons"),
+	)
+	if err != nil {
+		t.Fatalf("NewFSManager() error = %v", err)
+	}
+	st, err := store.OpenSQLiteStore(filepath.Join(tmp, "clipgear.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLiteStore() error = %v", err)
+	}
+	defer st.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	mockPlat := platform.NewMockPlatform()
+	mockPlat.SetAccessibilityTrusted(true)
+	emitter := &recordingEmitter{}
+	svc := history.NewService(cfgMgr, st, blobMgr, mockPlat, mockPlat, mockPlat, emitter)
+	defer func() {
+		cancel()
+		svc.Wait()
+	}()
+
+	wxApp := platform.AppInfo{BundleID: "com.tencent.xinWeChat", Name: "微信"}
+	captureStagingDir := filepath.Join(tmp, "capture_staging")
+	if err := os.MkdirAll(captureStagingDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll(captureStagingDir) error = %v", err)
+	}
+
+	// 1. 场景一（开启文件云同步）：微信沙盒容器原路径因 TCC 限制不可直接访问，依靠采集阶段安全作用域生成的临时暂存文件完成入库与粘贴
+	unreadableWXPath := filepath.Join(tmp, "no_tcc_access", "Library", "Containers", "com.tencent.xinWeChat", "Data", "Documents", "xwechat_files", "wxid_1", "msg", "file", "2026-12", "产品需求文档.pdf")
+	pdfBytes := []byte("%PDF-1.7-wechat-sandboxed-document-payload")
+	stageTmp1 := filepath.Join(captureStagingDir, "stage_wx_1.tmp")
+	if err := os.WriteFile(stageTmp1, pdfBytes, 0o644); err != nil {
+		t.Fatalf("WriteFile(stageTmp1) error = %v", err)
+	}
+
+	if err := svc.Ingest(ctx, capture.IngestPayload{
+		PrimaryType: model.TypeFile,
+		FileURLs:    []string{unreadableWXPath},
+		StagedFiles: map[string]string{filepath.Clean(unreadableWXPath): stageTmp1},
+		SourceApp:   wxApp,
+	}); err != nil {
+		t.Fatalf("Ingest(unreadable WeChat container file with staged copy) error = %v", err)
+	}
+	if _, statErr := os.Stat(stageTmp1); !os.IsNotExist(statErr) {
+		t.Fatalf("expected temporary capture staging file %q cleaned up after Ingest, statErr=%v", stageTmp1, statErr)
+	}
+
+	list1, err := svc.ListItems(ctx, model.ListQuery{Filter: model.FilterFile, Limit: 10})
+	if err != nil || len(list1.Items) != 1 {
+		t.Fatalf("expected 1 ingested WeChat file item, got %+v err=%v", list1, err)
+	}
+	wxSyncedID := list1.Items[0].ID
+	if !model.HasSyncedFilesMeta(list1.Items[0].PreviewMeta) {
+		t.Fatalf("expected WeChat file <= MaxFileSyncSizeMB stored as syncedFiles, meta=%s", list1.Items[0].PreviewMeta)
+	}
+
+	detail1, err := svc.GetItemDetail(ctx, wxSyncedID)
+	if err != nil || len(detail1.Files) != 1 || !detail1.Files[0].Synced || !detail1.Files[0].Cached || detail1.Files[0].ByteSize != int64(len(pdfBytes)) {
+		t.Fatalf("unexpected GetItemDetail for synced WeChat file: %+v err=%v", detail1, err)
+	}
+
+	if err := svc.EnsureItemBlobs(ctx, wxSyncedID, model.PasteOriginal); err != nil {
+		t.Fatalf("EnsureItemBlobs(wxSyncedID) error = %v", err)
+	}
+	if err := svc.PasteItem(ctx, wxSyncedID, model.PasteOriginal); err != nil {
+		t.Fatalf("PasteItem(wxSyncedID, PasteOriginal) error = %v", err)
+	}
+	if len(mockPlat.LastWrite.FileURLs) != 1 {
+		t.Fatalf("expected 1 file URL written on PasteItem, got %+v", mockPlat.LastWrite.FileURLs)
+	}
+	pastedPath1 := mockPlat.LastWrite.FileURLs[0]
+	if model.IsExternalAppContainerPath(pastedPath1) {
+		t.Fatalf("expected pasted file URL materialized outside WeChat container, got %q", pastedPath1)
+	}
+	if filepath.Base(pastedPath1) != "产品需求文档.pdf" {
+		t.Fatalf("expected original file name preserved on staged paste, got %q", filepath.Base(pastedPath1))
+	}
+	if gotBytes, rErr := os.ReadFile(pastedPath1); rErr != nil || !bytes.Equal(gotBytes, pdfBytes) {
+		t.Fatalf("staged file content mismatch: err=%v got=%q", rErr, gotBytes)
+	}
+
+	// 纯文本粘贴应输出可访问的 staged_files 路径而非不可读的微信容器路径
+	if err := svc.PasteItem(ctx, wxSyncedID, model.PastePlainText); err != nil {
+		t.Fatalf("PasteItem(wxSyncedID, PastePlainText) error = %v", err)
+	}
+	if len(mockPlat.LastWrite.Formats) != 1 || string(mockPlat.LastWrite.Formats[0].Bytes) != pastedPath1 {
+		t.Fatalf("expected PastePlainText to output staged path %q, got %+v", pastedPath1, mockPlat.LastWrite.Formats)
+	}
+
+	// 2. 场景二（即使 ClipGear 自身被授予了完全磁盘访问权限、原微信容器路径对本进程可读）：
+	//    粘贴与直开定位时也绝不能将原容器路径直接暴露给无沙盒令牌的外部目标应用
+	readableWXDir := filepath.Join(tmp, "fda_granted", "Library", "Containers", "com.tencent.xinWeChat", "Data", "Documents", "xwechat_files", "wxid_1", "msg", "file", "2026-12")
+	if err := os.MkdirAll(readableWXDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll(readableWXDir) error = %v", err)
+	}
+	readableWXFile := filepath.Join(readableWXDir, "报价明细.xlsx")
+	xlsxBytes := []byte("PK-xlsx-mock-spreadsheet-from-wechat")
+	if err := os.WriteFile(readableWXFile, xlsxBytes, 0o644); err != nil {
+		t.Fatalf("WriteFile(readableWXFile) error = %v", err)
+	}
+	if err := svc.Ingest(ctx, capture.IngestPayload{
+		PrimaryType: model.TypeFile,
+		FileURLs:    []string{readableWXFile},
+		SourceApp:   wxApp,
+	}); err != nil {
+		t.Fatalf("Ingest(readableWXFile) error = %v", err)
+	}
+	list2, _ := svc.ListItems(ctx, model.ListQuery{Filter: model.FilterFile, Limit: 10})
+	wxFDAID := list2.Items[0].ID
+	if err := svc.PasteItem(ctx, wxFDAID, model.PasteOriginal); err != nil {
+		t.Fatalf("PasteItem(wxFDAID) error = %v", err)
+	}
+	if len(mockPlat.LastWrite.FileURLs) != 1 || model.IsExternalAppContainerPath(mockPlat.LastWrite.FileURLs[0]) {
+		t.Fatalf("expected PasteItem even under FDA to materialize outside WeChat container, got %+v", mockPlat.LastWrite.FileURLs)
+	}
+	resolvedOpen, err := svc.ResolveItemFilePaths(ctx, wxFDAID, 0)
+	if err != nil || len(resolvedOpen) != 1 || model.IsExternalAppContainerPath(resolvedOpen[0]) {
+		t.Fatalf("expected ResolveItemFilePaths outside WeChat container, got %+v err=%v", resolvedOpen, err)
+	}
+
+	// 3. 场景三（关闭文件云同步或大文件超限）：不写入 syncedFiles（零云端配额占用），但本机仍通过 localStagedFiles 接管到 staged_files 并可粘贴、另存为及随条目删除回收
+	_, _ = cfgMgr.Update(func(c *config.AppConfig) error {
+		c.SyncFilesEnabled = false
+		return nil
+	})
+	unreadableLargeWXPath := filepath.Join(tmp, "no_tcc_access", "Library", "Containers", "com.tencent.xinWeChat", "Data", "Documents", "xwechat_files", "wxid_1", "msg", "file", "2026-12", "离线安装包.zip")
+	zipBytes := bytes.Repeat([]byte("PK-local-only-wechat-zip-"), 1024)
+	stageTmp3 := filepath.Join(captureStagingDir, "stage_wx_3.tmp")
+	if err := os.WriteFile(stageTmp3, zipBytes, 0o644); err != nil {
+		t.Fatalf("WriteFile(stageTmp3) error = %v", err)
+	}
+	if err := svc.Ingest(ctx, capture.IngestPayload{
+		PrimaryType: model.TypeFile,
+		FileURLs:    []string{unreadableLargeWXPath},
+		StagedFiles: map[string]string{filepath.Clean(unreadableLargeWXPath): stageTmp3},
+		SourceApp:   wxApp,
+	}); err != nil {
+		t.Fatalf("Ingest(local-only WeChat container file) error = %v", err)
+	}
+	if _, statErr := os.Stat(stageTmp3); !os.IsNotExist(statErr) {
+		t.Fatalf("expected stageTmp3 consumed/removed after local-only Ingest, statErr=%v", stageTmp3)
+	}
+
+	list3, _ := svc.ListItems(ctx, model.ListQuery{Filter: model.FilterFile, Limit: 10})
+	wxLocalOnlyID := list3.Items[0].ID
+	if model.HasSyncedFilesMeta(list3.Items[0].PreviewMeta) {
+		t.Fatalf("expected SyncFilesEnabled=false item NOT marked as fileSync, meta=%s", list3.Items[0].PreviewMeta)
+	}
+	detail3, err := svc.GetItemDetail(ctx, wxLocalOnlyID)
+	if err != nil || len(detail3.Files) != 1 || !detail3.Files[0].Exists || !detail3.Files[0].Cached {
+		t.Fatalf("expected localStagedFiles detail Exists=true Cached=true, got %+v err=%v", detail3, err)
+	}
+	if err := svc.PasteItem(ctx, wxLocalOnlyID, model.PasteOriginal); err != nil {
+		t.Fatalf("PasteItem(wxLocalOnlyID) error = %v", err)
+	}
+	pastedLocalPath := mockPlat.LastWrite.FileURLs[0]
+	if model.IsExternalAppContainerPath(pastedLocalPath) || filepath.Base(pastedLocalPath) != "离线安装包.zip" {
+		t.Fatalf("unexpected pasted path for local-only WeChat file: %q", pastedLocalPath)
+	}
+	if gotZip, rErr := os.ReadFile(pastedLocalPath); rErr != nil || !bytes.Equal(gotZip, zipBytes) {
+		t.Fatalf("pasted local-only WeChat file bytes mismatch: err=%v", rErr)
+	}
+
+	plan3, err := svc.PrepareSaveAs(ctx, wxLocalOnlyID)
+	if err != nil || plan3.Mode != model.SaveAsSingleFile || plan3.DefaultFileName != "离线安装包.zip" {
+		t.Fatalf("unexpected SaveAsPlan for local-only WeChat file: %+v err=%v", plan3, err)
+	}
+	exportedZip := filepath.Join(tmp, "exported-offline.zip")
+	if _, err := svc.SaveItemToPath(ctx, wxLocalOnlyID, exportedZip); err != nil {
+		t.Fatalf("SaveItemToPath(wxLocalOnlyID) error = %v", err)
+	}
+	if gotExport, rErr := os.ReadFile(exportedZip); rErr != nil || !bytes.Equal(gotExport, zipBytes) {
+		t.Fatalf("exported local-only WeChat file bytes mismatch: err=%v", rErr)
+	}
+
+	if err := svc.DeleteItem(ctx, wxLocalOnlyID); err != nil {
+		t.Fatalf("DeleteItem(wxLocalOnlyID) error = %v", err)
+	}
+	if err := svc.RunMaintenanceNow(ctx); err != nil {
+		t.Fatalf("RunMaintenanceNow() error = %v", err)
+	}
+	if _, statErr := os.Stat(pastedLocalPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected deleted local-only staged WeChat file pruned on maintenance, statErr=%v", statErr)
+	}
+
+	// 4. 场景四（旧版本遗留的无缓存且不可读沙盒容器记录）：粘贴时明确报错提示，绝不静默写入失效容器路径
+	legacyUnreadableWX := filepath.Join(tmp, "no_tcc_access", "Library", "Containers", "com.tencent.xinWeChat", "Data", "Documents", "xwechat_files", "wxid_1", "msg", "file", "2026-11", "旧记录.docx")
+	if err := svc.Ingest(ctx, capture.IngestPayload{
+		PrimaryType: model.TypeFile,
+		FileURLs:    []string{legacyUnreadableWX},
+		SourceApp:   wxApp,
+	}); err != nil {
+		t.Fatalf("Ingest(legacyUnreadableWX) error = %v", err)
+	}
+	list4, _ := svc.ListItems(ctx, model.ListQuery{Filter: model.FilterFile, Limit: 10})
+	legacyID := list4.Items[0].ID
+	if err := svc.PasteItem(ctx, legacyID, model.PasteOriginal); err == nil {
+		t.Fatal("expected PasteItem on uncached unreadable container path to return actionable error")
+	}
+}

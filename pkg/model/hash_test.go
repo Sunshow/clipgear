@@ -203,6 +203,7 @@ func TestTemporaryClipboardFileAndPixelHashHelpers(t *testing.T) {
 		`D:\Assets\20261205_banner.png`,
 		`C:\Users\demo\Documents\WeChat Files\wxid_1\FileStorage\File\2026-12\design.png`,
 		"/Users/demo/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/u1/msg/file/2026-12/design.png",
+		"/Users/demo/Library/Containers/com.tencent.xinWeChat/Data/Library/Application Support/com.tencent.xinWeChat/2.0b4.0.9/a1b2/Message/MessageTemp/c3d4/File/季度报表.xlsx",
 		"/Users/sunshow/Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ/nt_qq_1/nt_data/File/2026-12/design.png",
 		`C:\Users\demo\Documents\Tencent Files\10001\FileRecv\design.png`,
 	}
@@ -240,5 +241,38 @@ func TestTemporaryClipboardFileAndPixelHashHelpers(t *testing.T) {
 	_ = gif.EncodeAll(&gifB, &gif.GIF{Image: []*image.Paletted{f0, f1b}, Delay: []int{5, 5}})
 	if model.HashImage(gifA.Bytes()) == model.HashImage(gifB.Bytes()) {
 		t.Fatal("expected multi-frame animated GIFs with different second frames to produce distinct hashes")
+	}
+}
+
+func TestExternalAppContainerPathAndLocalStagedMeta(t *testing.T) {
+	externalPaths := []string{
+		"/Users/demo/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/u1/msg/file/2026-12/季度报表.xlsx",
+		"/Users/demo/Library/Containers/com.tencent.xinWeChat/Data/Library/Application Support/com.tencent.xinWeChat/2.0b4.0.9/a1/Message/MessageTemp/b2/File/方案.pdf",
+		"/Users/demo/Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ/nt_qq_1/nt_data/File/2026-12/design.png",
+		"/Users/demo/Library/Group Containers/6N38VWS5BX.ru.keepcoder.Telegram/account-1/postbox/media/archive.zip",
+	}
+	for _, p := range externalPaths {
+		if !model.IsExternalAppContainerPath(p) {
+			t.Fatalf("expected %q recognized as external app container path", p)
+		}
+	}
+
+	nonExternalPaths := []string{
+		"",
+		"/Users/demo/Desktop/季度报表.xlsx",
+		"/Users/demo/Library/Application Support/ClipGear/staged_files/item1/季度报表.xlsx",
+		"/Users/demo/Library/Containers/com.sunshow.clipgear/Data/Documents/local.txt",
+		"/Users/demo/Library/Group Containers/group.com.sunshow.clipgear/shared.txt",
+	}
+	for _, p := range nonExternalPaths {
+		if model.IsExternalAppContainerPath(p) {
+			t.Fatalf("expected %q NOT treated as external app container path", p)
+		}
+	}
+
+	metaJSON := `{"containerStaged":true,"localStagedFiles":[{"index":0,"name":"../季度报表.xlsx","byteSize":4096,"modTimeMs":1700000000000}]}`
+	byIdx, containerStaged := model.ParseLocalStagedFilesMeta(metaJSON)
+	if !containerStaged || len(byIdx) != 1 || byIdx[0].Name != "季度报表.xlsx" || byIdx[0].ByteSize != 4096 {
+		t.Fatalf("unexpected ParseLocalStagedFilesMeta() result: containerStaged=%v byIdx=%+v", containerStaged, byIdx)
 	}
 }

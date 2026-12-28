@@ -11,6 +11,10 @@
 #include <string.h>
 #include <unistd.h>
 #include <math.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <copyfile.h>
+#include <sys/stat.h>
 
 static NSRunningApplication *gPreviousExternalApp = nil;
 static NSWindow *gSettingsWindow = nil;
@@ -34,6 +38,143 @@ static char *dup_nsstring(NSString *s) {
     return strdup(utf8 ? utf8 : "");
 }
 
+static BOOL is_external_container_nsstring(NSString *path) {
+    if (!path || [path length] == 0) {
+        return NO;
+    }
+    NSString *norm = [[path stringByReplacingOccurrencesOfString:@"\\" withString:@"/"] lowercaseString];
+    NSArray<NSString *> *markers = @[@"/library/containers/", @"/library/group containers/"];
+    for (NSString *marker in markers) {
+        NSRange r = [norm rangeOfString:marker];
+        if (r.location == NSNotFound) {
+            continue;
+        }
+        NSString *rest = [norm substringFromIndex:(r.location + r.length)];
+        NSRange slash = [rest rangeOfString:@"/"];
+        NSString *containerID = (slash.location != NSNotFound) ? [rest substringToIndex:slash.location] : rest;
+        containerID = [containerID stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        if ([containerID length] == 0) {
+            continue;
+        }
+        if ([containerID isEqualToString:@"com.sunshow.clipgear"] ||
+            [containerID hasSuffix:@".com.sunshow.clipgear"]) {
+            return NO;
+        }
+        return YES;
+    }
+    return NO;
+}
+
+// 在 NSPasteboard 授予的安全作用域有效期内，将外部沙盒容器文件（如微信 / QQ / Telegram 接收文件）即时克隆或流式暂存到
+// ClipGear 自有目录，避免释放 NSURL 后因 macOS App Sandbox / App Data TCC 限制导致后续入库与外部粘贴报 EPERM。
+static NSString *stage_pasteboard_file_url(
+    NSURL *srcURL,
+    NSString *resolvedPath,
+    NSString *stagingDir,
+    unsigned long long *remainingBudget
+) {
+    if (!stagingDir || [stagingDir length] == 0 || !remainingBudget) {
+        return nil;
+    }
+    const char *srcCStr = srcURL ? [srcURL fileSystemRepresentation] : NULL;
+    if (!srcCStr || srcCStr[0] == '\0') {
+        srcCStr = resolvedPath ? [resolvedPath fileSystemRepresentation] : NULL;
+    }
+    if (!srcCStr || srcCStr[0] == '\0') {
+        return nil;
+    }
+
+    int srcFD = open(srcCStr, O_RDONLY | O_CLOEXEC);
+    if (srcFD < 0) {
+        return nil;
+    }
+    struct stat st;
+    if (fstat(srcFD, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+        (unsigned long long)st.st_size > *remainingBudget) {
+        close(srcFD);
+        return nil;
+    }
+
+    NSError *dirErr = nil;
+    if (![[NSFileManager defaultManager] createDirectoryAtPath:stagingDir
+                                   withIntermediateDirectories:YES
+                                                    attributes:nil
+                                                         error:&dirErr]) {
+        close(srcFD);
+        return nil;
+    }
+
+    NSString *dstName = [NSString stringWithFormat:@"stage_%@.tmp", [[NSUUID UUID] UUIDString]];
+    NSString *dstPath = [stagingDir stringByAppendingPathComponent:dstName];
+    const char *dstCStr = [dstPath fileSystemRepresentation];
+    if (!dstCStr || dstCStr[0] == '\0') {
+        close(srcFD);
+        return nil;
+    }
+
+    BOOL copiedOK = NO;
+    // 同卷 APFS 优先走 COPYFILE_CLONE 写时复制克隆（零物理块拷贝、亚毫秒完成），仅拷贝数据流不继承源容器受限 ACL/xattr
+    if (copyfile(srcCStr, dstCStr, NULL, COPYFILE_DATA | COPYFILE_CLONE | COPYFILE_EXCL) == 0) {
+        copiedOK = YES;
+    } else {
+        unlink(dstCStr);
+        if (lseek(srcFD, 0, SEEK_SET) == 0) {
+            int dstFD = open(dstCStr, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+            if (dstFD >= 0) {
+                const size_t kBufSize = 128 * 1024;
+                unsigned char *ioBuf = (unsigned char *)malloc(kBufSize);
+                if (ioBuf != NULL) {
+                    BOOL streamOK = YES;
+                    for (;;) {
+                        ssize_t nr = read(srcFD, ioBuf, kBufSize);
+                        if (nr == 0) {
+                            break;
+                        }
+                        if (nr < 0) {
+                            if (errno == EINTR) continue;
+                            streamOK = NO;
+                            break;
+                        }
+                        size_t off = 0;
+                        while (off < (size_t)nr) {
+                            ssize_t nw = write(dstFD, ioBuf + off, (size_t)nr - off);
+                            if (nw < 0) {
+                                if (errno == EINTR) continue;
+                                streamOK = NO;
+                                break;
+                            }
+                            off += (size_t)nw;
+                        }
+                        if (!streamOK) break;
+                    }
+                    free(ioBuf);
+                    copiedOK = streamOK;
+                }
+                close(dstFD);
+                if (!copiedOK) {
+                    unlink(dstCStr);
+                }
+            }
+        }
+    }
+    close(srcFD);
+    if (!copiedOK) {
+        return nil;
+    }
+
+    chmod(dstCStr, 0644);
+    struct timespec times[2] = { st.st_atimespec, st.st_mtimespec };
+    utimensat(AT_FDCWD, dstCStr, times, 0);
+
+    struct stat dstSt;
+    if (stat(dstCStr, &dstSt) != 0 || !S_ISREG(dstSt.st_mode) || dstSt.st_size != st.st_size) {
+        unlink(dstCStr);
+        return nil;
+    }
+    *remainingBudget -= (unsigned long long)st.st_size;
+    return dstPath;
+}
+
 long cg_pasteboard_change_count(void) {
     __block long cnt = 0;
     run_on_main_sync(^{
@@ -44,7 +185,7 @@ long cg_pasteboard_change_count(void) {
     return cnt;
 }
 
-CGPasteboardSnapshot cg_read_pasteboard(const char *self_marker_uti) {
+CGPasteboardSnapshot cg_read_pasteboard(const char *self_marker_uti, const char *staging_dir) {
     __block CGPasteboardSnapshot out;
     memset(&out, 0, sizeof(CGPasteboardSnapshot));
 
@@ -62,6 +203,13 @@ CGPasteboardSnapshot cg_read_pasteboard(const char *self_marker_uti) {
             if (!selfMarker) {
                 selfMarker = @"";
             }
+            NSString *stagingDirStr = (staging_dir && staging_dir[0] != '\0')
+                ? [NSString stringWithUTF8String:staging_dir]
+                : nil;
+            if (stagingDirStr && [stagingDirStr length] == 0) {
+                stagingDirStr = nil;
+            }
+
             NSSet<NSString *> *sensitiveSet = [NSSet setWithArray:@[
                 @"org.nspasteboard.ConcealedType",
                 @"org.nspasteboard.TransientType",
@@ -80,17 +228,44 @@ CGPasteboardSnapshot cg_read_pasteboard(const char *self_marker_uti) {
 
             NSDictionary *urlOpts = @{NSPasteboardURLReadingFileURLsOnlyKey: @YES};
             NSArray<NSURL *> *urls = [pb readObjectsForClasses:@[[NSURL class]] options:urlOpts];
-            NSURL *singleFileURL = nil;
+            NSString *singleFilePath = nil;
+            NSString *singleStagedPath = nil;
             if (urls && [urls count] > 0) {
                 out.file_paths = (char **)calloc([urls count], sizeof(char *));
+                out.staged_file_paths = (char **)calloc([urls count], sizeof(char *));
+                unsigned long long remainingStageBudget = 512ULL * 1024ULL * 1024ULL;
                 size_t idx = 0;
                 for (NSURL *u in urls) {
-                    if ([u isFileURL] && u.path) {
-                        out.file_paths[idx++] = dup_nsstring(u.path);
-                        if (idx == 1) {
-                            singleFileURL = u;
-                        } else {
-                            singleFileURL = nil;
+                    BOOL scoped = NO;
+                    if (!out.is_self_write && !out.is_sensitive) {
+                        scoped = [u startAccessingSecurityScopedResource];
+                    }
+                    @try {
+                        NSURL *filePathURL = [u isFileReferenceURL] ? [u filePathURL] : u;
+                        NSString *resolvedPath = (filePathURL && [filePathURL isFileURL])
+                            ? filePathURL.path
+                            : ([u isFileURL] ? u.path : nil);
+                        if (resolvedPath && [resolvedPath length] > 0) {
+                            size_t curIdx = idx++;
+                            out.file_paths[curIdx] = dup_nsstring(resolvedPath);
+                            NSString *stagedPath = nil;
+                            if (!out.is_self_write && !out.is_sensitive && stagingDirStr != nil) {
+                                if (scoped || is_external_container_nsstring(resolvedPath)) {
+                                    stagedPath = stage_pasteboard_file_url(u, resolvedPath, stagingDirStr, &remainingStageBudget);
+                                }
+                            }
+                            out.staged_file_paths[curIdx] = dup_nsstring(stagedPath ? stagedPath : @"");
+                            if (idx == 1) {
+                                singleFilePath = resolvedPath;
+                                singleStagedPath = stagedPath;
+                            } else {
+                                singleFilePath = nil;
+                                singleStagedPath = nil;
+                            }
+                        }
+                    } @finally {
+                        if (scoped) {
+                            [u stopAccessingSecurityScopedResource];
                         }
                     }
                 }
@@ -135,12 +310,11 @@ CGPasteboardSnapshot cg_read_pasteboard(const char *self_marker_uti) {
             }
 
             // 兼容沙盒化 IM 客户端（如 QQ NT / 微信）仅向剪贴板写入容器内缓存图片 file:// URL 的场景：
-            // 仅当 NSPasteboard 主动附带安全作用域授权（startAccessingSecurityScopedResource == YES）时，
-            // 在释放 NSURL 前即时读取其授权图片字节，避免脱离 pasteboard 后因 macOS App Data TCC 限制无法二次打开容器文件。
-            if (!hasImageFormat && out.file_count == 1 && singleFileURL != nil && singleFileURL.path != nil) {
-                NSString *lowerPath = [singleFileURL.path lowercaseString];
+            // 复用上方安全作用域内已暂存的可读副本提取图片字节，供分类层直接识别为 TypeImage。
+            if (!hasImageFormat && out.file_count == 1 && singleFilePath != nil && singleStagedPath != nil) {
+                NSString *lowerPath = [singleFilePath lowercaseString];
                 BOOL isContainerImageCache =
-                    [lowerPath containsString:@"/library/containers/"] &&
+                    is_external_container_nsstring(singleFilePath) &&
                     ([lowerPath containsString:@"/nt_data/pic/"] ||
                      [lowerPath containsString:@"/nt_data/emoji/"] ||
                      [lowerPath containsString:@"/nt_temp/"] ||
@@ -165,29 +339,22 @@ CGPasteboardSnapshot cg_read_pasteboard(const char *self_marker_uti) {
                         inferredUTI = @"public.tiff";
                     }
                 }
-                if (inferredUTI != nil && [singleFileURL startAccessingSecurityScopedResource]) {
-                    @try {
-                        NSNumber *isRegular = nil;
-                        NSNumber *fileSize = nil;
-                        [singleFileURL getResourceValue:&isRegular forKey:NSURLIsRegularFileKey error:nil];
-                        [singleFileURL getResourceValue:&fileSize forKey:NSURLFileSizeKey error:nil];
-                        unsigned long long sz = fileSize ? [fileSize unsignedLongLongValue] : 0;
-                        if (isRegular && [isRegular boolValue] && sz > 0 && sz <= (50ULL * 1024ULL * 1024ULL)) {
-                            NSData *data = [NSData dataWithContentsOfURL:singleFileURL options:0 error:nil];
-                            if (data && [data length] > 0 && [data length] <= (50ULL * 1024ULL * 1024ULL)) {
-                                size_t n = (size_t)[data length];
-                                unsigned char *buf = (unsigned char *)malloc(n);
-                                if (buf) {
-                                    memcpy(buf, [data bytes], n);
-                                    out.formats[fIdx].uti = dup_nsstring(inferredUTI);
-                                    out.formats[fIdx].bytes = buf;
-                                    out.formats[fIdx].len = n;
-                                    fIdx++;
-                                }
+                if (inferredUTI != nil) {
+                    NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:singleStagedPath error:nil];
+                    unsigned long long sz = attrs ? [attrs fileSize] : 0;
+                    if (sz > 0 && sz <= (50ULL * 1024ULL * 1024ULL)) {
+                        NSData *data = [NSData dataWithContentsOfFile:singleStagedPath options:0 error:nil];
+                        if (data && [data length] > 0 && [data length] <= (50ULL * 1024ULL * 1024ULL)) {
+                            size_t n = (size_t)[data length];
+                            unsigned char *buf = (unsigned char *)malloc(n);
+                            if (buf) {
+                                memcpy(buf, [data bytes], n);
+                                out.formats[fIdx].uti = dup_nsstring(inferredUTI);
+                                out.formats[fIdx].bytes = buf;
+                                out.formats[fIdx].len = n;
+                                fIdx++;
                             }
                         }
-                    } @finally {
-                        [singleFileURL stopAccessingSecurityScopedResource];
                     }
                 }
             }
@@ -210,6 +377,12 @@ void cg_free_snapshot(CGPasteboardSnapshot snap) {
             free(snap.file_paths[i]);
         }
         free(snap.file_paths);
+    }
+    if (snap.staged_file_paths) {
+        for (size_t i = 0; i < snap.file_count; i++) {
+            free(snap.staged_file_paths[i]);
+        }
+        free(snap.staged_file_paths);
     }
 }
 

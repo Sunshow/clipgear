@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"unicode"
@@ -31,8 +32,20 @@ type RawSnapshot struct {
 	IsEmpty     bool // No native formats, including ones ClipGear cannot decode.
 	Formats     []FormatData
 	FileURLs    []string
+	// StagedFiles maps cleaned original file paths to local accessible temporary copies staged while
+	// transient clipboard security-scoped permissions (e.g. macOS NSPasteboard sandbox extensions) were active.
+	StagedFiles map[string]string
 	IsSensitive bool
 	IsSelfWrite bool
+}
+
+// CleanupStagedFiles removes any temporary files referenced in staged that have not yet been moved/adopted.
+func CleanupStagedFiles(staged map[string]string) {
+	for _, p := range staged {
+		if p != "" {
+			_ = os.Remove(p)
+		}
+	}
 }
 
 type AppInfo struct {

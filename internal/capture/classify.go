@@ -19,6 +19,7 @@ type IngestPayload struct {
 	PreviewMeta   map[string]any
 	RawImageBytes []byte
 	FileURLs      []string
+	StagedFiles   map[string]string
 	ExtraFormats  []platform.FormatData
 	SourceApp     platform.AppInfo
 }
@@ -344,16 +345,18 @@ func ClassifySnapshotWithSource(
 			// 部分客户端（如 macOS QQ NT）还会附带文件名纯文本兜底：此时直接按纯图片采集，避免把缓存图片误录为 TypeFile。
 			if len(normFiles) == 1 && !model.IsFileManagerApp(srcApp.BundleID, srcApp.Name) {
 				isTempPath := model.IsTemporaryClipboardFilePath(first)
+				hasImgExt := model.HasImageFileExtension(first)
+				canBeTempImage := hasImgExt || filepath.Ext(crossPlatformBaseName(first)) == ""
 				allowPlainText := !sawNonEmptyRawText || (hasPlain && isFileURLFallbackPlainText(plainText, first, isTempPath))
 				if allowPlainText {
-					if len(directImgBytes) > 0 && (isTempPath || model.HasImageFileExtension(first)) {
+					if len(directImgBytes) > 0 && (hasImgExt || (isTempPath && canBeTempImage)) {
 						return IngestPayload{
 							PrimaryType:   model.TypeImage,
 							RawImageBytes: directImgBytes,
 							PreviewMeta:   map[string]any{},
 						}, true, oversized
 					}
-					if len(tiffBytes) > 0 && isTempPath {
+					if len(tiffBytes) > 0 && isTempPath && canBeTempImage {
 						return IngestPayload{
 							PrimaryType:   model.TypeImage,
 							RawImageBytes: tiffBytes,
@@ -363,10 +366,23 @@ func ClassifySnapshotWithSource(
 				}
 			}
 
+			var stagedForFiles map[string]string
+			if len(snap.StagedFiles) > 0 {
+				for _, nf := range normFiles {
+					if sp, exists := snap.StagedFiles[nf]; exists && sp != "" {
+						if stagedForFiles == nil {
+							stagedForFiles = make(map[string]string, len(normFiles))
+						}
+						stagedForFiles[nf] = sp
+					}
+				}
+			}
+
 			return IngestPayload{
 				PrimaryType: model.TypeFile,
 				PlainText:   strings.Join(normFiles, "\n"),
 				FileURLs:    normFiles,
+				StagedFiles: stagedForFiles,
 				PreviewMeta: map[string]any{
 					"count":     len(normFiles),
 					"firstName": filepath.Base(first),

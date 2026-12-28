@@ -13,7 +13,11 @@ import "C"
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 	"unsafe"
@@ -23,8 +27,10 @@ import (
 )
 
 type Adapter struct {
-	pollMu    sync.Mutex
-	pollNowCh chan chan struct{}
+	pollMu     sync.Mutex
+	pollNowCh  chan chan struct{}
+	stagingMu  sync.RWMutex
+	stagingDir string
 }
 
 var (
@@ -40,11 +46,59 @@ func NewAdapter() *Adapter {
 	return &Adapter{}
 }
 
+func (a *Adapter) SetCaptureStagingDir(dir string) {
+	trimmed := strings.TrimSpace(dir)
+	a.stagingMu.Lock()
+	a.stagingDir = trimmed
+	a.stagingMu.Unlock()
+}
+
+func (a *Adapter) resolveCaptureStagingDir() string {
+	a.stagingMu.RLock()
+	dir := a.stagingDir
+	a.stagingMu.RUnlock()
+	if dir != "" {
+		return dir
+	}
+	fallback := filepath.Join(os.TempDir(), fmt.Sprintf("clipgear-capture-%d", os.Getuid()))
+	a.stagingMu.Lock()
+	if a.stagingDir == "" {
+		a.stagingDir = fallback
+	}
+	dir = a.stagingDir
+	a.stagingMu.Unlock()
+	return dir
+}
+
+// CleanStaleCaptureStaging sweeps leftover temporary capture files older than maxAge (or all when maxAge <= 0).
+func (a *Adapter) CleanStaleCaptureStaging(maxAge time.Duration) {
+	dir := a.resolveCaptureStagingDir()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-maxAge)
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasPrefix(entry.Name(), "stage_") {
+			continue
+		}
+		if maxAge > 0 {
+			info, infoErr := entry.Info()
+			if infoErr != nil || info.ModTime().After(cutoff) {
+				continue
+			}
+		}
+		_ = os.Remove(filepath.Join(dir, entry.Name()))
+	}
+}
+
 func (a *Adapter) ReadCurrent() (*platform.RawSnapshot, error) {
 	cMarker := C.CString(model.SelfWriteMarkerUTI)
 	defer C.free(unsafe.Pointer(cMarker))
+	cStagingDir := C.CString(a.resolveCaptureStagingDir())
+	defer C.free(unsafe.Pointer(cStagingDir))
 
-	csnap := C.cg_read_pasteboard(cMarker)
+	csnap := C.cg_read_pasteboard(cMarker, cStagingDir)
 	defer C.cg_free_snapshot(csnap)
 
 	out := &platform.RawSnapshot{
@@ -69,10 +123,30 @@ func (a *Adapter) ReadCurrent() (*platform.RawSnapshot, error) {
 	}
 
 	if csnap.file_count > 0 && csnap.file_paths != nil {
-		cPaths := unsafe.Slice(csnap.file_paths, int(csnap.file_count))
-		out.FileURLs = make([]string, 0, len(cPaths))
-		for _, cp := range cPaths {
-			out.FileURLs = append(out.FileURLs, C.GoString(cp))
+		n := int(csnap.file_count)
+		cPaths := unsafe.Slice(csnap.file_paths, n)
+		var cStaged []*C.char
+		if csnap.staged_file_paths != nil {
+			cStaged = unsafe.Slice(csnap.staged_file_paths, n)
+		}
+		out.FileURLs = make([]string, 0, n)
+		for i, cp := range cPaths {
+			orig := C.GoString(cp)
+			out.FileURLs = append(out.FileURLs, orig)
+			if i < len(cStaged) && cStaged[i] != nil {
+				staged := C.GoString(cStaged[i])
+				if staged != "" && orig != "" {
+					cleanKey := filepath.Clean(strings.TrimSpace(orig))
+					if out.StagedFiles == nil {
+						out.StagedFiles = make(map[string]string, n)
+					}
+					if prev, dup := out.StagedFiles[cleanKey]; dup && prev != staged {
+						_ = os.Remove(staged)
+					} else {
+						out.StagedFiles[cleanKey] = staged
+					}
+				}
+			}
 		}
 	}
 	return out, nil
@@ -112,6 +186,7 @@ func (a *Adapter) WatchChanges(ctx context.Context, pollIntervalMs int) (<-chan 
 				select {
 				case ch <- *snap:
 				case <-ctx.Done():
+					platform.CleanupStagedFiles(snap.StagedFiles)
 					return false
 				}
 			}
