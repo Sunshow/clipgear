@@ -168,7 +168,7 @@ const POPUP_CUSTOMIZABLE_SHORTCUTS = CUSTOMIZABLE_SHORTCUTS.filter((item) =>
   isPopupScopedShortcutField(item.field),
 )
 
-const appVersion = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.9.1'
+const appVersion = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.9.2'
 
 const activeTab = ref<SettingsTab>('general')
 const cfg = ref<AppConfig | null>(null)
