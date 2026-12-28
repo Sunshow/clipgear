@@ -28,7 +28,7 @@ jobs:
   release-macos:
     name: Build macOS DMG (arm64 + x64)
     if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'macos'
-    runs-on: macos-latest
+    runs-on: macos-26-intel
     outputs:
       version: ${{ steps.meta.outputs.version }}
 
