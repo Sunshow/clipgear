@@ -4,6 +4,7 @@
 #import <Cocoa/Cocoa.h>
 #import <QuartzCore/QuartzCore.h>
 #import <ApplicationServices/ApplicationServices.h>
+#import <ImageIO/ImageIO.h>
 #import <ServiceManagement/ServiceManagement.h>
 #import <Security/Security.h>
 #import <objc/runtime.h>
@@ -489,6 +490,211 @@ void cg_frontmost_app(char **out_bundle_id, char **out_name) {
     *out_name = nm;
 }
 
+static BOOL is_regular_readable_file(NSString *path) {
+    if (!path || [path length] == 0) return NO;
+    BOOL isDir = NO;
+    if (![[NSFileManager defaultManager] fileExistsAtPath:path isDirectory:&isDir] || isDir) {
+        return NO;
+    }
+    return [[NSFileManager defaultManager] isReadableFileAtPath:path];
+}
+
+static NSString *scan_standard_dirs_for_bundle_id(NSString *bid) {
+    if (!bid || [bid length] == 0) return nil;
+    NSArray<NSString *> *dirs = @[
+        @"/System/Library/CoreServices",
+        @"/System/Applications",
+        @"/System/Applications/Utilities",
+        @"/System/Cryptexes/App/System/Applications",
+        @"/Applications"
+    ];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *dir in dirs) {
+        NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:dir error:nil];
+        if (!entries) continue;
+        for (NSString *entry in entries) {
+            if (![entry hasSuffix:@".app"]) continue;
+            NSString *appPath = [dir stringByAppendingPathComponent:entry];
+            NSString *plistPath = [appPath stringByAppendingPathComponent:@"Contents/Info.plist"];
+            NSDictionary *plist = [NSDictionary dictionaryWithContentsOfFile:plistPath];
+            if (!plist) continue;
+            id foundID = plist[@"CFBundleIdentifier"];
+            if ([foundID isKindOfClass:[NSString class]] &&
+                [(NSString *)foundID caseInsensitiveCompare:bid] == NSOrderedSame) {
+                return appPath;
+            }
+        }
+    }
+    return nil;
+}
+
+static NSString *resolve_icns_candidate(NSString *resDir, id rawName) {
+    if (!resDir || ![rawName isKindOfClass:[NSString class]]) return nil;
+    NSString *name = [(NSString *)rawName stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if ([name length] == 0) return nil;
+
+    NSString *direct = [resDir stringByAppendingPathComponent:name];
+    if (is_regular_readable_file(direct)) {
+        return direct;
+    }
+    if (![[name lowercaseString] hasSuffix:@".icns"]) {
+        NSString *withExt = [resDir stringByAppendingPathComponent:[name stringByAppendingString:@".icns"]];
+        if (is_regular_readable_file(withExt)) {
+            return withExt;
+        }
+    }
+    return nil;
+}
+
+static NSString *find_bundle_icns_path(NSString *appPath) {
+    if (!appPath || [appPath length] == 0) return nil;
+    NSString *resDir = [appPath stringByAppendingPathComponent:@"Contents/Resources"];
+    NSString *plistPath = [appPath stringByAppendingPathComponent:@"Contents/Info.plist"];
+    NSDictionary *plist = [NSDictionary dictionaryWithContentsOfFile:plistPath];
+    if (plist) {
+        NSString *hit = resolve_icns_candidate(resDir, plist[@"CFBundleIconFile"]);
+        if (hit) return hit;
+        hit = resolve_icns_candidate(resDir, plist[@"CFBundleIconName"]);
+        if (hit) return hit;
+        id iconsDict = plist[@"CFBundleIcons"];
+        if ([iconsDict isKindOfClass:[NSDictionary class]]) {
+            id primary = ((NSDictionary *)iconsDict)[@"CFBundlePrimaryIcon"];
+            if ([primary isKindOfClass:[NSDictionary class]]) {
+                hit = resolve_icns_candidate(resDir, ((NSDictionary *)primary)[@"CFBundleIconFile"]);
+                if (hit) return hit;
+                hit = resolve_icns_candidate(resDir, ((NSDictionary *)primary)[@"CFBundleIconName"]);
+                if (hit) return hit;
+            }
+        }
+    }
+
+    NSString *defaultIcns = [resDir stringByAppendingPathComponent:@"AppIcon.icns"];
+    if (is_regular_readable_file(defaultIcns)) {
+        return defaultIcns;
+    }
+    NSArray<NSString *> *entries = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:resDir error:nil];
+    if (entries) {
+        for (NSString *entry in entries) {
+            if ([[entry lowercaseString] hasSuffix:@".icns"]) {
+                NSString *candidate = [resDir stringByAppendingPathComponent:entry];
+                if (is_regular_readable_file(candidate)) {
+                    return candidate;
+                }
+            }
+        }
+    }
+    return nil;
+}
+
+static unsigned char *extract_icns_png_via_imageio(NSString *icnsPath, size_t *out_len) {
+    if (!is_regular_readable_file(icnsPath)) return NULL;
+    NSURL *url = [NSURL fileURLWithPath:icnsPath];
+    if (!url) return NULL;
+
+    CGImageSourceRef src = CGImageSourceCreateWithURL((CFURLRef)url, NULL);
+    if (!src) return NULL;
+
+    size_t count = CGImageSourceGetCount(src);
+    if (count == 0) {
+        CFRelease(src);
+        return NULL;
+    }
+
+    const int targetPx = 128;
+    size_t bestGeIdx = 0;
+    int bestGeWidth = 0;
+    BOOL hasGe = NO;
+    size_t bestLtIdx = 0;
+    int bestLtWidth = 0;
+    BOOL hasLt = NO;
+
+    for (size_t i = 0; i < count; i++) {
+        CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(src, i, NULL);
+        int w = 0;
+        if (props) {
+            CFNumberRef wNum = (CFNumberRef)CFDictionaryGetValue(props, kCGImagePropertyPixelWidth);
+            if (wNum && CFGetTypeID(wNum) == CFNumberGetTypeID()) {
+                CFNumberGetValue(wNum, kCFNumberIntType, &w);
+            }
+            CFRelease(props);
+        }
+        if (w >= targetPx) {
+            if (!hasGe || w < bestGeWidth) {
+                hasGe = YES;
+                bestGeWidth = w;
+                bestGeIdx = i;
+            }
+        } else if (w > 0) {
+            if (!hasLt || w > bestLtWidth) {
+                hasLt = YES;
+                bestLtWidth = w;
+                bestLtIdx = i;
+            }
+        }
+    }
+
+    size_t chosenIdx = hasGe ? bestGeIdx : (hasLt ? bestLtIdx : 0);
+    CGImageRef cgImg = CGImageSourceCreateImageAtIndex(src, chosenIdx, NULL);
+    CFRelease(src);
+    if (!cgImg) return NULL;
+
+    const size_t px = 128;
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if (!cs) {
+        cs = CGColorSpaceCreateDeviceRGB();
+    }
+    CGContextRef ctx = cs ? CGBitmapContextCreate(
+        NULL,
+        px,
+        px,
+        8,
+        px * 4,
+        cs,
+        (CGBitmapInfo)kCGImageAlphaPremultipliedLast
+    ) : NULL;
+    if (cs) {
+        CGColorSpaceRelease(cs);
+    }
+    if (!ctx) {
+        CGImageRelease(cgImg);
+        return NULL;
+    }
+
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+    CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)px, (CGFloat)px), cgImg);
+    CGImageRelease(cgImg);
+
+    CGImageRef scaled = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    if (!scaled) return NULL;
+
+    CFMutableDataRef pngData = CFDataCreateMutable(kCFAllocatorDefault, 0);
+    if (!pngData) {
+        CGImageRelease(scaled);
+        return NULL;
+    }
+    CGImageDestinationRef dest = CGImageDestinationCreateWithData(pngData, CFSTR("public.png"), 1, NULL);
+    BOOL finalized = NO;
+    if (dest) {
+        CGImageDestinationAddImage(dest, scaled, NULL);
+        finalized = CGImageDestinationFinalize(dest);
+        CFRelease(dest);
+    }
+    CGImageRelease(scaled);
+
+    unsigned char *buf = NULL;
+    CFIndex len = finalized ? CFDataGetLength(pngData) : 0;
+    if (len > 0) {
+        buf = (unsigned char *)malloc((size_t)len);
+        if (buf) {
+            memcpy(buf, CFDataGetBytePtr(pngData), (size_t)len);
+            if (out_len) *out_len = (size_t)len;
+        }
+    }
+    CFRelease(pngData);
+    return buf;
+}
+
 unsigned char *cg_extract_app_icon_png(const char *bundle_id, size_t *out_len) {
     if (out_len) *out_len = 0;
     if (!bundle_id || strlen(bundle_id) == 0) return NULL;
@@ -496,40 +702,75 @@ unsigned char *cg_extract_app_icon_png(const char *bundle_id, size_t *out_len) {
     @autoreleasepool {
         NSString *bid = [NSString stringWithUTF8String:bundle_id];
         if (!bid || [bid length] == 0) return NULL;
-        NSURL *appURL = [[NSWorkspace sharedWorkspace] URLForApplicationWithBundleIdentifier:bid];
-        if (!appURL || !appURL.path) return NULL;
 
-        NSImage *icon = [[NSWorkspace sharedWorkspace] iconForFile:appURL.path];
-        if (!icon) return NULL;
+        BOOL appLoopRunning = (NSApp != nil && [NSApp isRunning]);
+        NSString *appPath = nil;
+        if (appLoopRunning) {
+            NSURL *appURL = [[NSWorkspace sharedWorkspace] URLForApplicationWithBundleIdentifier:bid];
+            if (appURL && appURL.path) {
+                appPath = appURL.path;
+            }
+        }
+        if (!appPath || [appPath length] == 0) {
+            appPath = scan_standard_dirs_for_bundle_id(bid);
+        }
+        if (!appPath || [appPath length] == 0) return NULL;
 
-        int px = 128;
-        NSBitmapImageRep *rep = [[[NSBitmapImageRep alloc]
-            initWithBitmapDataPlanes:NULL
-                          pixelsWide:px
-                          pixelsHigh:px
-                       bitsPerSample:8
-                     samplesPerPixel:4
-                            hasAlpha:YES
-                            isPlanar:NO
-                      colorSpaceName:NSDeviceRGBColorSpace
-                         bytesPerRow:0
-                        bitsPerPixel:0] autorelease];
-        if (!rep) return NULL;
+        // 优先使用进程内 ImageIO 直接解码 .icns：线程安全、零 XPC 开销，
+        // 且彻底规避无头 / 无 Metal GPU 的 macOS 26 虚拟机中 IconServices 渲染死锁。
+        NSString *icnsPath = find_bundle_icns_path(appPath);
+        if (icnsPath) {
+            unsigned char *directBuf = extract_icns_png_via_imageio(icnsPath, out_len);
+            if (directBuf != NULL) {
+                return directBuf;
+            }
+        }
 
-        [NSGraphicsContext saveGraphicsState];
-        [NSGraphicsContext setCurrentContext:[NSGraphicsContext graphicsContextWithBitmapImageRep:rep]];
-        [icon drawInRect:NSMakeRect(0, 0, px, px) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
-        [NSGraphicsContext restoreGraphicsState];
+        if (!appLoopRunning) {
+            return NULL;
+        }
 
-        NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
-        if (!png || [png length] == 0) return NULL;
+        __block unsigned char *fallbackBuf = NULL;
+        __block size_t fallbackLen = 0;
+        run_on_main_sync(^{
+            @autoreleasepool {
+                NSImage *icon = [[NSWorkspace sharedWorkspace] iconForFile:appPath];
+                if (!icon) return;
 
-        size_t len = (size_t)[png length];
-        unsigned char *buf = (unsigned char *)malloc(len);
-        if (!buf) return NULL;
-        memcpy(buf, [png bytes], len);
-        *out_len = len;
-        return buf;
+                int px = 128;
+                NSBitmapImageRep *rep = [[[NSBitmapImageRep alloc]
+                    initWithBitmapDataPlanes:NULL
+                                  pixelsWide:px
+                                  pixelsHigh:px
+                               bitsPerSample:8
+                             samplesPerPixel:4
+                                    hasAlpha:YES
+                                    isPlanar:NO
+                              colorSpaceName:NSDeviceRGBColorSpace
+                                 bytesPerRow:0
+                                bitsPerPixel:0] autorelease];
+                if (!rep) return;
+
+                [NSGraphicsContext saveGraphicsState];
+                [NSGraphicsContext setCurrentContext:[NSGraphicsContext graphicsContextWithBitmapImageRep:rep]];
+                [icon drawInRect:NSMakeRect(0, 0, px, px) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
+                [NSGraphicsContext restoreGraphicsState];
+
+                NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+                if (!png || [png length] == 0) return;
+
+                size_t len = (size_t)[png length];
+                unsigned char *buf = (unsigned char *)malloc(len);
+                if (!buf) return;
+                memcpy(buf, [png bytes], len);
+                fallbackBuf = buf;
+                fallbackLen = len;
+            }
+        });
+        if (fallbackBuf != NULL && out_len) {
+            *out_len = fallbackLen;
+        }
+        return fallbackBuf;
     }
 }
 
